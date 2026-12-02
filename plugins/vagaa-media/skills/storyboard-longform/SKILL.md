@@ -1,9 +1,9 @@
 ---
 name: storyboard-longform
 description: Load for anything longer than one clip or with more than one shot: short film, ad, promo, MV, short drama, story adaptation, script to video. 中文触发：分镜、镜头表、短片、宣传片、广告片、MV、短剧、剧本、列分镜、第 N 镜改一下、开拍、继续拍、接着上次。Turns a brief into a shot list (storyboard_plan), edits shots (storyboard_plan_update), keeps characters consistent, runs/resumes/assembles (storyboard_run / director_run), and how to report a long run to the user.
-verified_against: media-mcp 0.9.59 (2026-11-27)
+verified_against: media-mcp 0.9.60 (2026-12-02)
 shared_facts: ../_shared/cluster-facts.md
-shared_facts_sha256: 538a31ce6e61763d88f4b9f37728c1b17b1c685ad101ea62b41aaff3ddab97c7
+shared_facts_sha256: 0b677967aef04de910aa852c856f5bf11c5f16f32f021dcb7292a689da8d5f63
 when_to_use: 用户要多镜头、要分镜、要改某一镜、要开拍/续拍时加载；单镜 10 秒以内的小片用 media-production。
 ---
 Vendor guidance and the scope of historical evidence: `../_shared/provenance.md` (read when changing workflows).
@@ -56,7 +56,7 @@ frames, retries}`. Deliver the unchanged presigned `url`, retain asset/job IDs, 
 Trimming, re-ordering, mixing or subtitles have no dedicated MCP tool: provide source clips or use an explicitly verified editing workflow.
 
 ## 6. Director console (`director_run`, 0.7.0) — the default for multi-segment work
-One job renders a whole plan through the community MiniMaxH3 Director node (on every H3 node; r2v / v2v plans need the ref2va weights, which only the three GB10 nodes have): segments continue motion AND
+One job renders a whole plan through the community MiniMaxH3 Director node (on every H3 node; r2v / v2v plans need the ref2va weights, which only the active GB10 nodes listed by `presets_list` have): segments continue motion AND
 audio across joins (22-frame guide window). Choose one compatible timeline kind; different reference modes are not interchangeable.
 ```
 director_run(segments=[

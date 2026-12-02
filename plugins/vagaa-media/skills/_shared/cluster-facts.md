@@ -29,16 +29,12 @@ and `hidden[{tool, code, why, needs_scope, how_to_get_it}]`, plus a note when th
   records `nodes_skipped: {comfy-pro: [...]}`. Measured 2026-09-26 (SCHED1): H3 `draft` 5 s ≈ 30–45 s, 10 s ≈ 85 s,
   `fast` 15 s 1344×768 ≈ 13 min (≈ 22 min while its 27B is saturated). Images: Measured 2026-09-23 (IMG21-PRO6000, IMG-BAKEOFF): Krea 1024² ≈ 4–5 s, 2 MP (1448²) ≈ 9 s; Qwen 2.1 T2I 2 MP/25 steps/cfg 1 ≈ 12 s (since 0.9.3 the default; 4 MP/40 steps ≈ 50 s = the `-fine` presets; cfg 3.5 ≈ 107 s, no longer used); edit one picture at
   the 2K budget ≈ 85–95 s, three ≈ 190 s, five ≈ 285 s, ten at 1440 ≈ 220 s. Under a busy 27B lane a job can take 2–3× longer.
-- **comfy102 (earlier name `comfy2`)**: a GB10 node — with comfy101 / comfy104 (next line) the H3 fallback after the PRO 6000 (0.8.9), Director console and `video_upscale` nodes too, and the only nodes for r2v / v2v Director plans, character
-  chains and music: `draft` 5 s ≈ 2 min, `fast` 15 s ≈ 40 min; music models (ACE-Step, Stable Audio 3, YuE2) live only on these three GB10 nodes. Image fallback: Krea ≈ 20–30 s, Qwen 2.1 1 MP/25 steps ≈ 18 s warm, edit ≈ 42–54 s.
-- **comfy101 / comfy104 = two more GB10 nodes built like comfy102** (same ComfyUI version and model set in the registry; the listings of all three carry the Director nodes, the fl2va, ref2va and refine weights and the SPAN model; read 2026-11-09): the presets list the
-  three — every local `image_submit` preset and the qi21 edit presets `comfy102, comfy101, comfy104` after the PRO 6000, H3 video and storyboard shots
-  `comfy101, comfy104, comfy102` after it, and `music_submit` and `image_upscale` on these three only. The old `comfy` image node (it held Krea resident, ran the family switch, and was the last image fallback)
+- **GB10 ComfyUI nodes** (active node names and preset order come from live `presets_list` / `capabilities` — never assume a fixed node count or borrowed node names): the H3 fallback after the PRO 6000 (0.8.9), Director console and `video_upscale` nodes too, and the only nodes for r2v / v2v Director plans, character chains, `music_submit`, `image_upscale` and raw workflows. Reference timings on a GB10 node: `draft` 5 s ≈ 2 min, `fast` 15 s ≈ 40 min; image fallback: Krea ≈ 20–30 s, Qwen 2.1 1 MP/25 steps ≈ 18 s warm, edit ≈ 42–54 s; music models (ACE-Step, Stable Audio 3, YuE2) live on the GB10 nodes only. Every local `image_submit` preset and the qi21 edit presets fall back to the active GB10 nodes listed by `presets_list` after the PRO 6000, and `music_submit` and `image_upscale` run on the GB10 nodes only. The old `comfy` image node (it held Krea resident, ran the family switch, and was the last image fallback)
   was retired in 0.9.28: no job goes there.
 - ComfyUI runs one queue serially per node: an image queued behind a running H3 job waits for the whole job (+250 s measured). The pool
   therefore keeps flexible jobs off a node holding a LONG job (`fast`/`daily`/`quality`, any clip ≥ 10 s, storyboard / director ≥ 10 s): while
   the PRO 6000 renders a 15 s final, new images and the next video go to a GB10 node. A second SHORT draft stays queued on
-  the PRO 6000 (it still finishes first: 65 s vs 110 s on comfy102, a GB10 node); a third, with the PRO's two slots full, goes to a GB10 node.
+  the PRO 6000 (it still finishes first: 65 s vs 110 s on a GB10 node); a third, with the PRO's two slots full, goes to a GB10 node.
 - Text/vision lane: the instance's own text + vision model (chosen by deployment configuration,
   `MEDIA_MCP_VISION_MODEL`); planner, reviewer, the H3 rewriter, reverse prompts
   and the image rewrite of GB10 jobs use it. `Qwen3.8-27B` (PRO 6000, 262K context, multimodal) is a second text model behind the same
@@ -51,11 +47,11 @@ and `hidden[{tool, code, why, needs_scope, how_to_get_it}]`, plus a note when th
 `video_submit` accepts integer `seconds` from 1 through `presets_list.defaults.effective_max_seconds` (the lower of the instance limit, 15 in production, and the token's own `max_seconds`); the token's `max_seconds` (`capabilities().principal.limits.max_seconds`, absent = none) applies to every tool with a length — `video_submit`, `music_submit`, the TOTAL of `director_run` segments — and a longer explicit value is cut to the limit and made (the reply has `clamped_to`, `requested_seconds` and a `seconds_clamped` warning: say the real length to the person); only a director film that cannot fit even at 1 s per segment is refused (`forbidden: seconds > N`). The [official H3 output range](https://github.com/MiniMax-AI/MiniMax-H3#readme), 4–15 s, is model guidance, not the gateway's minimum accepted duration. Frames snap to 17n+5: 4 s → 107, 5 s → 124, 15 s → 362; inspect the returned duration.
 | preset | size / steps | ≈ time | use |
 |---|---|---|---|
-| `draft` | 832×480, Turbo 8 | 5 s ≈ 30–45 s on the PRO 6000, ≈ 2 min on comfy102 (a GB10 node) | iterate; the only preset `prompt_rewrite` covers (T2V, 5 s, zh/en dialogue) |
-| `fast` | 1344×768, Turbo 8 | 15 s ≈ 13 min on the PRO 6000 (≈ 40 min on comfy102, a GB10 node) | everyday final; same seed as the approved draft |
+| `draft` | 832×480, Turbo 8 | 5 s ≈ 30–45 s on the PRO 6000, ≈ 2 min on a GB10 node | iterate; the only preset `prompt_rewrite` covers (T2V, 5 s, zh/en dialogue) |
+| `fast` | 1344×768, Turbo 8 | 15 s ≈ 13 min on the PRO 6000 (≈ 40 min on a GB10 node) | everyday final; same seed as the approved draft |
 | `daily` | 1344×768, Base 8, no LoRA | as `fast` | when the Turbo look is not wanted |
 | `quality` | 1344×768, Base 20 | ≈ 2.5× `fast` | final only, one candidate at a time, never iterate |
-Placement (0.8.9; GB10 list 2026-11-09): PRO 6000 first, then the GB10 nodes in the preset's order (`comfy101, comfy104, comfy102`) when the PRO is holding a long clip, has both slots taken or is unreachable.
+Placement (0.8.9): PRO 6000 first, then the active GB10 nodes in the live `presets_list` order when the PRO is holding a long clip, has both slots taken or is unreachable.
 The same seed on the PRO 6000 and a GB10 node gives the same scene, not a bit-identical file (different GPUs).
 Cloud video presets (all `available: false` until keyed): `bailian-wan27`, `ark-seedance`, `kling-std`, `vidu-turbo`, `hailuo-23`, `veo-fast`, `flux3-draft`.
 Output is video WITH generated audio (speech, ambience). `video_status.progress` stays null on the ComfyUI lane: poll every 20–30 s.
@@ -99,7 +95,7 @@ words as written; an English prompt of 120+ words is kept as written; a defaulte
 painted a background and a transparent sticker lost its transparency. Another known cost from that A/B: a night scene came out too dark. The reply carries `prompt` (the text sent), `prompt_id` and `per_node` sizes; `image_status` /
 `job_wait` / `image_fetch` carry `sent_prompt` (what the model got), `caller_prompt` (your words), `rewrite_status` and `was_rewritten`.
 **Turbo presets (not the default of anything):** `qi21-turbo` (1:1) and `qi21-turbo-text` (2:3) for `image_submit`, `qi21-turbo-edit` for `image_edit`: the same Qwen-Image 2.1
-distilled to the official 8 steps, on the PRO 6000 and the three GB10 nodes. There is no steps / cfg to set (`image_edit` refuses them). The two text-to-image Turbo presets rewrite by default like `qi21-t2i` (the Turbo profile; PRO 6000: ~5 s a picture + the 3-4 s rewrite), `qi21-turbo-edit` does not (like every edit preset). Use one only when the person names Turbo: `image_submit(model="qi21-turbo")` / `image_edit(model="qi21-turbo")` with the
+distilled to the official 8 steps, on the PRO 6000 and the active GB10 nodes (see `presets_list`). There is no steps / cfg to set (`image_edit` refuses them). The two text-to-image Turbo presets rewrite by default like `qi21-t2i` (the Turbo profile; PRO 6000: ~5 s a picture + the 3-4 s rewrite), `qi21-turbo-edit` does not (like every edit preset). Use one only when the person names Turbo: `image_submit(model="qi21-turbo")` / `image_edit(model="qi21-turbo")` with the
 preset you would pick by route (the service moves it to the Turbo twin; the reply's `model_remap` says which, and `tier_dropped` when a finer tier became the plain one). A route Turbo
 lacks (transparent PNG) is `invalid_argument`. Nothing routes work there on its own, and the same seed does not give the same picture as the 2.1 presets.
 **`image_edit` presets:** `qi21-edit` (default; Qwen-Image 2.1; 1–10 pictures; PRO 6000 40 steps at a 2K budget, GB10 25 steps at 1 MP),
@@ -110,7 +106,7 @@ official PE-I2I rewriter on the pictures first (+15–60 s; no gain on four clea
 Six or more people in one picture: identities may mix (2026-09-23, IMG21-GB10). Cloud image presets (unkeyed): `qwen-image-pro`,
 `seedream-pro`, `flux2-pro`. Raw graphs: `workflow_submit` (ask for a template first; they run on the GB10 nodes only).
 
-## Music / SFX / song presets (the three GB10 nodes only: comfy102, comfy101, comfy104)
+## Music / SFX / song presets (active GB10 nodes only; see `presets_list`)
 `bgm-draft` (ACE-Step 1.5 XL-turbo on the GB10 nodes only, 30 s, MP3, lottery here), `bgm-final` (60–300 s FLAC, same prompt+seed+bpm+key, never lottery) — instrumental BGM only: lyrics / instrumental=false / singing words are refused since 0.8.10 (songs are `song` / `cover`),
 `sfx` (Stable Audio 3 small-sfx, accepts 1–60 s FLAC; 2–8 s is a typical short cue, no lyrics/bpm/key). BGM accepts 1–600 s. Check the live preset and schema for the requested length. Cloud: `fun-music` (unkeyed).
 MUSIC2 (2026-09-26): `song` (YuE2-3B, vocals, lyrics required, int8 default / bf16, cot full|melody|off, 240 s cap, ≈1× realtime on the GB10) and

@@ -1,13 +1,13 @@
 ---
 name: music-and-sfx
 description: Load for background music, BGM, soundtrack, jingle, beat/rhythm track, sound effects or ambience for a video, and for a SONG with vocals or a COVER of an existing song (YuE2). 中文触发：配乐、背景音乐、BGM、音效、环境音、卡点音乐、来段音乐、vlog 开头那种、写首歌、唱出来、翻唱、换个风格唱、用这首歌的旋律。Plans music and SFX separately (music_submit presets bgm-draft/bgm-final/sfx; mode song/cover + asset_upload for songs), explains mixing limits. NOT for narration or spoken lines — that is tts in media-production.
-verified_against: media-mcp 0.9.59 (2026-11-27)
+verified_against: media-mcp 0.9.60 (2026-12-02)
 shared_facts: ../_shared/cluster-facts.md
-shared_facts_sha256: 538a31ce6e61763d88f4b9f37728c1b17b1c685ad101ea62b41aaff3ddab97c7
+shared_facts_sha256: 0b677967aef04de910aa852c856f5bf11c5f16f32f021dcb7292a689da8d5f63
 when_to_use: 用户要音乐、音效、氛围声时加载；要人声旁白/台词时不加载本 skill。
 ---
 
-# Music, songs and sound effects (YuE2 + ACE-Step + Stable Audio 3 on the three GB10 nodes)
+# Music, songs and sound effects (YuE2 + ACE-Step + Stable Audio 3 on GB10 nodes)
 
 ## 0. Which engine (decide first — a fixed rule, not a taste call)
 - **Anything sung** — a song, lyrics, a vocal, a melody to write and sing (写歌 / 作曲 / 唱) → YuE2: `music_submit(mode="song")` (§5). Re-singing an **existing song** in a new style (翻唱) → `mode="cover"` (§5). Owner's ruling 2026-09-28: every song goes to YuE2; ACE never makes a song.
@@ -20,7 +20,7 @@ Publisher skills and their API differences: `../_shared/provenance.md`; read the
 Use the current brief's sound requirements: a closed list of permitted sounds excludes added ambience or room tone. No dialogue, no music and complete silence are different constraints; do not add a score or impose silence by default. Verify requested audio in the original media, not from an image-based review score.
 
 ## 1. BGM
-`music_submit(prompt=<style / instrument / mood tags>, preset="bgm-draft", seconds=30, seed=<fixed>, bpm=<int>, key="A minor")` → `job_wait(job_id)` until `done` (rule: do not ask the person whether to wait) → give them the `asset_id` (`as-…`, not the `music-…` job id); `music_fetch(job_id)` only for a download URL (MP3). Draft is 30 s and cheap (ACE-Step 1.5 XL-turbo, 8 steps; BGM can run on any of the three GB10 nodes and may queue behind work on the one it is placed on): run a lottery (`seeds=[...]`, ≤ 8), pick
+`music_submit(prompt=<style / instrument / mood tags>, preset="bgm-draft", seconds=30, seed=<fixed>, bpm=<int>, key="A minor")` → `job_wait(job_id)` until `done` (rule: do not ask the person whether to wait) → give them the `asset_id` (`as-…`, not the `music-…` job id); `music_fetch(job_id)` only for a download URL (MP3). Draft is 30 s and cheap (ACE-Step 1.5 XL-turbo, 8 steps; BGM runs on the active GB10 nodes listed by `presets_list` and may queue behind work on the one it is placed on): run a lottery (`seeds=[...]`, ≤ 8), pick
 by ear / rubric, then re-submit the **same prompt + seed + bpm + key** on `preset="bgm-final"` with the real length (60–300 s, FLAC). Never lottery on
 `bgm-final`. ACE is instrumental only: no `lyrics`, no `instrumental=false`, no singing words in the tags ("instrumental, no vocals" is fine) — words to be sung mean a song (§5).
 
@@ -34,7 +34,7 @@ key). Current SFX accepts 1–60 seconds; verify the live schema/preset before c
 - Burning subtitles and a delivery-loudness master pass (−14 LUFS / −1.5 dBTP for YouTube-style platforms; 0.7.52 candidate) are **not exposed as MCP tools** in the verified deployment; hand the clip and text to the editor and say so rather than claiming a mix was mastered.
 
 ## 4. Queueing reality
-Music models live only on the three GB10 nodes (`comfy102`, `comfy101`, `comfy104`), so a music job can queue behind an H3 draft or final running there: submit BGM / SFX first or accept the
+Music models live only on the active GB10 nodes (check `presets_list` for the current node list), so a music job can queue behind an H3 draft or final running there: submit BGM / SFX first or accept the
 wait; `music_status` shows `queue_position`. Record seeds, preset and runtime for comparisons; do not promise bitwise reproducibility. Cloud music preset `fun-music` is unkeyed (money, no
 lottery, not retried on `backend_rejected`).\n\n## Beat-synced cuts (0.7.32)\n`beat_grid(audio=<music asset id / job id / URL>, bpm_hint?, fps=24, beats_per_shot=[1,2,4,8])` returns bpm, beat times, downbeats, `cut_frames` and a shot-length table with the nearest H3 17n+5 frame count and its error. Plan 2–5 s shots that END on beats (official MV skill: cut on snare / drop / phrase, hard cuts only), render each at `h3_frames`, then trim to `cut_frames` in post. Music first, video second.\n\n`beat_cut(clips=[...], audio, beats_per_shot=[4], plan_only=true)` first returns the shot plan and `seconds` vs `music_seconds` without rendering — tune `beats_per_shot` / clip count / `max_seconds` there (the cut can never be longer than the music); then call it ONCE with `plan_only=false`: it assembles the clips on those beats (hard cuts, music from t=0) into one workflow job + asset and reports each cut's error. Do not re-render the same request to "check" it: an identical call within an hour returns the film already made. Render clips a little longer than their beats.\n
 
