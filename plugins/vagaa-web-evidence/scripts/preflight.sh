@@ -108,27 +108,30 @@ if ! plugin_scrub_all_opts; then
   exit 0
 fi
 
-# Execute child processes under `env -i` with an explicit whitelist of
-# non-sensitive runtime variables so no secret or inherited export can leak.
+# Strip every exported variable outside an explicit non-sensitive runtime
+# allowlist using Bash's built-in `compgen -e` (zero external `env` wrapper,
+# so authenticated proxy URLs never appear in argv and inherited secrets never
+# reach any child process).
+scrub_non_allowlist_env() {
+  local _exported _n
+  _exported="$(compgen -e)"
+  while IFS= read -r _n; do
+    case "$_n" in
+      ""|PATH|LANG|LC_ALL|TMPDIR|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|http_proxy|https_proxy|no_proxy|all_proxy|SSL_CERT_FILE|SSL_CERT_DIR|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE) ;;
+      *)
+        unset -v "$_n" 2>/dev/null || export -n "${_n?}" 2>/dev/null || true
+        ;;
+    esac
+  done <<EOF
+$_exported
+EOF
+  unset -v _exported _n
+}
+
+scrub_non_allowlist_env
+
 run_clean_env() {
-  local _k
-  local -a _args=()
-  set +u
-  for _k in \
-    PATH LANG LC_ALL TMPDIR \
-    HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY \
-    http_proxy https_proxy no_proxy all_proxy \
-    SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE REQUESTS_CA_BUNDLE; do
-    if [ -n "${!_k}" ]; then
-      _args[${#_args[@]}]="${_k}=${!_k}"
-    fi
-  done
-  set -u
-  if [ "${#_args[@]}" -gt 0 ]; then
-    env -i "${_args[@]}" "$@"
-  else
-    env -i "$@"
-  fi
+  "$@"
 }
 
 # --- 1. Detect agy SessionStart JSON protocol via fail-closed 3-state stdin -
@@ -189,20 +192,20 @@ while True:
     chunks.append(data)
 
 raw = b"".join(chunks).strip()
-if io_err:
-    print("incomplete")
-    sys.exit(0)
-if timed_out and not eof:
-    print("incomplete" if raw else "text")
-    sys.exit(0)
-if not eof:
+if io_err or timed_out or not eof:
     print("incomplete")
     sys.exit(0)
 if not raw:
     print("text")
     sys.exit(0)
+
+
+def _reject_const(_val):
+    raise ValueError("non-standard JSON constant")
+
+
 try:
-    doc = json.loads(raw.decode("utf-8"))
+    doc = json.loads(raw.decode("utf-8"), parse_constant=_reject_const)
 except (UnicodeDecodeError, ValueError, TypeError):
     print("incomplete")
     sys.exit(0)
@@ -396,6 +399,8 @@ SSE_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def parse_sse_events(text):
+    if text.startswith("\ufeff"):
+        text = text[1:]
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     lines = normalized.split("\n")
     if lines and lines[-1] == "":
@@ -414,13 +419,13 @@ def parse_sse_events(text):
             return []
         if ":" in line:
             field, rest = line.split(":", 1)
-            if not field or SSE_CTRL_RE.search(field):
+            if not field or "\x00" in field:
                 return []
         else:
             field, rest = line, ""
             if (
                 not field
-                or SSE_CTRL_RE.search(field)
+                or "\x00" in field
                 or any(ch.isspace() for ch in field)
                 or "<" in field
                 or ">" in field

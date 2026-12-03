@@ -455,6 +455,48 @@ class PluginDoctorTests(unittest.TestCase):
                     for cmd in conflict["cleanup_commands"]:
                         self.assertNotIn("claude plugin uninstall", cmd)
 
+    def test_r3_query_with_at_parent_traversal_and_trailing_space_project_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # H3 r3: query containing '@' must strip '?' BEFORE checking SCP '@'
+            cfg = root / "cfg"
+            _write_plugins_state(
+                cfg,
+                {"version": 2, "plugins": {}},
+                {"mp": {"source": {"source": "git", "url": "org/kit?token=user@host.test:CANARY_Q"}, "lastUpdated": "2026-12-03T00:00:00Z"}},
+            )
+            r_txt = _run_doctor(cfg)
+            self.assertEqual(r_txt.returncode, 0, r_txt.stdout + r_txt.stderr)
+            self.assertNotIn("CANARY_Q", r_txt.stdout)
+            self.assertIn("org/kit", r_txt.stdout)
+            r_json = _run_doctor(cfg, "--json")
+            self.assertEqual(r_json.returncode, 0)
+            self.assertNotIn("CANARY_Q", r_json.stdout)
+
+            # M2 r3: reject '..' traversal segment before abspath collapses it
+            res_dotdot = _run_doctor(str(cfg) + "/../cfg")
+            self.assertEqual(res_dotdot.returncode, 2)
+
+            # M5 r3: preserve trailing space in projectPath
+            cfg_sp = root / "cfg-sp"
+            _write_plugins_state(
+                cfg_sp,
+                {
+                    "version": 2,
+                    "plugins": {
+                        "vagaa-media@claude-kit": [
+                            {"scope": "user", "version": "0.5.0", "enabled": True},
+                            {"scope": "project", "version": "0.4.5", "enabled": True, "projectPath": "/work/demo "},
+                        ]
+                    },
+                },
+                {},
+            )
+            r_sp = _run_doctor(cfg_sp, "--json")
+            self.assertEqual(r_sp.returncode, 1)
+            doc_sp = json.loads(r_sp.stdout)
+            self.assertEqual(doc_sp["conflicts"][0]["cleanup_actions"][0]["project_path"], "/work/demo ")
+
 
 if __name__ == "__main__":
     unittest.main()

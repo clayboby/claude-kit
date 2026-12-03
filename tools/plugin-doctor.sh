@@ -129,6 +129,9 @@ def open_dir_nofollow(path_str: str, label: str) -> int | None:
     """
     if "\x00" in path_str:
         fail(f"invalid path for {label}")
+    raw_parts = [p for p in path_str.split("/") if p]
+    if ".." in raw_parts:
+        fail(f"refusing parent-traversal segment '..' in path for {label}")
     abs_path = os.path.abspath(path_str)
     parts = [p for p in abs_path.split("/") if p]
     try:
@@ -266,20 +269,21 @@ def sanitize_source_ref(ref: str) -> str:
             return "<redacted-url>"
         return f"{scheme}://{netloc}{parts.path}"
 
-    if "@" in s:
-        after_at = s.rsplit("@", 1)[1]
-        after_at = after_at.split("?", 1)[0].split("#", 1)[0]
+    # Strip query and fragment BEFORE inspecting '@' (SCP) so query params
+    # containing '@' (e.g. org/kit?token=user@host:CANARY) never leak.
+    base = s.split("?", 1)[0].split("#", 1)[0]
+    if not base:
+        return "<redacted-url>"
+
+    if "@" in base:
+        after_at = base.rsplit("@", 1)[1]
         if ":" in after_at:
             host_part, path_part = after_at.split(":", 1)
             if host_part and not any(ch.isspace() for ch in after_at):
                 return f"{host_part}:{path_part}"
         return "<redacted-url>"
 
-    if "?" in s or "#" in s:
-        cleaned = s.split("?", 1)[0].split("#", 1)[0]
-        return cleaned if cleaned else "<redacted-url>"
-
-    return s
+    return base
 
 
 installed_raw = _MISSING
@@ -336,7 +340,7 @@ for plugin_id in sorted(plugins_map.keys()):
         version = entry.get("version") if isinstance(entry.get("version"), str) else "unknown"
         enabled = entry.get("enabled") if isinstance(entry.get("enabled"), bool) else None
         raw_pp = entry.get("projectPath")
-        project_path = raw_pp.strip() if isinstance(raw_pp, str) and raw_pp.strip() else None
+        project_path = raw_pp if isinstance(raw_pp, str) and raw_pp.strip() else None
         last_updated = entry.get("lastUpdated") if isinstance(entry.get("lastUpdated"), str) else None
         scopes.append(
             {

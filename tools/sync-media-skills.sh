@@ -115,7 +115,7 @@ if not isinstance(post_hooks, list) or not post_hooks:
     raise SystemExit(2)
 
 EXPECTED_NOTIFY_CMD_RE = re.compile(
-    r'^bash\s+(?:"\$\{CLAUDE_PLUGIN_ROOT\}/scripts/asset-notify\.sh"|\$\{CLAUDE_PLUGIN_ROOT\}/scripts/asset-notify\.sh)\Z'
+    r'^bash\s+"\$\{CLAUDE_PLUGIN_ROOT\}/scripts/asset-notify\.sh"\Z'
 )
 
 
@@ -270,6 +270,7 @@ if meta_py.is_file():
 
     top_level_nodes = set(tree.body)
     assign_count = 0
+    allowed_store_node = None
     for node in ast.walk(tree):
         if isinstance(node, ast.AugAssign):
             if any(isinstance(n, ast.Name) and n.id == "ASSET_PRODUCER_TOOLS" for n in ast.walk(node.target)):
@@ -307,6 +308,7 @@ if meta_py.is_file():
                 if node not in top_level_nodes or len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
                     print(f"!! ASSET_PRODUCER_TOOLS must be a single top-level tuple literal assignment in {source_label}", file=sys.stderr)
                     raise SystemExit(2)
+                allowed_store_node = node.targets[0]
                 source_tools = _extract_immutable_str_tuple(node.value)
         elif isinstance(node, ast.AnnAssign):
             hits = any(isinstance(n, ast.Name) and n.id == "ASSET_PRODUCER_TOOLS" for n in ast.walk(node.target))
@@ -315,6 +317,7 @@ if meta_py.is_file():
                 if node not in top_level_nodes or not isinstance(node.target, ast.Name) or node.value is None:
                     print(f"!! ASSET_PRODUCER_TOOLS must be a single top-level tuple literal assignment in {source_label}", file=sys.stderr)
                     raise SystemExit(2)
+                allowed_store_node = node.target
                 source_tools = _extract_immutable_str_tuple(node.value)
 
     if assign_count != 1 or source_tools is None:
@@ -322,6 +325,18 @@ if meta_py.is_file():
             f"!! ASSET_PRODUCER_TOOLS must be assigned exactly once in {source_label} (found {assign_count})",
             file=sys.stderr,
         )
+        raise SystemExit(2)
+
+    extra_stores = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Name)
+        and n.id == "ASSET_PRODUCER_TOOLS"
+        and isinstance(n.ctx, (ast.Store, ast.Del))
+        and n is not allowed_store_node
+    ]
+    if extra_stores:
+        print(f"!! extra binding/rebinding of ASSET_PRODUCER_TOOLS forbidden in {source_label}", file=sys.stderr)
         raise SystemExit(2)
 elif brief_json.is_file():
     source_label = "media_mcp/descriptions/brief_zh.json"
@@ -365,6 +380,9 @@ elif brief_json.is_file():
         cleaned = negated_asset_re.sub("", desc)
         return "asset_url" in cleaned or "/assets/" in cleaned
 
+    def _explicitly_non_asset(desc: object) -> bool:
+        return isinstance(desc, str) and bool(negated_asset_re.search(desc)) and not _describes_asset_output(desc)
+
     has_asset_markers = any(_describes_asset_output(v) for v in brief_doc.values())
     if has_asset_markers:
         source_tools = {
@@ -373,7 +391,13 @@ elif brief_json.is_file():
             if k not in non_producer_tools and _describes_asset_output(v)
         }
     else:
-        source_tools = {k for k in brief_doc if (k.endswith("_fetch") or k == "tts")} - non_producer_tools
+        source_tools = {
+            k
+            for k, v in brief_doc.items()
+            if (k.endswith("_fetch") or k == "tts")
+            and k not in non_producer_tools
+            and not _explicitly_non_asset(v)
+        }
 elif media_pkg.is_dir():
     print(
         "!! media_mcp/ directory present but neither media_mcp/_skills_meta.py nor media_mcp/descriptions/brief_zh.json found",
@@ -743,6 +767,8 @@ if cur_tuple > base_tuple:
     status = "already"
 else:
     new_ver = f"{cur_tuple[0]}.{cur_tuple[1]}.{cur_tuple[2] + 1}"
+    if parse_semver(new_ver) is None:
+        fail(f"bumped patch version {new_ver!r} exceeds semver bounds")
     status = "bumped"
 
 # Check whether skills directory is clean at start (for safe rollback) and whether normalized content differs from HEAD.

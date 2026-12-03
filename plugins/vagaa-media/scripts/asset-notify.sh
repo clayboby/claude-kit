@@ -156,29 +156,27 @@ esac
 CLEAN_ORIGIN="${_scheme}://${_auth}"
 unset -v RAW_URL _scheme_raw _scheme _rest _auth
 
-# Execute python3 under `env -i` with an explicit whitelist of non-sensitive
-# runtime variables plus only the scrubbed GATEWAY_ORIGIN.
-run_clean_env() {
-  local _origin="$1"
-  shift
-  local _k
-  local -a _args=()
-  set +u
-  for _k in \
-    PATH LANG LC_ALL TMPDIR \
-    HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY \
-    http_proxy https_proxy no_proxy all_proxy \
-    SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE REQUESTS_CA_BUNDLE; do
-    if [ -n "${!_k}" ]; then
-      _args[${#_args[@]}]="${_k}=${!_k}"
-    fi
-  done
-  set -u
-  _args[${#_args[@]}]="GATEWAY_ORIGIN=${_origin}"
-  env -i "${_args[@]}" "$@"
+# Strip every exported variable outside an explicit non-sensitive runtime
+# allowlist using Bash's built-in `compgen -e` (zero external `env` wrapper).
+scrub_non_allowlist_env() {
+  local _exported _n
+  _exported="$(compgen -e)"
+  while IFS= read -r _n; do
+    case "$_n" in
+      ""|PATH|LANG|LC_ALL|TMPDIR|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|http_proxy|https_proxy|no_proxy|all_proxy|SSL_CERT_FILE|SSL_CERT_DIR|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE) ;;
+      *)
+        unset -v "$_n" 2>/dev/null || export -n "${_n?}" 2>/dev/null || true
+        ;;
+    esac
+  done <<EOF
+$_exported
+EOF
+  unset -v _exported _n
 }
 
-run_clean_env "$CLEAN_ORIGIN" python3 -c '
+scrub_non_allowlist_env
+
+GATEWAY_ORIGIN="$CLEAN_ORIGIN" python3 -c '
 import json
 import os
 import re
@@ -268,6 +266,11 @@ def unwrap_mcp_results(tool_response):
     elif isinstance(tool_response, list):
         for item in tool_response:
             if not isinstance(item, dict) or item.get("isError") is True:
+                continue
+            if "structuredContent" in item:
+                structured = item["structuredContent"]
+                if isinstance(structured, dict) and structured.get("isError") is not True:
+                    results.append(structured)
                 continue
             if item.get("type") == "text" and isinstance(item.get("text"), str):
                 obj = parse_json_object(item.get("text"))

@@ -787,13 +787,47 @@ class HookManifestTests(unittest.TestCase):
                         proc.stdin.close()
                     except OSError:
                         pass
+                    proc.stdin = None
                     out_b, err_b = proc.communicate(timeout=10)
                     self.assertEqual(proc.returncode, 0, err_b.decode("utf-8", "replace"))
                     self.assertEqual(hits["outer"], 0, "slow-write agy event must NEVER probe outer CC")
 
-                # Case 6 (H2 r2): Malformed/non-JSON stdin or >2 MiB stdin -> fail-closed 0 HTTP requests
+                # Case 5b (H2 r3): Delayed first byte past initial 0.3s window (open pipe, 0 bytes initially) -> fail-closed 0 HTTP requests
+                with self.subTest(plugin=plugin, case="delayed_first_byte_agy_fails_closed_zero_outer_requests"):
+                    hits["outer"] = hits["inner"] = 0
+                    env = _clean_env(
+                        {
+                            f"CLAUDE_PLUGIN_OPTION_{url_key}": outer_url,
+                            f"CLAUDE_PLUGIN_OPTION_{tok_key}": "outer-cc-prod-secret",
+                        }
+                    )
+                    proc = subprocess.Popen(
+                        [BASH, script],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        env=env,
+                    )
+                    assert proc.stdin is not None
+                    time.sleep(0.55)
+                    try:
+                        proc.stdin.write(b'{"conversationId":"c-late","hookEventName":"SessionStart"}')
+                        proc.stdin.flush()
+                    except BrokenPipeError:
+                        pass
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                    proc.stdin = None
+                    out_b, err_b = proc.communicate(timeout=10)
+                    self.assertEqual(proc.returncode, 0, err_b.decode("utf-8", "replace"))
+                    self.assertEqual(hits["outer"], 0, "delayed first-byte agy event must NEVER probe outer CC")
+
+                # Case 6 (H2 r2/r3): Malformed/non-JSON/NaN stdin or >2 MiB stdin -> fail-closed 0 HTTP requests
                 for label, bad_stdin in (
                     ("malformed_json", '{"conversationId":"c-1"'),
+                    ("nan_json", '{"conversationId":NaN}'),
                     ("non_object_json", '["not-an-object"]'),
                     ("oversized_2mib", '{"conversationId":"c-1","pad":"' + ("x" * (2 * 1024 * 1024 + 2048)) + '"}'),
                 ):
