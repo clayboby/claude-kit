@@ -12,12 +12,12 @@ include facts from their verified deployment; the token is `sensitive`, so Claud
 
 | | |
 |---|---|
-| Plugin version | **0.4.11** |
+| Plugin version | **0.5.0** |
 | Verified with Claude Code | **2.1.212** (`userConfig`, exec-form hooks, skill loading and production MCP calls with hyphen-preserving tool names; minimum supported version not established) |
 | Verified against | 以 [`skills/EXPORTED-FROM`](skills/EXPORTED-FROM) 为准（各技能 front matter 的 `verified_against` 随导出同步） |
 | Platforms | **macOS, Linux.** Windows only through WSL or Git Bash — the hooks are bash scripts |
 | Runtime dependencies | `bash`, `curl`, `python3` (no packages) |
-| Tool surface | Standard surface (`/mcp`); 可用工具与个数以 `capabilities` / `presets_list` 的实时结果为准（`/mcp-compact` 未部署，使用 `surface=standard`） |
+| Tool surface | Standard surface (`/mcp`); 可用工具与个数以 `capabilities` / `presets_list` 的实时结果为准 |
 
 刷新技能副本请运行仓库根的 `tools/sync-media-skills.sh <媒体仓工作树> [--version X]`（仅内容真变时同步并三处升 patch）；加 `--check` 只检查不改文件，退出码 `1` 表示源比副本新、`0` 表示内容一致。
 
@@ -40,12 +40,20 @@ include facts from their verified deployment; the token is `sensitive`, so Claud
 
 ### Claude Code (CC)
 
+Recommended single-step CLI install (followed by interactive `/plugin` → **Installed** → *Vagaa Media* → **Configure options**):
+
+```bash
+claude plugin install vagaa-media --marketplace clayboby/claude-kit
+```
+
+Or inside Claude Code:
+
 ```
 /plugin marketplace add clayboby/claude-kit
 /plugin install vagaa-media@claude-kit
 ```
 
-`/plugin install vagaa-dgx@claude-kit` installs this plugin together with `vagaa-web-evidence`.
+For non-interactive setup, pipe JSON (`{"media_mcp_url":"https://media.example.com/mcp","media_mcp_token":"..."}`) via controlled `stdin` (e.g. `pbpaste | claude plugin configure vagaa-media@claude-kit --values-stdin`, or directly from a script's stdin pipe). **Never** pass tokens in `--config` argv (exposed in `ps` and shell history) and **never** type real tokens into interactive multi-line shell heredocs (`<<'EOF' ...`, saved in shell history).
 
 ### sema
 
@@ -57,29 +65,21 @@ include facts from their verified deployment; the token is `sensitive`, so Claud
 |---|---|---|---|
 | `media_mcp_url` | string, required | `https://media.example.com/mcp` | Streamable-HTTP MCP endpoint. Also the only origin the asset-link hook will relay a URL from |
 | `media_mcp_token` | string, required, **sensitive** | — | Bearer token. Prefer a short-lived token scoped to the capabilities you actually use |
-| `surface` | string, default `standard` | `compact` | Which surface the URL points at. Documentation and a session-start note only — it never rewrites the URL. The verified deployment serves `/mcp` only; no compact-surface release date is promised |
+
+*(Legacy compatibility note: `plugin.json` keeps an optional `surface` field with default `standard` to preserve configuration across upgrades; it is not needed for normal setup and does not emit preflight warnings.)*
 
 The URL becomes the MCP server's `url` and the token its `Authorization: Bearer …` header. Nothing
 else is sent. Tools appear as `mcp__plugin_vagaa-media_media__<tool>`.
 
 ## Hook behaviour
 
-**`SessionStart` → `scripts/preflight.sh`.** Derives the health path from the configured MCP URL
-(`…/mcp` or `…/mcp-compact` → `…/healthz`, falling back to `…/health`), probes it with a 3-second
-timeout, then makes one authenticated MCP `server/discover` call — a metadata request that lists
-nothing and runs no job. Four outcomes are reported separately, one line each: unreachable, token
-rejected (401/403), no MCP endpoint (404), and answered but not with JSON-RPC. A JSON-RPC *error*
-counts as reachable and authenticated, so a server that has not implemented `server/discover` is not
-misreported as broken. When everything passes it prints nothing. It never prints the URL, the token
-or any part of the response, writes no file, and always exits 0 — a down gateway never blocks a
-session. The token reaches curl through a config file on stdin, so it is not visible in `ps`.
+**`SessionStart` → `scripts/preflight.sh`.** Compatible with macOS `/bin/bash` 3.2 and multi-host option prefixes (`CLAUDE_PLUGIN_OPTION_`, `SEMA_PLUGIN_OPTION_`, `AGY_PLUGIN_OPTION_`). Locks a single active host prefix (refuses credentialed probes on ambiguous multi-prefix nested sessions), rejects URLs/tokens containing control characters, short-circuits missing tokens before making network calls, and unconditionally unsets **all** variables under all three prefixes **before** launching any child process (`curl` or `python3`). All `curl` calls pass `-q` (ignoring `~/.curlrc`) and send Bearer only via stdin config. Derives the health path (`…/healthz`, falling back to `…/health`) with a 3-second timeout, then makes one authenticated MCP `server/discover` call with strict JSON-RPC 2.0 validation (requiring HTTP `2xx`, `jsonrpc == "2.0"`, `id == 1`, dict `result`, no `"error"` key, properly framed SSE, and bounded response size — HTTP 200 JSON-RPC errors are reported rather than treated as healthy). When the gateway reports `result._meta["media-mcp/plugin"].min_plugin_version` and the local plugin version is strictly lower (`X.Y.Z` semver), emits one client-specific upgrade hint; older gateways without `_meta`, patch updates, and differing `skills_rev` stay silent. Under `agy` (`stdin` JSON containing `"conversationId"`), emits `{}` when healthy and `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}` on warnings; CC and `sema` stay 0-byte silent when healthy and emit 1-line plain text on warnings.
 
 **`PostToolUse` → `scripts/asset-notify.sh`,** matcher anchored to
-`^mcp__(plugin_vagaa-media_media|media)__(video_fetch|image_fetch|music_fetch|storyboard_fetch|director_fetch|workflow_fetch|tts)$`. This covers the bundled plugin server and a manually configured server named `media` (including `tts`, which returns `asset_url` synchronously; `embed_batch_fetch` returns vector JSONL rather than a library asset and is intentionally not matched). A tool
-response is remote data, so a URL is relayed only when it is `http`/`https`, has no userinfo, query
+`^mcp__(plugin_vagaa-media_media|media)__(video_fetch|image_fetch|music_fetch|storyboard_fetch|director_fetch|workflow_fetch|tts)$` (and enforced a second time inside the script itself, rejecting any non-whitelisted tool, bare alias, or unrecognized server prefix). Reads bounded `stdin` (`<= 2 MiB`), scrubs all three `*_PLUGIN_OPTION_*` prefixes before starting `python3`, and relays a URL only when it is `http`/`https`, has no userinfo, query
 or fragment, shares the **exact** origin (scheme, host and port) of the configured gateway, and has
-a path matching `^/assets/[A-Za-z0-9_-]{6,64}(/.*)?$` with no `.` or `..` segments. Any control
-character rejects the URL. At most 5 URLs and 1 KB reach the conversation, as one strict JSON
+a path strictly matching `^/assets/[A-Za-z0-9_-]{6,64}$` (no arbitrary trailing segments). Any control
+character, `isError: true`, or incomplete/pending TTS response is rejected; `storyboard_fetch` `shots[]` and `director_fetch`/`workflow_fetch` `artifacts[]` are preserved. At most 5 URLs and 1 KB reach the conversation, as one strict JSON
 document:
 
 ```json
@@ -88,9 +88,6 @@ document:
 
 That field is the only PostToolUse output a model actually reads — a hook's plain stdout does not
 reach it. The transcript keeps the **stable** library record URL, which still requires authorization and remains subject to asset retention. Give the user the fetch response's temporary `url` unchanged for browser access, and preserve approved drafts with a star or collection.
-
-Both hooks unset every `CLAUDE_PLUGIN_OPTION_*` variable whose name looks like a credential before
-starting `python3`, so only the gateway URL crosses into the child process.
 
 ## Connection troubleshooting
 

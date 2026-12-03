@@ -1,6 +1,15 @@
-# vagaa-dgx
+# vagaa-dgx (Bundle — Manual Config)
 
-A bundle. It ships no skills, no hooks, no commands and no MCP servers of its own — installing it
+> **重要提示 / Important:** Claude Code 安装捆绑包时**不会自动弹出配置窗口**（CC 安装时不自动弹配置窗，子插件会处于未配置状态）。**常规用户请单独安装 `vagaa-media` 和 `vagaa-web-evidence`**：
+>
+> ```bash
+> claude plugin install vagaa-media --marketplace clayboby/claude-kit
+> claude plugin install vagaa-web-evidence --marketplace clayboby/claude-kit
+> ```
+>
+> 仅当你需要一次性拉取两个依赖并手动逐个进入 `/plugin` → **Installed** → **Configure options** 配置时，再使用本组合元包。
+
+A legacy bundle. It ships no skills, no hooks, no commands and no MCP servers of its own — installing it
 installs [`vagaa-media`](../vagaa-media) and [`vagaa-web-evidence`](../vagaa-web-evidence) together,
 through the `dependencies` field of its manifest.
 
@@ -32,7 +41,7 @@ enabled dependent stays enabled.
 
 | | |
 |---|---|
-| Plugin version | **0.3.6** |
+| Plugin version | **0.3.7** |
 | Requires Claude Code | **≥ 2.1.259** (plugin `dependencies` resolved against the declaring plugin's own marketplace) |
 | Verified against | **media-mcp**（以 [`plugins/vagaa-media/skills/EXPORTED-FROM`](../vagaa-media/skills/EXPORTED-FROM) 为准，工具面与个数以 `capabilities` / `presets_list` 实时结果为准）、**Nólë v1.10.2+dgx.20260828.24** |
 | Platforms | **macOS, Linux.** Windows only through WSL or Git Bash |

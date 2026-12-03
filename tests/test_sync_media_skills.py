@@ -461,6 +461,59 @@ class SyncMediaSkillsTests(unittest.TestCase):
             self.assertIn("ROLLED_BACK no", res.stdout)
             self.assertNotEqual(_git(kit_repo, "status", "--porcelain").stdout.strip(), "")
 
+    def test_m_asset_producer_tools_meta_alignment_passes_and_catches_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            meta_py = media_repo / "media_mcp/_skills_meta.py"
+            meta_py.parent.mkdir(parents=True)
+            meta_py.write_text(
+                'ASSET_PRODUCER_TOOLS = (\n'
+                '    "video_fetch", "image_fetch", "music_fetch",\n'
+                '    "storyboard_fetch", "director_fetch", "workflow_fetch", "tts",\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            ok_res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
+
+            # Adding an 8th asset producer without updating hooks.json must fail with exit 2
+            meta_py.write_text(
+                'ASSET_PRODUCER_TOOLS = (\n'
+                '    "video_fetch", "image_fetch", "music_fetch",\n'
+                '    "storyboard_fetch", "director_fetch", "workflow_fetch", "tts", "audio_fetch",\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            bad_res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(bad_res.returncode, 2, bad_res.stdout + bad_res.stderr)
+            self.assertIn("audio_fetch", bad_res.stderr)
+
+    def test_n_brief_zh_fallback_asset_producer_alignment_catches_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            brief = media_repo / "media_mcp/descriptions/brief_zh.json"
+            brief.parent.mkdir(parents=True)
+            tools = {
+                "video_fetch": "v",
+                "image_fetch": "i",
+                "music_fetch": "m",
+                "storyboard_fetch": "s",
+                "director_fetch": "d",
+                "workflow_fetch": "w",
+                "tts": "t",
+                "embed_batch_fetch": "excluded",
+                "presets_list": "other",
+            }
+            brief.write_text(json.dumps(tools), encoding="utf-8")
+            ok_res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
+
+            tools["new_media_fetch"] = "new"
+            brief.write_text(json.dumps(tools), encoding="utf-8")
+            bad_res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(bad_res.returncode, 2, bad_res.stdout + bad_res.stderr)
+            self.assertIn("new_media_fetch", bad_res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

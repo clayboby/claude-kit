@@ -12,7 +12,7 @@
       "displayName": "Vagaa Media",
       "source": "./plugins/vagaa-media",
       "description": "Produce video, images, music, speech and translations through your own media gateway, with an asset library, a vision review gate and a storyboard pipeline for long video.",
-      "version": "0.4.11",
+      "version": "0.5.0",
       "author": {
         "name": "clayboby",
         "url": "https://github.com/clayboby"
@@ -36,7 +36,7 @@
       "displayName": "Vagaa Web Evidence",
       "source": "./plugins/vagaa-web-evidence",
       "description": "Free-first public-web search and page extraction through your own evidence router: one call per turn, citations only from extracted bodies, no paid provider without asking.",
-      "version": "0.3.9",
+      "version": "0.3.10",
       "author": {
         "name": "clayboby",
         "url": "https://github.com/clayboby"
@@ -55,10 +55,10 @@
     },
     {
       "name": "vagaa-dgx",
-      "displayName": "Vagaa DGX",
+      "displayName": "Vagaa DGX (Bundle — Manual Config)",
       "source": "./plugins/vagaa-dgx",
-      "description": "Bundle: installs vagaa-media and vagaa-web-evidence together. Ships no components of its own.",
-      "version": "0.3.6",
+      "description": "Advanced bundle (CC 安装时不自动弹配置窗，常规用户请单独安装 vagaa-media / vagaa-web-evidence): installs vagaa-media and vagaa-web-evidence together without prompting for options. Ships no components of its own.",
+      "version": "0.3.7",
       "author": {
         "name": "clayboby",
         "url": "https://github.com/clayboby"

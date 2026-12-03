@@ -74,6 +74,110 @@ if [ ! -f "$EXPORT_SCRIPT" ] || [ ! -x "$EXPORT_SCRIPT" ]; then
   exit 2
 fi
 
+# Static consistency gate: verify vagaa-media hooks/hooks.json (and asset-notify.sh)
+# 7-tool PostToolUse allowlist aligns with media-mcp's asset-producer tool list.
+python3 - "$REPO_ROOT" "$MEDIA_REPO" <<'PY'
+import ast
+import json
+import re
+import sys
+from pathlib import Path
+
+repo_root = Path(sys.argv[1])
+media_repo = Path(sys.argv[2])
+
+hooks_path = repo_root / "plugins/vagaa-media/hooks/hooks.json"
+notify_path = repo_root / "plugins/vagaa-media/scripts/asset-notify.sh"
+
+try:
+    hooks_doc = json.loads(hooks_path.read_text(encoding="utf-8"))
+    matcher = hooks_doc["hooks"]["PostToolUse"][0]["matcher"]
+except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+    print(f"!! failed reading PostToolUse matcher from hooks.json: {exc}", file=sys.stderr)
+    raise SystemExit(2)
+
+m = re.match(r"^\^mcp__\(plugin_vagaa-media_media\|media\)__\(([a-z0-9_|]+)\)\$$", matcher)
+if not m:
+    print(f"!! unexpected PostToolUse matcher format in hooks.json: {matcher!r}", file=sys.stderr)
+    raise SystemExit(2)
+hooks_tools = set(m.group(1).split("|"))
+
+if notify_path.is_file():
+    notify_text = notify_path.read_text(encoding="utf-8")
+    nm = re.search(
+        r'\^mcp__\(plugin_vagaa-media_media\|media\)__\(([a-z0-9_|]+)\)\$',
+        notify_text,
+    )
+    if nm:
+        notify_tools = set(nm.group(1).split("|"))
+        if notify_tools != hooks_tools:
+            print(
+                f"!! asset-notify.sh internal whitelist does not match hooks/hooks.json: "
+                f"hooks={sorted(hooks_tools)} script={sorted(notify_tools)}",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+
+meta_py = media_repo / "media_mcp/_skills_meta.py"
+brief_json = media_repo / "media_mcp/descriptions/brief_zh.json"
+media_pkg = media_repo / "media_mcp"
+
+source_tools = None
+source_label = None
+
+if meta_py.is_file():
+    source_label = "media_mcp/_skills_meta.py"
+    try:
+        tree = ast.parse(meta_py.read_text(encoding="utf-8"), filename=str(meta_py))
+    except (OSError, SyntaxError) as exc:
+        print(f"!! failed parsing {source_label}: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "ASSET_PRODUCER_TOOLS":
+                    try:
+                        val = ast.literal_eval(node.value)
+                    except (ValueError, TypeError) as exc:
+                        print(f"!! non-literal ASSET_PRODUCER_TOOLS in {source_label}: {exc}", file=sys.stderr)
+                        raise SystemExit(2)
+                    if not isinstance(val, (tuple, list, set)) or not all(isinstance(x, str) for x in val):
+                        print(f"!! invalid ASSET_PRODUCER_TOOLS type in {source_label}", file=sys.stderr)
+                        raise SystemExit(2)
+                    source_tools = set(val)
+    if source_tools is None:
+        print(f"!! ASSET_PRODUCER_TOOLS not defined in {source_label}", file=sys.stderr)
+        raise SystemExit(2)
+elif brief_json.is_file():
+    source_label = "media_mcp/descriptions/brief_zh.json"
+    try:
+        brief_doc = json.loads(brief_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"!! failed reading {source_label}: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+    if not isinstance(brief_doc, dict):
+        print(f"!! invalid JSON object in {source_label}", file=sys.stderr)
+        raise SystemExit(2)
+    excluded = {"embed_batch_fetch"}
+    source_tools = {k for k in brief_doc if (k.endswith("_fetch") or k == "tts")} - excluded
+elif media_pkg.is_dir():
+    print(
+        "!! media_mcp/ directory present but neither media_mcp/_skills_meta.py nor media_mcp/descriptions/brief_zh.json found",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+
+if source_tools is not None and source_tools != hooks_tools:
+    missing = sorted(source_tools - hooks_tools)
+    extra = sorted(hooks_tools - source_tools)
+    print(
+        f"!! asset-producer tool whitelist mismatch between {source_label} and hooks/hooks.json: "
+        f"missing_in_hooks={missing} extra_in_hooks={extra}",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+PY
+
 TMP_PARENT=$(mktemp -d "${TMPDIR:-/tmp}/sync-media-skills.XXXXXX")
 WRITES_STARTED=0
 COMPLETED_OK=0

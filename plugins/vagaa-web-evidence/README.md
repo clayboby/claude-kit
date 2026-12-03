@@ -11,7 +11,7 @@ OS keychain (or `~/.claude/.credentials.json`) rather than in a settings file yo
 
 | | |
 |---|---|
-| Plugin version | **0.3.9** |
+| Plugin version | **0.3.10** |
 | Verified with Claude Code | **2.1.212** (`userConfig`, exec-form hooks and hyphen-preserving MCP tool names; minimum supported version not established). Install, configure and a live call re-checked with **2.1.280** against a per-client gateway key (2026-09-24) |
 | Verified against | **Nólë v1.10.2+dgx.20260828.24** |
 | Platforms | **macOS, Linux.** Windows only through WSL or Git Bash — the hook is a bash script |
@@ -74,16 +74,7 @@ Tools appear as `mcp__plugin_vagaa-web-evidence_web-evidence__<tool>`.
 
 ## Hook behaviour
 
-**`SessionStart` → `scripts/preflight.sh`.** Probes the router's health path (derived from the
-configured MCP URL) with a 3-second timeout, then makes one authenticated MCP `server/discover`
-call, which searches nothing and spends no quota. Four outcomes are reported separately, one line
-each: unreachable, credential rejected (401/403, with a reminder of which credential this profile
-expects), no MCP endpoint (404), and answered but not with JSON-RPC. A JSON-RPC *error* counts as
-reachable and authenticated. It also notes an unset or misspelt `profile`, and a `public` profile on
-a plain-`http` URL. When everything passes it prints nothing. It never prints the URL, the
-credential or any part of the response, writes no file, and always exits 0. The credential reaches
-curl through a config file on stdin, so it is not visible in `ps`, and every credential-shaped
-`CLAUDE_PLUGIN_OPTION_*` variable is unset before `python3` starts.
+**`SessionStart` → `scripts/preflight.sh`.** Compatible with macOS `/bin/bash` 3.2 and multi-host option prefixes (`CLAUDE_PLUGIN_OPTION_`, `SEMA_PLUGIN_OPTION_`, `AGY_PLUGIN_OPTION_`). Locks a single active host prefix (refuses credentialed probes on ambiguous multi-prefix nested sessions), rejects URLs/credentials containing control characters, short-circuits missing credentials before making network calls, and unconditionally unsets **all** variables under all three prefixes **before** launching any child process (`curl` or `python3`). All `curl` calls pass `-q` (ignoring `~/.curlrc`) and send Bearer only via stdin config. Probes the router's health path with a 3-second timeout, then makes one authenticated MCP `server/discover` call with strict JSON-RPC 2.0 validation (requiring HTTP `2xx`, `jsonrpc == "2.0"`, `id == 1`, dict `result`, no `"error"` key, properly framed SSE, and bounded response size — HTTP 200 JSON-RPC errors are reported rather than treated as healthy). It also notes an unset or misspelt `profile`, and a `public` profile on a plain-`http` URL. Under `agy` (`stdin` JSON containing `"conversationId"`), emits `{}` when healthy and `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}` on warnings; CC and `sema` stay 0-byte silent when healthy and emit 1-line plain text on warnings. It never prints the URL, the credential or any part of the response, writes no file, and always exits 0.
 
 ## Why prefer this over the built-in WebSearch and WebFetch
 

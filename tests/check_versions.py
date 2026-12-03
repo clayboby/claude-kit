@@ -4,12 +4,16 @@ Used by both tests/run-offline-tests.sh and tests/test_hook_manifests.py so
 there is a single source of truth for:
   1. Uniqueness of plugin names in .claude-plugin/marketplace.json and three-way
      version consistency across plugin.json, marketplace.json, and plugin README.
-  2. Ensuring plugins/vagaa-media/skills/ changes relative to KIT_BASE_REF
+  2. Ensuring vagaa-dgx carries its manual-config bundle warning and, when
+     present in EXPORTED-FROM, skills_rev matches the normalized skills digest.
+  3. Ensuring plugins/vagaa-media/skills/ changes relative to KIT_BASE_REF
      (default: origin/main, local git objects only, no network) are accompanied
-     by a strictly higher vagaa-media plugin.json version.
+     by a strictly higher vagaa-media plugin.json version, with a visible
+     stderr WARNING when the base ref is unavailable locally.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,6 +26,7 @@ README_VER_RE = re.compile(
     r"^\|\s*Plugin version\s*\|\s*\*\*([0-9]+\.[0-9]+\.[0-9]+)\*\*\s*\|$",
     re.MULTILINE,
 )
+SKILLS_REV_RE = re.compile(r"\bskills_rev=([0-9a-fA-F]+)\b")
 
 
 def parse_semver(version: object) -> tuple[int, int, int] | None:
@@ -33,8 +38,37 @@ def parse_semver(version: object) -> tuple[int, int, int] | None:
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 
+def compute_skills_rev(skills_dir: Path) -> str:
+    """Compute canonical 12-hex sha256 digest of skills_dir excluding EXPORTED-FROM."""
+    entries: list[tuple[str, str]] = []
+    if skills_dir.is_dir():
+        for dirpath, dirnames, filenames in os.walk(skills_dir, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            for fname in filenames:
+                full = Path(dirpath) / fname
+                rel = full.relative_to(skills_dir).as_posix()
+                if rel == "EXPORTED-FROM":
+                    continue
+                fh = hashlib.sha256()
+                if full.is_symlink():
+                    fh.update(b"symlink:" + os.readlink(full).encode("utf-8", "surrogateescape"))
+                else:
+                    with full.open("rb") as f:
+                        while True:
+                            chunk = f.read(65536)
+                            if not chunk:
+                                break
+                            fh.update(chunk)
+                entries.append((rel, fh.hexdigest()))
+    h = hashlib.sha256()
+    for rel, digest in sorted(entries):
+        h.update(f"{rel}\0{digest}\n".encode("utf-8"))
+    return h.hexdigest()[:12]
+
+
 def check_three_way_consistency(repo_root: Path) -> list[str]:
-    """Validate marketplace uniqueness and plugin.json == marketplace.json == README.md."""
+    """Validate marketplace uniqueness, three-way versions, vagaa-dgx notice, and optional skills_rev."""
     errors: list[str] = []
     marketplace_path = repo_root / ".claude-plugin/marketplace.json"
     marketplace = json.loads(marketplace_path.read_text(encoding="utf-8"))
@@ -44,6 +78,7 @@ def check_three_way_consistency(repo_root: Path) -> list[str]:
 
     counts: dict[str, int] = {}
     market: dict[str, object] = {}
+    market_entries: dict[str, dict] = {}
     for idx, entry in enumerate(raw_plugins):
         if not isinstance(entry, dict):
             errors.append(f"marketplace.json: plugins[{idx}] is not an object")
@@ -55,6 +90,7 @@ def check_three_way_consistency(repo_root: Path) -> list[str]:
         counts[name] = counts.get(name, 0) + 1
         if name not in market:
             market[name] = entry.get("version")
+            market_entries[name] = entry
 
     dups = sorted(name for name, cnt in counts.items() if cnt != 1)
     if dups:
@@ -71,7 +107,8 @@ def check_three_way_consistency(repo_root: Path) -> list[str]:
     for name in dirs:
         p_json_path = plugins_dir / name / ".claude-plugin/plugin.json"
         readme_path = plugins_dir / name / "README.md"
-        p_ver = json.loads(p_json_path.read_text(encoding="utf-8")).get("version")
+        p_doc = json.loads(p_json_path.read_text(encoding="utf-8"))
+        p_ver = p_doc.get("version")
         m_ver = market.get(name)
         r_matches = README_VER_RE.findall(readme_path.read_text(encoding="utf-8"))
         if parse_semver(p_ver) is None:
@@ -82,6 +119,25 @@ def check_three_way_consistency(repo_root: Path) -> list[str]:
         r_ver = r_matches[0]
         if not (p_ver == m_ver == r_ver):
             errors.append(f"{name}: plugin.json={p_ver} marketplace={m_ver} README={r_ver}")
+
+        if name == "vagaa-dgx":
+            m_entry = market_entries.get(name, {})
+            m_disp = m_entry.get("displayName", "")
+            p_disp = p_doc.get("displayName", "")
+            if "Manual Config" not in str(m_disp):
+                errors.append(f"vagaa-dgx: marketplace.json displayName must indicate Manual Config, got {m_disp!r}")
+            if "Manual Config" not in str(p_disp):
+                errors.append(f"vagaa-dgx: plugin.json displayName must indicate Manual Config, got {p_disp!r}")
+
+    exported_from = plugins_dir / "vagaa-media/skills/EXPORTED-FROM"
+    if exported_from.is_file():
+        exp_text = exported_from.read_text(encoding="utf-8")
+        rev_match = SKILLS_REV_RE.search(exp_text)
+        if rev_match:
+            declared = rev_match.group(1)
+            expected = compute_skills_rev(plugins_dir / "vagaa-media/skills")
+            if declared != expected:
+                errors.append(f"vagaa-media: EXPORTED-FROM skills_rev={declared} does not match tree digest {expected}")
 
     return errors
 
@@ -166,6 +222,8 @@ def main(argv: list[str]) -> int:
     if mode in ("skills-bump", "all"):
         status, detail = check_skills_bump_against_base(repo_root, base_ref=base_ref)
         print(f"{status}: {detail}")
+        if status == "skip":
+            print(f"WARNING: skills-bump check skipped — {detail}", file=sys.stderr)
         if status == "fail":
             return 1
         return 0

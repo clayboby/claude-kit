@@ -1,7 +1,7 @@
 {
   "name": "vagaa-media",
   "displayName": "Vagaa Media",
-  "version": "0.4.11",
+  "version": "0.5.0",
   "description": "Produce video, images, music, speech and translations through your own media gateway, with an asset library, a vision review gate and a storyboard pipeline for long video.",
   "author": {
     "name": "clayboby",
@@ -23,7 +23,7 @@
     "media_mcp_url": {
       "type": "string",
       "title": "Media gateway MCP URL",
-      "description": "Streamable-HTTP MCP endpoint of your media gateway. Example: https://media.example.com/mcp (standard surface). Use a /mcp-compact URL only if your gateway actually serves a compact surface, and then set surface=compact. Also the origin the asset-link hook trusts.",
+      "description": "Streamable-HTTP MCP endpoint of your media gateway. Example: https://media.example.com/mcp. Also the origin the asset-link hook trusts.",
       "required": true
     },
     "media_mcp_token": {
@@ -36,7 +36,7 @@
     "surface": {
       "type": "string",
       "title": "Tool surface",
-      "description": "Which tool surface the URL above points at: standard (one tool per operation) or compact (a few aggregate tools). Documentation and a session-start sanity check only — it does not rewrite the URL. Allowed values: standard, compact.",
+      "description": "Optional legacy setting (default: standard). Kept for backward compatibility during upgrades; the URL above determines the endpoint.",
       "default": "standard",
       "required": false
     }
