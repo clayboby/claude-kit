@@ -1,5 +1,6 @@
 """Execute the shipped manifests using Claude Code's command/args hook contract."""
 import hashlib
+import http.server
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,10 +52,21 @@ class HookManifestTests(unittest.TestCase):
                 root = Path(tmp) / plugin
                 root.symlink_to(ROOT / "plugins" / plugin, target_is_directory=True)
                 hooks = json.loads((root / "hooks/hooks.json").read_text())["hooks"]
+                self.assertIn("SessionStart", hooks)
+                if plugin == "vagaa-media":
+                    self.assertIn("PostToolUse", hooks)
                 for event, groups in hooks.items():
+                    self.assertIsInstance(groups, list)
+                    self.assertTrue(groups, f"{plugin} {event} must have at least one hook group")
                     for group in groups:
-                        for hook in group["hooks"]:
+                        group_hooks = group.get("hooks")
+                        self.assertIsInstance(group_hooks, list)
+                        self.assertTrue(group_hooks, f"{plugin} {event} hook group must have non-empty hooks list")
+                        for hook in group_hooks:
                             with self.subTest(plugin=plugin, event=event):
+                                # Must use single-string command (no exec-form args dropped by agy importer).
+                                self.assertNotIn("args", hook, f"{plugin} {event} must not rely on args")
+                                self.assertIsInstance(hook.get("command"), str)
                                 env = _clean_env({"CLAUDE_PLUGIN_ROOT": str(root)})
                                 env["CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL"] = (
                                     "https://media.example.com/mcp" if event == "PostToolUse" else ""
@@ -65,13 +78,7 @@ class HookManifestTests(unittest.TestCase):
                                     "tool_response": {"asset_url": "https://media.example.com/assets/as-0123456789ab"},
                                 }
                                 expand = lambda s: s.replace("${CLAUDE_PLUGIN_ROOT}", str(root))
-                                if "args" in hook:
-                                    cmd0 = expand(hook["command"])
-                                    if cmd0 == "bash":
-                                        cmd0 = BASH
-                                    command = [cmd0, *map(expand, hook["args"])]
-                                else:
-                                    command = [BASH, "-c", expand(hook["command"])]
+                                command = [BASH, "-c", expand(hook["command"])]
                                 result = subprocess.run(
                                     command, input=json.dumps(payload), text=True, capture_output=True, env=env, timeout=15
                                 )
@@ -177,7 +184,7 @@ class HookManifestTests(unittest.TestCase):
         self.assertEqual(res_err.returncode, 0)
         self.assertEqual(res_err.stdout.strip(), "")
 
-        # Preserves storyboard_fetch shots[] and director_fetch artifacts[]
+        # Preserves storyboard_fetch shots[] and director_fetch/workflow_fetch artifacts[]
         res_sb = _run_asset_notify(
             {
                 "tool_name": "mcp__plugin_vagaa-media_media__storyboard_fetch",
@@ -196,6 +203,73 @@ class HookManifestTests(unittest.TestCase):
         self.assertIn("as-shot0001", sb_ctx)
         self.assertIn("as-shot0002", sb_ctx)
 
+        # True artifacts[] regression (no top-level asset_url and no shots[]) for director_fetch & workflow_fetch
+        for tool_name in ("director_fetch", "workflow_fetch"):
+            with self.subTest(artifacts_tool=tool_name):
+                res_art = _run_asset_notify(
+                    {
+                        "tool_name": f"mcp__plugin_vagaa-media_media__{tool_name}",
+                        "tool_response": {
+                            "artifacts": [
+                                {"asset_url": "https://media.example.com/assets/as-art00001"},
+                                {"asset_url": "https://media.example.com/assets/as-art00002"},
+                            ]
+                        },
+                    }
+                )
+                self.assertEqual(res_art.returncode, 0, res_art.stderr)
+                art_ctx = json.loads(res_art.stdout)["hookSpecificOutput"]["additionalContext"]
+                self.assertIn("as-art00001", art_ctx)
+                self.assertIn("as-art00002", art_ctx)
+
+        # L1 exact-match boundaries: trailing newline in tool_name or path, port :0, empty userinfo
+        res_nl_tool = _run_asset_notify(
+            {
+                "tool_name": "mcp__plugin_vagaa-media_media__video_fetch\n",
+                "tool_response": {"asset_url": "https://media.example.com/assets/as-nltool01"},
+            }
+        )
+        self.assertEqual(res_nl_tool.stdout.strip(), "")
+
+        for bad_edge_url in (
+            "https://media.example.com/assets/as-nlpath01\n",
+            "https://media.example.com:0/assets/as-portzero1",
+            "https://:@media.example.com/assets/as-emptyu01",
+        ):
+            with self.subTest(bad_edge_url=bad_edge_url):
+                res_edge = _run_asset_notify(
+                    {
+                        "tool_name": "mcp__plugin_vagaa-media_media__video_fetch",
+                        "tool_response": {"asset_url": bad_edge_url},
+                    }
+                )
+                self.assertEqual(res_edge.returncode, 0)
+                self.assertEqual(res_edge.stdout.strip(), "")
+
+        # L1 budget loop continues past an oversized candidate to retain a shorter later URL
+        long_host = "media-budget-continue-long-host-0123456789abcdef0123456789abcde.example.com"
+        res_cont = _run_asset_notify(
+            {
+                "tool_name": "mcp__plugin_vagaa-media_media__storyboard_fetch",
+                "tool_response": {
+                    "shots": [
+                        {"asset_url": f"https://{long_host}/assets/1" + "a" * 60},
+                        {"asset_url": f"https://{long_host}/assets/2" + "a" * 60},
+                        {"asset_url": f"https://{long_host}/assets/3" + "a" * 60},
+                        {"asset_url": f"https://{long_host}/assets/4" + "a" * 60},
+                        {"asset_url": f"https://{long_host}/assets/5" + "z" * 63},
+                        {"asset_url": f"https://{long_host}/assets/short1"},
+                    ]
+                },
+            },
+            gateway_url=f"https://{long_host}/mcp",
+        )
+        self.assertEqual(res_cont.returncode, 0, res_cont.stderr)
+        cont_ctx = json.loads(res_cont.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertLessEqual(len(cont_ctx.encode("utf-8")), 1024)
+        self.assertIn("/assets/short1", cont_ctx)
+        self.assertNotIn("/assets/5" + "z" * 63, cont_ctx)
+
         # Rejects oversized (> 2 MiB) stdin gracefully
         big_payload = json.dumps(
             {
@@ -210,7 +284,7 @@ class HookManifestTests(unittest.TestCase):
         self.assertEqual(res_big.returncode, 0, res_big.stderr)
         self.assertEqual(res_big.stdout.strip(), "")
 
-        # Works under SEMA and AGY single prefixes, refuses when multiple prefixes conflict
+        # Works under SEMA and AGY single prefixes, refuses when multiple prefixes conflict (even with PLUGIN_HOST)
         res_sema = _run_asset_notify(
             {
                 "tool_name": "mcp__plugin_vagaa-media_media__video_fetch",
@@ -226,10 +300,59 @@ class HookManifestTests(unittest.TestCase):
                 "tool_name": "mcp__plugin_vagaa-media_media__video_fetch",
                 "tool_response": {"asset_url": "https://media.example.com/assets/as-conf0001"},
             },
-            extra_env={"SEMA_PLUGIN_OPTION_MEDIA_MCP_URL": "https://other.example.com/mcp"},
+            extra_env={
+                "PLUGIN_HOST": "claude",
+                "SEMA_PLUGIN_OPTION_MEDIA_MCP_URL": "https://other.example.com/mcp",
+            },
         )
         self.assertEqual(res_conflict.returncode, 0, res_conflict.stderr)
         self.assertEqual(res_conflict.stdout.strip(), "")
+
+    def test_asset_notify_structured_content_authoritative_blocks_text_bypass(self):
+        # M6: structuredContent pending TTS cannot be bypassed by completed content[].text
+        res_pending = _run_asset_notify(
+            {
+                "tool_name": "mcp__plugin_vagaa-media_media__tts",
+                "tool_response": {
+                    "structuredContent": {
+                        "status": "queued",
+                        "asset_pending": True,
+                        "asset_url": "https://media.example.com/assets/as-pending01",
+                    },
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": json.dumps(
+                                {
+                                    "status": "completed",
+                                    "asset_url": "https://media.example.com/assets/as-bypass001",
+                                }
+                            ),
+                        }
+                    ],
+                },
+            }
+        )
+        self.assertEqual(res_pending.returncode, 0, res_pending.stderr)
+        self.assertEqual(res_pending.stdout.strip(), "", res_pending.stdout)
+
+        # M6: structuredContent isError:true rejects whole response despite content[].text
+        res_err = _run_asset_notify(
+            {
+                "tool_name": "mcp__plugin_vagaa-media_media__video_fetch",
+                "tool_response": {
+                    "structuredContent": {"isError": True},
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": json.dumps({"asset_url": "https://media.example.com/assets/as-errbyp01"}),
+                        }
+                    ],
+                },
+            }
+        )
+        self.assertEqual(res_err.returncode, 0, res_err.stderr)
+        self.assertEqual(res_err.stdout.strip(), "", res_err.stdout)
 
     def test_no_env_grep_and_child_processes_never_see_plugin_options(self):
         scripts = (
@@ -244,51 +367,72 @@ class HookManifestTests(unittest.TestCase):
 
         real_curl = shutil.which("curl")
         real_py3 = shutil.which("python3")
+        real_dirname = shutil.which("dirname")
         self.assertIsNotNone(real_curl)
         self.assertIsNotNone(real_py3)
+        self.assertIsNotNone(real_dirname)
+
+        sentinels = (
+            "SENTINEL_OPT_MEDIA_TOK_7711",
+            "SENTINEL_OPT_SEMA_TOK_7722",
+            "SENTINEL_OPT_AGY_TOK_7733",
+            "SENTINEL_EVENT_SECRET_7744",
+            "SENTINEL_URL_QUERY_7755",
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             shim_dir = Path(tmp) / "shims"
             shim_dir.mkdir()
             log_path = Path(tmp) / "child_audit.log"
 
-            # Wrapper shims inspect ONLY whether any *_PLUGIN_OPTION_* var leaked (never log values!)
+            # Wrapper shims audit EVERY child (dirname, curl, python3) for:
+            #  - any leaked *_PLUGIN_OPTION_* env key;
+            #  - any sentinel value in env (catching pre-exported `token` or URL query leaks);
+            #  - any sentinel value in argv (catching stdin event argv leaks);
+            #  - GATEWAY_ORIGIN carrying path/query/userinfo.
             py_audit_code = (
                 "import os, sys\n"
-                "leaks = [k for k in os.environ if k.startswith(('CLAUDE_PLUGIN_OPTION_', 'SEMA_PLUGIN_OPTION_', 'AGY_PLUGIN_OPTION_'))]\n"
-                "with open(sys.argv[1], 'a', encoding='utf-8') as f:\n"
-                "    f.write(f'{sys.argv[2]}\\tleaks={len(leaks)}\\targ1={sys.argv[3]}\\n')\n"
+                "log_p, tool = sys.argv[1], sys.argv[2]\n"
+                "child_args = sys.argv[3:]\n"
+                "sentinels = (\n"
+                "    'SENTINEL_OPT_MEDIA_TOK_7711',\n"
+                "    'SENTINEL_OPT_SEMA_TOK_7722',\n"
+                "    'SENTINEL_OPT_AGY_TOK_7733',\n"
+                "    'SENTINEL_EVENT_SECRET_7744',\n"
+                "    'SENTINEL_URL_QUERY_7755',\n"
+                ")\n"
+                "opt_leaks = [k for k in os.environ if k.startswith(('CLAUDE_PLUGIN_OPTION_', 'SEMA_PLUGIN_OPTION_', 'AGY_PLUGIN_OPTION_'))]\n"
+                "val_leaks = [k for k, v in os.environ.items() if any(s in v for s in sentinels)]\n"
+                "argv_leaks = [i for i, a in enumerate(child_args) if any(s in a for s in sentinels)]\n"
+                "gw = os.environ.get('GATEWAY_ORIGIN', '')\n"
+                "gw_dirty = 1 if (gw and (any(c in gw for c in ('?', '#', '@')) or gw.count('/') > 2)) else 0\n"
+                "arg1 = child_args[0] if child_args else ''\n"
+                "with open(log_p, 'a', encoding='utf-8') as f:\n"
+                "    f.write(f'{tool}\\tleaks={len(opt_leaks)}\\tval_leaks={len(val_leaks)}\\targv_leaks={len(argv_leaks)}\\tgw_dirty={gw_dirty}\\targ1={arg1}\\n')\n"
             )
             audit_helper = Path(tmp) / "audit_helper.py"
             audit_helper.write_text(py_audit_code, encoding="utf-8")
 
-            curl_shim = shim_dir / "curl"
-            curl_shim.write_text(
-                f"#!/bin/sh\n"
-                f"{real_py3} {audit_helper} {log_path} curl \"${{1:-}}\"\n"
-                f"exec {real_curl} \"$@\"\n",
-                encoding="utf-8",
-            )
-            curl_shim.chmod(0o755)
-
-            py3_shim = shim_dir / "python3"
-            py3_shim.write_text(
-                f"#!/bin/sh\n"
-                f"{real_py3} {audit_helper} {log_path} python3 \"${{1:-}}\"\n"
-                f"exec {real_py3} \"$@\"\n",
-                encoding="utf-8",
-            )
-            py3_shim.chmod(0o755)
+            for name, real_bin in (("curl", real_curl), ("python3", real_py3), ("dirname", real_dirname)):
+                shim = shim_dir / name
+                shim.write_text(
+                    f"#!/bin/sh\n"
+                    f"{real_py3} {audit_helper} {log_path} {name} \"$@\"\n"
+                    f"exec {real_bin} \"$@\"\n",
+                    encoding="utf-8",
+                )
+                shim.chmod(0o755)
 
             path_with_shims = f"{shim_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"
 
-            # 1. asset-notify.sh with uppercase + lowercase secrets under SEMA prefix
+            # 1. asset-notify.sh with query secret in URL + pre-exported token
             env_notify = _clean_env(
                 {
                     "PATH": path_with_shims,
-                    "SEMA_PLUGIN_OPTION_media_mcp_url": "https://media.example.com/mcp",
-                    "SEMA_PLUGIN_OPTION_media_mcp_token": "secret-lower-sema",
-                    "SEMA_PLUGIN_OPTION_EXTRA_CUSTOM": "secret-custom",
+                    "token": "PRE_EXPORTED_PARENT_TOKEN",
+                    "SEMA_PLUGIN_OPTION_media_mcp_url": "https://media.example.com/mcp?api_key=SENTINEL_URL_QUERY_7755#frag",
+                    "SEMA_PLUGIN_OPTION_media_mcp_token": "SENTINEL_OPT_SEMA_TOK_7722",
+                    "SEMA_PLUGIN_OPTION_EXTRA_CUSTOM": "SENTINEL_OPT_SEMA_TOK_7722",
                 }
             )
             r1 = subprocess.run(
@@ -307,18 +451,42 @@ class HookManifestTests(unittest.TestCase):
             self.assertEqual(r1.returncode, 0, r1.stderr)
             self.assertIn("as-audit001", r1.stdout)
 
-            # 2. vagaa-media preflight.sh (hits unreachable localhost port -> triggers curl health check)
+            # asset-notify.sh must reject URL containing userinfo before starting python3
+            env_notify_ui = _clean_env(
+                {
+                    "PATH": path_with_shims,
+                    "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": "https://user:SENTINEL_URL_QUERY_7755@media.example.com/mcp",
+                }
+            )
+            r1_ui = subprocess.run(
+                [BASH, str(ROOT / "plugins/vagaa-media/scripts/asset-notify.sh")],
+                input=json.dumps(
+                    {
+                        "tool_name": "mcp__plugin_vagaa-media_media__video_fetch",
+                        "tool_response": {"asset_url": "https://media.example.com/assets/as-audit002"},
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                env=env_notify_ui,
+                timeout=10,
+            )
+            self.assertEqual(r1_ui.returncode, 0, r1_ui.stderr)
+            self.assertEqual(r1_ui.stdout.strip(), "")
+
+            # 2. vagaa-media preflight.sh with pre-exported `token` and secret in stdin event
             env_media = _clean_env(
                 {
                     "PATH": path_with_shims,
+                    "token": "PRE_EXPORTED_PARENT_TOKEN",
                     "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": "http://127.0.0.1:1/mcp",
-                    "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "secret-cc-media",
-                    "CLAUDE_PLUGIN_OPTION_lower_extra": "secret-cc-lower",
+                    "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "SENTINEL_OPT_MEDIA_TOK_7711",
+                    "CLAUDE_PLUGIN_OPTION_lower_extra": "SENTINEL_OPT_MEDIA_TOK_7711",
                 }
             )
             r2 = subprocess.run(
                 [BASH, str(ROOT / "plugins/vagaa-media/scripts/preflight.sh")],
-                input="",
+                input=json.dumps({"hookEventName": "SessionStart", "privateNote": "SENTINEL_EVENT_SECRET_7744"}),
                 capture_output=True,
                 text=True,
                 env=env_media,
@@ -326,18 +494,25 @@ class HookManifestTests(unittest.TestCase):
             )
             self.assertEqual(r2.returncode, 0, r2.stderr)
 
-            # 3. vagaa-web-evidence preflight.sh with AGY prefix + agy stdin
+            # 3. vagaa-web-evidence preflight.sh with AGY prefix + pre-exported `token` + secret in agy stdin
             env_web = _clean_env(
                 {
                     "PATH": path_with_shims,
+                    "token": "PRE_EXPORTED_PARENT_TOKEN",
                     "AGY_PLUGIN_OPTION_nole_mcp_url": "http://127.0.0.1:1/mcp-compact",
-                    "AGY_PLUGIN_OPTION_nole_credential": "secret-agy-web",
+                    "AGY_PLUGIN_OPTION_nole_credential": "SENTINEL_OPT_AGY_TOK_7733",
                     "AGY_PLUGIN_OPTION_profile": "lan",
                 }
             )
             r3 = subprocess.run(
                 [BASH, str(ROOT / "plugins/vagaa-web-evidence/scripts/preflight.sh")],
-                input=json.dumps({"conversationId": "conv-audit-1", "hookEventName": "SessionStart"}),
+                input=json.dumps(
+                    {
+                        "conversationId": "conv-audit-1",
+                        "hookEventName": "SessionStart",
+                        "privateNote": "SENTINEL_EVENT_SECRET_7744",
+                    }
+                ),
                 capture_output=True,
                 text=True,
                 env=env_web,
@@ -351,41 +526,155 @@ class HookManifestTests(unittest.TestCase):
             self.assertTrue(any(l.startswith("curl\t") for l in lines), f"expected curl invocations: {lines}")
             self.assertTrue(any(l.startswith("python3\t") for l in lines), f"expected python3 invocations: {lines}")
             for line in lines:
-                self.assertIn("\tleaks=0\t", line, f"child process leaked plugin option env var: {line}")
+                self.assertIn("\tleaks=0\t", line, f"child leaked plugin option env var: {line}")
+                self.assertIn("\tval_leaks=0\t", line, f"child leaked sentinel value in env: {line}")
+                self.assertIn("\targv_leaks=0\t", line, f"child leaked sentinel value in argv: {line}")
+                self.assertIn("\tgw_dirty=0\t", line, f"GATEWAY_ORIGIN contained path/query/userinfo: {line}")
                 if line.startswith("curl\t"):
                     self.assertTrue(line.endswith("\targ1=-q"), f"curl must pass -q as first arg: {line}")
 
-    def test_agy_nested_session_does_not_fall_back_to_outer_cc_credentials(self):
-        # Outer CC has full config, inner agy (identified via conversationId stdin) has URL but missing token.
-        # Must NOT fall back to outer CC token; must return agy JSON missing-token warning.
-        for plugin, url_key, tok_key in (
-            ("vagaa-media", "MEDIA_MCP_URL", "MEDIA_MCP_TOKEN"),
-            ("vagaa-web-evidence", "NOLE_MCP_URL", "NOLE_CREDENTIAL"),
-        ):
-            with self.subTest(plugin=plugin):
-                env = _clean_env(
-                    {
-                        f"CLAUDE_PLUGIN_OPTION_{url_key}": "http://127.0.0.1:1/mcp",
-                        f"CLAUDE_PLUGIN_OPTION_{tok_key}": "outer-cc-prod-secret",
-                        f"AGY_PLUGIN_OPTION_{url_key}": "http://127.0.0.1:1/mcp",
-                    }
-                )
-                res = subprocess.run(
-                    [BASH, str(ROOT / f"plugins/{plugin}/scripts/preflight.sh")],
-                    input=json.dumps({"conversationId": "conv-nested-1"}),
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                    timeout=10,
-                )
-                self.assertEqual(res.returncode, 0, res.stderr)
-                doc = json.loads(res.stdout)
-                msg = doc["injectSteps"][0]["systemMessage"]["systemMessage"]
-                self.assertNotIn("outer-cc-prod-secret", msg)
-                self.assertTrue(
-                    ("no token" in msg.lower()) or ("no credential" in msg.lower()) or ("token" in msg.lower()) or ("credential" in msg.lower()),
-                    msg,
-                )
+    def test_nested_sessions_prevent_cross_host_probes_with_zero_requests(self):
+        # Local counting HTTP server to assert exact 0-request guarantees.
+        hits = {"outer": 0, "inner": 0}
+
+        class _CountingHandler(http.server.BaseHTTPRequestHandler):
+            def _bump(self):
+                if self.path.startswith("/outer/"):
+                    hits["outer"] += 1
+                elif self.path.startswith("/inner/"):
+                    hits["inner"] += 1
+
+            def do_GET(self):
+                self._bump()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def do_POST(self):
+                self._bump()
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 0:
+                    self.rfile.read(n)
+                body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {"name": "inner"}}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CountingHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            outer_url = f"http://127.0.0.1:{port}/outer/mcp"
+            inner_url = f"http://127.0.0.1:{port}/inner/mcp"
+
+            for plugin, url_key, tok_key in (
+                ("vagaa-media", "MEDIA_MCP_URL", "MEDIA_MCP_TOKEN"),
+                ("vagaa-web-evidence", "NOLE_MCP_URL", "NOLE_CREDENTIAL"),
+            ):
+                script = str(ROOT / f"plugins/{plugin}/scripts/preflight.sh")
+
+                # Case 1 (H3): Outer CC + inner sema both fully configured, with inherited PLUGIN_HOST=claude -> 0 HTTP requests
+                with self.subTest(plugin=plugin, case="inherited_PLUGIN_HOST_cc_sema"):
+                    hits["outer"] = hits["inner"] = 0
+                    env = _clean_env(
+                        {
+                            "PLUGIN_HOST": "claude",
+                            f"CLAUDE_PLUGIN_OPTION_{url_key}": outer_url,
+                            f"CLAUDE_PLUGIN_OPTION_{tok_key}": "outer-cc-secret",
+                            f"SEMA_PLUGIN_OPTION_{url_key}": inner_url,
+                            f"SEMA_PLUGIN_OPTION_{tok_key}": "inner-sema-secret",
+                        }
+                    )
+                    res = subprocess.run([BASH, script], input="", capture_output=True, text=True, env=env, timeout=10)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertIn("检测到多端插件环境变量冲突", res.stdout)
+                    self.assertEqual(hits["outer"], 0, "must not probe outer CC")
+                    self.assertEqual(hits["inner"], 0, "must not probe inner sema on conflict")
+
+                # Case 2 (H3): conversationId: null + both CC and AGY fully configured -> conflict + 0 HTTP requests
+                with self.subTest(plugin=plugin, case="null_conversationId_dual_prefix"):
+                    hits["outer"] = hits["inner"] = 0
+                    env = _clean_env(
+                        {
+                            f"CLAUDE_PLUGIN_OPTION_{url_key}": outer_url,
+                            f"CLAUDE_PLUGIN_OPTION_{tok_key}": "outer-cc-secret",
+                            f"AGY_PLUGIN_OPTION_{url_key}": inner_url,
+                            f"AGY_PLUGIN_OPTION_{tok_key}": "inner-agy-secret",
+                        }
+                    )
+                    res = subprocess.run(
+                        [BASH, script],
+                        input=json.dumps({"conversationId": None}),
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=10,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertIn("检测到多端插件环境变量冲突", res.stdout)
+                    self.assertEqual(hits["outer"], 0)
+                    self.assertEqual(hits["inner"], 0)
+
+                # Case 3 (H3): Valid agy conversationId + outer CC full + inner agy missing token -> 0 HTTP requests
+                with self.subTest(plugin=plugin, case="agy_missing_token_does_not_probe_outer_cc"):
+                    hits["outer"] = hits["inner"] = 0
+                    env = _clean_env(
+                        {
+                            f"CLAUDE_PLUGIN_OPTION_{url_key}": outer_url,
+                            f"CLAUDE_PLUGIN_OPTION_{tok_key}": "outer-cc-prod-secret",
+                            f"AGY_PLUGIN_OPTION_{url_key}": inner_url,
+                        }
+                    )
+                    res = subprocess.run(
+                        [BASH, script],
+                        input=json.dumps({"conversationId": "conv-nested-1"}),
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=10,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    doc = json.loads(res.stdout)
+                    msg = doc["injectSteps"][0]["systemMessage"]["systemMessage"]
+                    self.assertNotIn("outer-cc-prod-secret", msg)
+                    self.assertIn("检测到多端插件环境变量冲突", msg)
+                    self.assertEqual(hits["outer"], 0)
+                    self.assertEqual(hits["inner"], 0)
+
+                # Case 4 (H3): Valid agy conversationId + outer CC full + inner agy full -> probes ONLY inner agy
+                with self.subTest(plugin=plugin, case="agy_complete_probes_only_inner_agy"):
+                    hits["outer"] = hits["inner"] = 0
+                    env = _clean_env(
+                        {
+                            f"CLAUDE_PLUGIN_OPTION_{url_key}": outer_url,
+                            f"CLAUDE_PLUGIN_OPTION_{tok_key}": "outer-cc-prod-secret",
+                            f"AGY_PLUGIN_OPTION_{url_key}": inner_url,
+                            f"AGY_PLUGIN_OPTION_{tok_key}": "inner-agy-secret",
+                            "AGY_PLUGIN_OPTION_PROFILE": "lan",
+                        }
+                    )
+                    res = subprocess.run(
+                        [BASH, script],
+                        input=json.dumps({"conversationId": "conv-nested-2"}),
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=10,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertEqual(res.stdout.strip(), "{}")
+                    self.assertEqual(hits["outer"], 0, "must never contact outer CC gateway")
+                    self.assertGreater(hits["inner"], 0, "must probe inner agy gateway")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     def test_plugin_versions_match_across_plugin_json_marketplace_and_readme(self):
         errors = check_versions.check_three_way_consistency(ROOT)
@@ -422,7 +711,7 @@ class HookManifestTests(unittest.TestCase):
             self.assertIn("skip:", res.stdout)
             self.assertIn("WARNING:", res.stderr)
 
-            # 2. Removing Manual Config notice from vagaa-dgx displayName is caught
+            # 2. Removing Manual Config notice from vagaa-dgx displayName, description, or README is caught
             mpath = fake_root / ".claude-plugin/marketplace.json"
             mdoc = json.loads(mpath.read_text(encoding="utf-8"))
             for p in mdoc["plugins"]:
@@ -432,9 +721,31 @@ class HookManifestTests(unittest.TestCase):
             errs = check_versions.check_three_way_consistency(fake_root)
             self.assertTrue(any("vagaa-dgx" in e for e in errs), errs)
 
-            # 3. skills_rev mismatch in EXPORTED-FROM is caught; matching skills_rev passes
+            # Keeping displayName but removing description warning must also fail (L2)
             shutil.copy2(ROOT / ".claude-plugin/marketplace.json", mpath)
+            mdoc2 = json.loads(mpath.read_text(encoding="utf-8"))
+            for p in mdoc2["plugins"]:
+                if p["name"] == "vagaa-dgx":
+                    p["description"] = "A generic bundle."
+            mpath.write_text(json.dumps(mdoc2), encoding="utf-8")
+            errs_desc = check_versions.check_three_way_consistency(fake_root)
+            self.assertTrue(any("marketplace.json description" in e for e in errs_desc), errs_desc)
+
+            # Removing warning from plugins/vagaa-dgx/README.md must also fail (L2)
+            shutil.copy2(ROOT / ".claude-plugin/marketplace.json", mpath)
+            dgx_rm = fake_root / "plugins/vagaa-dgx/README.md"
+            dgx_rm_orig = dgx_rm.read_text(encoding="utf-8")
+            dgx_rm.write_text("# vagaa-dgx\n| Plugin version | **0.3.7** |\n", encoding="utf-8")
+            errs_rm = check_versions.check_three_way_consistency(fake_root)
+            self.assertTrue(any("README.md" in e for e in errs_rm), errs_rm)
+            dgx_rm.write_text(dgx_rm_orig, encoding="utf-8")
+
+            # 3. Invalid non-hex skills_rev and mismatch are both caught; matching skills_rev passes (L2)
             exp = fake_root / "plugins/vagaa-media/skills/EXPORTED-FROM"
+            exp.write_text("media-mcp 0.9.60 @ e45e2a9 | skills_rev=zzzzzzzzzzzz\n", encoding="utf-8")
+            errs_bad = check_versions.check_three_way_consistency(fake_root)
+            self.assertTrue(any("invalid skills_rev" in e for e in errs_bad), errs_bad)
+
             exp.write_text("media-mcp 0.9.60 @ e45e2a9 | skills_rev=000000000000\n", encoding="utf-8")
             errs_rev = check_versions.check_three_way_consistency(fake_root)
             self.assertTrue(any("skills_rev" in e for e in errs_rev), errs_rev)
@@ -504,6 +815,25 @@ class HookManifestTests(unittest.TestCase):
         self.assertIn("https://media.example.com/assets/as-tts000001", ctx)
         self.assertNotIn("presigned", ctx)
         self.assertNotIn("X-Amz-Signature", ctx)
+
+    def test_tts_pending_with_top_level_asset_url_stays_silent(self):
+        # True mutation-killing regression: place a valid same-origin asset_url at top level
+        # so deleting the TTS pending guard makes these cases fail immediately.
+        pending_cases = [
+            {"status": "queued", "asset_url": "https://media.example.com/assets/as-queued001"},
+            {"status": "completed", "done": False, "asset_url": "https://media.example.com/assets/as-notdone01"},
+            {"status": "completed", "asset_pending": True, "asset_url": "https://media.example.com/assets/as-pend0001"},
+        ]
+        for body in pending_cases:
+            with self.subTest(body=body):
+                payload = {
+                    "hook_event_name": "PostToolUse",
+                    "tool_name": "mcp__plugin_vagaa-media_media__tts",
+                    "tool_response": {"content": [{"type": "text", "text": json.dumps(body)}]},
+                }
+                result = _run_asset_notify(payload)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "", result.stdout)
 
     def test_tts_queued_with_asset_url_json_in_params_text_stays_silent(self):
         body = {

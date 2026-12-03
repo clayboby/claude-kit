@@ -514,6 +514,109 @@ class SyncMediaSkillsTests(unittest.TestCase):
             self.assertEqual(bad_res.returncode, 2, bad_res.stdout + bad_res.stderr)
             self.assertIn("new_media_fetch", bad_res.stderr)
 
+    def test_o_static_gate_blocks_augassign_duplicate_assign_extra_post_group_empty_hooks_and_missing_regex(self):
+        # M7: AugAssign (+=) on ASSET_PRODUCER_TOOLS must fail exit 2
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            meta_py = media_repo / "media_mcp/_skills_meta.py"
+            meta_py.parent.mkdir(parents=True)
+            meta_py.write_text(
+                'ASSET_PRODUCER_TOOLS = ("video_fetch", "image_fetch", "music_fetch", "storyboard_fetch", "director_fetch", "workflow_fetch", "tts")\n'
+                'ASSET_PRODUCER_TOOLS += ("sneaky_fetch",)\n',
+                encoding="utf-8",
+            )
+            res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("augmented", res.stderr.lower())
+
+        # M7: Duplicate assignment to ASSET_PRODUCER_TOOLS must fail exit 2
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            meta_py = media_repo / "media_mcp/_skills_meta.py"
+            meta_py.parent.mkdir(parents=True)
+            meta_py.write_text(
+                'ASSET_PRODUCER_TOOLS = ("video_fetch", "image_fetch", "music_fetch", "storyboard_fetch", "director_fetch", "workflow_fetch", "tts")\n'
+                'ASSET_PRODUCER_TOOLS = ("video_fetch", "image_fetch", "music_fetch", "storyboard_fetch", "director_fetch", "workflow_fetch", "tts")\n',
+                encoding="utf-8",
+            )
+            res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("exactly once", res.stderr.lower())
+
+        # M7: Adding a second broad PostToolUse group in hooks.json must fail exit 2
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            hp = kit_repo / "plugins/vagaa-media/hooks/hooks.json"
+            hdoc = json.loads(hp.read_text(encoding="utf-8"))
+            hdoc["hooks"]["PostToolUse"].append({"matcher": ".+", "hooks": [{"type": "command", "command": "true"}]})
+            hp.write_text(json.dumps(hdoc), encoding="utf-8")
+            res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("exactly 1", res.stderr.lower())
+
+        # M7 + false-green #4: Emptying PostToolUse[0].hooks while keeping matcher must fail exit 2
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            hp = kit_repo / "plugins/vagaa-media/hooks/hooks.json"
+            hdoc = json.loads(hp.read_text(encoding="utf-8"))
+            hdoc["hooks"]["PostToolUse"][0]["hooks"] = []
+            hp.write_text(json.dumps(hdoc), encoding="utf-8")
+            res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("non-empty", res.stderr.lower())
+
+        # M7: Removing internal tool whitelist regex from asset-notify.sh must fail exit 2 (never silently skip)
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            np = kit_repo / "plugins/vagaa-media/scripts/asset-notify.sh"
+            np.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("whitelist regex", res.stderr.lower())
+
+    def test_p_brief_zh_semantic_fallback_and_check_versions_stderr_passthrough(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            brief = media_repo / "media_mcp/descriptions/brief_zh.json"
+            brief.parent.mkdir(parents=True)
+            # Rich descriptions with asset_url markers: status-only *_fetch must NOT cause false block
+            rich_tools = {
+                "video_fetch": "返回预签名地址及稳定 asset_url (/assets/<id>)",
+                "image_fetch": "返回预签名地址及稳定 asset_url (/assets/<id>)",
+                "music_fetch": "返回预签名地址及稳定 asset_url (/assets/<id>)",
+                "storyboard_fetch": "返回稳定 asset_url (/assets/<id>)",
+                "director_fetch": "返回 asset_url、artifacts[]",
+                "workflow_fetch": "返回稳定 asset_url (/assets/<id>)",
+                "tts": "返回预签名 WAV 及稳定 asset_url (/assets/<id>)",
+                "embed_batch_fetch": "批量向量 JSONL，带 asset_url",
+                "asset_get": "查询已有作品的 asset_url",
+                "status_only_fetch": "仅返回当前队列状态，不产出作品",
+            }
+            brief.write_text(json.dumps(rich_tools, ensure_ascii=False), encoding="utf-8")
+            ok_res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
+
+            # Adding a non-_fetch tool that produces asset_url MUST be caught (exit 2)
+            rich_tools["voice_clone"] = "克隆音色并存入作品库，返回稳定 asset_url (/assets/<id>)"
+            brief.write_text(json.dumps(rich_tools, ensure_ascii=False), encoding="utf-8")
+            bad_res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(bad_res.returncode, 2, bad_res.stdout + bad_res.stderr)
+            self.assertIn("voice_clone", bad_res.stderr)
+
+        # L2: check_versions.py missing KIT_BASE_REF WARNING on stderr must NOT be swallowed
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            src = media_repo / "skills_fixture/media-production/SKILL.md"
+            src.write_text(src.read_text(encoding="utf-8") + "\n<!-- trigger sync -->\n", encoding="utf-8")
+            res = _run_sync(
+                kit_repo,
+                [str(media_repo)],
+                tmpdir=tmpdir,
+                extra_env={"KIT_BASE_REF": "refs/heads/no-such-base-ref"},
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("WARNING:", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -33,9 +33,11 @@ expect_empty() { # name actual
   if [ -z "$2" ]; then ok "$1"; else no "$1" "(no output)" "$2"; fi
 }
 
-# Run a command with all three plugin option prefixes stripped first.
+# Run a command with all three plugin option prefixes and host vars stripped first.
 run_clean() {
   env \
+    -u PLUGIN_HOST \
+    -u token \
     -u CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL \
     -u CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN \
     -u CLAUDE_PLUGIN_OPTION_SURFACE \
@@ -98,6 +100,8 @@ for bad in \
   'https://media.example.com/assets/abc123def/../../../etc/passwd' \
   'https://media.example.com/assets/abc123def/evil' \
   'https://user:pw@media.example.com/assets/abc123def' \
+  'https://:@media.example.com/assets/abc123def' \
+  'https://media.example.com:0/assets/abc123def' \
   'https://media.example.com/assets/ab' \
   'https://media.example.com/admin/tokens' \
   'https://media.example.com/assets/abc123def?sig=leak'
@@ -129,12 +133,21 @@ print(json.dumps({"tool_name": "mcp__plugin_vagaa-media_media__storyboard_fetch"
   | notify | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["hookSpecificOutput"]["additionalContext"].splitlines()))')"
 expect_eq "relays at most 5 URLs (storyboard_fetch shots[])" "5" "$count"
 
-bytes="$(python3 -c '
-import json
+# 5 same-origin URLs whose combined formatted lines exceed 1024 UTF-8 bytes (~1150B),
+# proving the 1 KiB budget actually trims output (deleting the cap fails this assertion).
+budget_host="media-budget-test-long-subdomain-0123456789abcdef0123456789.example.com"
+bytes_check="$(python3 -c '
+import json, sys
+host = sys.argv[1]
 print(json.dumps({"tool_name": "mcp__plugin_vagaa-media_media__storyboard_fetch", "tool_response": {"shots": [
-    {"asset_url": "https://media.example.com/assets/" + str(i) + "b"*60} for i in range(5)]}}))' \
-  | notify | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["hookSpecificOutput"]["additionalContext"].encode()) <= 1024)')"
-expect_eq "keeps additionalContext within 1 KB" "True" "$bytes"
+    {"asset_url": f"https://{host}/assets/{i}" + "b"*60} for i in range(5)]}}))' "$budget_host" \
+  | notify "https://${budget_host}/mcp" | python3 -c '
+import json, sys
+ctx = json.load(sys.stdin)["hookSpecificOutput"]["additionalContext"]
+b = len(ctx.encode("utf-8"))
+n = len(ctx.splitlines())
+print("ok" if (b <= 1024 and 0 < n < 5) else f"bad(bytes={b},lines={n})")')"
+expect_eq "enforces 1 KB budget when 5 same-origin lines exceed 1024B" "ok" "$bytes_check"
 
 expect_empty "emits nothing when the response carries no asset_url" \
   "$(printf '{"tool_name":"mcp__plugin_vagaa-media_media__video_fetch","tool_response":{"url":null,"status":"running"}}' | notify)"
@@ -253,16 +266,22 @@ expect_empty "omitted surface stays silent when healthy" \
   "$(run_clean CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL="$STUB/ok/mcp" CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN="$SECRET" "$BASH_BIN" "$MEDIA/scripts/preflight.sh" </dev/null)"
 expect_empty "surface=compact on /mcp no longer emits noise" "$(media_pre ok compact)"
 expect_empty "accepts multi-line SSE JSON-RPC 2.0 response" "$(media_pre sse-multiline)"
+expect_empty "accepts SSE with unknown standard field name" "$(media_pre sse-unknown-field)"
+expect_empty "treats -32601 Method not found as discover_unsupported (silent)" "$(media_pre discover-unsupported)"
+expect_contains "rejects SSE missing trailing blank line before EOF" "not with MCP JSON-RPC" "$(media_pre sse-eof)"
+expect_contains "rejects SSE id=1 error followed by id=1 result (never overwrites error)" "JSON-RPC error" "$(media_pre sse-error-then-ok)"
 expect_contains "reports a rejected token" "rejected the configured token" "$(media_pre 401)"
 expect_contains "reports a missing MCP endpoint" "no MCP endpoint at the configured URL" "$(media_pre 404)"
 expect_contains "reports a non-JSON-RPC answer" "not with MCP JSON-RPC" "$(media_pre garbage)"
 expect_contains "rejects HTML proxy page containing fake data: line" "not with MCP JSON-RPC" "$(media_pre html-fake-data)"
-expect_contains "rejects HTTP 200 JSON-RPC error (never ok)" "JSON-RPC error" "$(media_pre rpc-error)"
+expect_contains "rejects HTTP 200 non--32601 JSON-RPC error (never ok)" "JSON-RPC error" "$(media_pre rpc-error)"
 expect_contains "rejects JSON-RPC wrong id" "not with MCP JSON-RPC" "$(media_pre wrong-id)"
 expect_contains "rejects JSON-RPC non-dict result" "not with MCP JSON-RPC" "$(media_pre non-dict-result)"
 expect_contains "rejects HTTP 500 JSON-RPC" "not with MCP JSON-RPC" "$(media_pre 500-rpc)"
 expect_contains "rejects oversized response body" "not with MCP JSON-RPC" "$(media_pre oversized)"
 expect_contains "reports a probe timeout" "did not answer in 3s" "$(media_pre slow)"
+expect_contains "reports wrong Bearer token rejected by stub (proves Authorization header sent)" "rejected the configured token" \
+  "$(run_clean CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL="$STUB/ok/mcp" CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN="wrong-token" "$BASH_BIN" "$MEDIA/scripts/preflight.sh" </dev/null)"
 expect_contains "reports an unreachable gateway" "unreachable (no answer in 3s)" \
   "$(run_clean CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL="http://127.0.0.1:1/mcp" CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN="$SECRET" "$BASH_BIN" "$MEDIA/scripts/preflight.sh" </dev/null)"
 expect_contains "reports an unconfigured gateway" "not configured" \
@@ -291,15 +310,30 @@ sema_ok="$(run_clean SEMA_PLUGIN_OPTION_MEDIA_MCP_URL="$STUB/ok/mcp" SEMA_PLUGIN
 expect_empty "sema single prefix passes silently when healthy" "$sema_ok"
 
 ambig_out="$(run_clean \
+  PLUGIN_HOST="claude" \
   CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL="$STUB/record/ambig/mcp" \
   CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN="$SECRET" \
   SEMA_PLUGIN_OPTION_MEDIA_MCP_URL="$STUB/record/ambig/mcp" \
   SEMA_PLUGIN_OPTION_MEDIA_MCP_TOKEN="other-secret" \
   "$BASH_BIN" "$MEDIA/scripts/preflight.sh" </dev/null)"
-expect_contains "refuses ambiguous multi-prefix nested session" "检测到多端插件环境变量冲突" "$ambig_out"
+expect_contains "refuses ambiguous multi-prefix even with inherited PLUGIN_HOST=claude" "检测到多端插件环境变量冲突" "$ambig_out"
 expect_eq "ambiguous nested session sends zero HTTP requests" "0" "$(curl -q -s "$STUB/hits/ambig")"
 
-# min_plugin_version lower-bound check
+null_cid_out="$(printf '{"conversationId":null}' | run_clean \
+  CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL="$STUB/record/nullcid/mcp" \
+  CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN="$SECRET" \
+  AGY_PLUGIN_OPTION_MEDIA_MCP_URL="$STUB/record/nullcid/mcp" \
+  AGY_PLUGIN_OPTION_MEDIA_MCP_TOKEN="$SECRET" \
+  "$BASH_BIN" "$MEDIA/scripts/preflight.sh")"
+expect_contains "refuses multi-prefix when conversationId is null" "检测到多端插件环境变量冲突" "$null_cid_out"
+expect_eq "conversationId:null multi-prefix sends zero HTTP requests" "0" "$(curl -q -s "$STUB/hits/nullcid")"
+
+# curl --globoff (-g): brace-expanded URL must never fan out Bearer requests
+glob_url="http://127.0.0.1:{${STUB_PORT},${STUB_PORT}}/record/globmedia/mcp"
+run_clean CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL="$glob_url" CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN="$SECRET" "$BASH_BIN" "$MEDIA/scripts/preflight.sh" </dev/null >/dev/null
+expect_eq "curl -g globoff prevents brace URL expansion (0 hits)" "0" "$(curl -q -s "$STUB/hits/globmedia")"
+
+# min_plugin_version lower-bound check + malformed semver + health 404 dedup
 upg_cc="$(media_pre meta-min-high)"
 expect_contains "min_plugin_version > local triggers 1-line CC upgrade hint" "claude plugin update vagaa-media@claude-kit" "$upg_cc"
 expect_eq "upgrade hint is exactly 1 line" "1" "$(printf '%s\n' "$upg_cc" | wc -l | tr -d ' ')"
@@ -310,10 +344,21 @@ expect_contains "min_plugin_version > local triggers sema upgrade hint" "sema" "
 expect_empty "min_plugin_version == local stays silent even when skills_rev differs" "$(media_pre meta-min-eq)"
 expect_empty "min_plugin_version < local stays silent even when skills_rev differs" "$(media_pre meta-min-low)"
 expect_empty "invalid min_plugin_version stays silent" "$(media_pre meta-bad-semver)"
+expect_empty "leading-zero min_plugin_version (09.0.0) stays silent" "$(media_pre meta-leading-zero)"
+expect_empty "trailing-newline min_plugin_version (9.0.0\\n) stays silent" "$(media_pre meta-trailing-nl)"
+expect_empty "5000-digit min_plugin_version skips upgrade without protocol error" "$(media_pre meta-huge-digits)"
+expect_empty "health 404 + discover ok suppresses stale health 404 warning" "$(media_pre health404-ok)"
+h404_upg="$(media_pre health404-upg)"
+expect_contains "health 404 + discover upgrade emits upgrade hint" "claude plugin update vagaa-media@claude-kit" "$h404_upg"
+expect_eq "health 404 + discover upgrade emits exactly 1 line (no health 404)" "1" "$(printf '%s\n' "$h404_upg" | wc -l | tr -d ' ')"
 
-# agy SessionStart JSON protocol (healthy -> {}, warning -> injectSteps JSON)
+# agy SessionStart JSON protocol (healthy -> {}, >64 KiB large event -> {}, warning -> injectSteps JSON)
 agy_ok="$(printf '{"conversationId":"conv-1"}' | run_clean AGY_PLUGIN_OPTION_MEDIA_MCP_URL="$STUB/ok/mcp" AGY_PLUGIN_OPTION_MEDIA_MCP_TOKEN="$SECRET" "$BASH_BIN" "$MEDIA/scripts/preflight.sh")"
 expect_eq "agy healthy SessionStart outputs {}" "{}" "$agy_ok"
+
+agy_large_ok="$(python3 -c 'import json; print(json.dumps({"conversationId":"conv-big-1","pad":"x"*80000}))' \
+  | run_clean AGY_PLUGIN_OPTION_MEDIA_MCP_URL="$STUB/ok/mcp" AGY_PLUGIN_OPTION_MEDIA_MCP_TOKEN="$SECRET" "$BASH_BIN" "$MEDIA/scripts/preflight.sh")"
+expect_eq "agy >64 KiB event is not truncated and outputs {}" "{}" "$agy_large_ok"
 
 agy_upg="$(printf '{"conversationId":"conv-2"}' | run_clean AGY_PLUGIN_OPTION_MEDIA_MCP_URL="$STUB/meta-min-high/mcp" AGY_PLUGIN_OPTION_MEDIA_MCP_TOKEN="$SECRET" "$BASH_BIN" "$MEDIA/scripts/preflight.sh")"
 agy_upg_valid="$(printf '%s' "$agy_upg" | python3 -c '
@@ -339,11 +384,16 @@ web_pre() { # $1 stub path, $2 profile
 }
 expect_empty "web-evidence: silent when healthy" "$(web_pre ok)"
 expect_empty "web-evidence: accepts multi-line SSE JSON-RPC" "$(web_pre sse-multiline)"
+expect_empty "web-evidence: accepts SSE with unknown standard field" "$(web_pre sse-unknown-field)"
+expect_empty "web-evidence: treats -32601 Method not found as discover_unsupported (silent)" "$(web_pre discover-unsupported)"
+expect_empty "web-evidence: health 404 + discover ok suppresses stale 404 warning" "$(web_pre health404-ok)"
+expect_contains "web-evidence: rejects SSE missing trailing blank line" "not with MCP JSON-RPC" "$(web_pre sse-eof)"
+expect_contains "web-evidence: rejects SSE id=1 error followed by result" "JSON-RPC error" "$(web_pre sse-error-then-ok)"
 expect_contains "web-evidence: names the two-credential rule on 401" \
   "直连填服务令牌,公网填网关密钥,不可互换" "$(web_pre 401)"
 expect_contains "web-evidence: reports a missing endpoint" "no MCP endpoint" "$(web_pre 404)"
 expect_contains "web-evidence: reports a non-JSON-RPC answer" "not with MCP JSON-RPC" "$(web_pre garbage)"
-expect_contains "web-evidence: rejects HTTP 200 JSON-RPC error" "JSON-RPC error" "$(web_pre rpc-error)"
+expect_contains "web-evidence: rejects HTTP 200 non--32601 JSON-RPC error" "JSON-RPC error" "$(web_pre rpc-error)"
 expect_contains "web-evidence: rejects wrong JSON-RPC id" "not with MCP JSON-RPC" "$(web_pre wrong-id)"
 expect_contains "web-evidence: notes an unset profile" "profile is not set" "$(web_pre ok '')"
 expect_contains "web-evidence: notes http under the public profile" "should be https" "$(web_pre ok public)"
@@ -351,9 +401,17 @@ expect_contains "web-evidence: notes http under the public profile" "should be h
 web_agy_ok="$(printf '{"conversationId":"conv-web-1"}' | run_clean AGY_PLUGIN_OPTION_NOLE_MCP_URL="$STUB/ok/mcp-compact" AGY_PLUGIN_OPTION_NOLE_CREDENTIAL="$SECRET" AGY_PLUGIN_OPTION_PROFILE="lan" "$BASH_BIN" "$WEB/scripts/preflight.sh")"
 expect_eq "web-evidence: agy healthy outputs {}" "{}" "$web_agy_ok"
 
-web_ambig="$(run_clean CLAUDE_PLUGIN_OPTION_NOLE_MCP_URL="$STUB/record/webambig/mcp" CLAUDE_PLUGIN_OPTION_NOLE_CREDENTIAL="$SECRET" SEMA_PLUGIN_OPTION_NOLE_MCP_URL="$STUB/record/webambig/mcp" "$BASH_BIN" "$WEB/scripts/preflight.sh" </dev/null)"
-expect_contains "web-evidence: refuses multi-prefix ambiguity" "检测到多端插件环境变量冲突" "$web_ambig"
+web_agy_big="$(python3 -c 'import json; print(json.dumps({"conversationId":"conv-web-big","pad":"y"*80000}))' \
+  | run_clean AGY_PLUGIN_OPTION_NOLE_MCP_URL="$STUB/ok/mcp-compact" AGY_PLUGIN_OPTION_NOLE_CREDENTIAL="$SECRET" AGY_PLUGIN_OPTION_PROFILE="lan" "$BASH_BIN" "$WEB/scripts/preflight.sh")"
+expect_eq "web-evidence: agy >64 KiB event outputs {}" "{}" "$web_agy_big"
+
+web_ambig="$(run_clean PLUGIN_HOST="claude" CLAUDE_PLUGIN_OPTION_NOLE_MCP_URL="$STUB/record/webambig/mcp" CLAUDE_PLUGIN_OPTION_NOLE_CREDENTIAL="$SECRET" SEMA_PLUGIN_OPTION_NOLE_MCP_URL="$STUB/record/webambig/mcp" SEMA_PLUGIN_OPTION_NOLE_CREDENTIAL="$SECRET" "$BASH_BIN" "$WEB/scripts/preflight.sh" </dev/null)"
+expect_contains "web-evidence: refuses multi-prefix ambiguity even with PLUGIN_HOST" "检测到多端插件环境变量冲突" "$web_ambig"
 expect_eq "web-evidence: ambiguous session sends zero HTTP requests" "0" "$(curl -q -s "$STUB/hits/webambig")"
+
+web_glob_url="http://127.0.0.1:{${STUB_PORT},${STUB_PORT}}/record/globweb/mcp-compact"
+run_clean CLAUDE_PLUGIN_OPTION_NOLE_MCP_URL="$web_glob_url" CLAUDE_PLUGIN_OPTION_NOLE_CREDENTIAL="$SECRET" CLAUDE_PLUGIN_OPTION_PROFILE="lan" "$BASH_BIN" "$WEB/scripts/preflight.sh" </dev/null >/dev/null
+expect_eq "web-evidence: curl -g globoff prevents brace URL expansion (0 hits)" "0" "$(curl -q -s "$STUB/hits/globweb")"
 
 leak="$(web_pre 401 | grep -c -e "$SECRET" -e "127.0.0.1")"
 expect_eq "web-evidence: prints neither credential nor URL" "0" "$leak"

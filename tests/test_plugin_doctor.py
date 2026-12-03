@@ -85,6 +85,7 @@ class PluginDoctorTests(unittest.TestCase):
             self.assertIn("vagaa-media@claude-kit", res.stdout)
             self.assertIn("0.5.0", res.stdout)
             self.assertIn("0.4.5", res.stdout)
+            self.assertIn("/tmp/demo-project", res.stdout)
             self.assertIn("claude plugin uninstall vagaa-media@claude-kit --scope project", res.stdout)
             self.assertIn("github", res.stdout)
             self.assertIn("2026-12-03T12:00:00Z", res.stdout)
@@ -96,9 +97,18 @@ class PluginDoctorTests(unittest.TestCase):
             self.assertEqual(len(doc["conflicts"]), 1)
             conflict = doc["conflicts"][0]
             self.assertEqual(conflict["plugin"], "vagaa-media@claude-kit")
-            self.assertIn(
-                "claude plugin uninstall vagaa-media@claude-kit --scope project",
+            self.assertTrue(
+                any(
+                    "/tmp/demo-project" in c
+                    and "claude plugin uninstall vagaa-media@claude-kit --scope project" in c
+                    for c in conflict["cleanup_commands"]
+                ),
                 conflict["cleanup_commands"],
+            )
+            self.assertEqual(conflict["cleanup_actions"][0]["project_path"], "/tmp/demo-project")
+            self.assertEqual(
+                conflict["cleanup_actions"][0]["command"],
+                "claude plugin uninstall vagaa-media@claude-kit --scope project",
             )
             self.assertEqual(doc["marketplaces"][0]["name"], "claude-kit")
             self.assertEqual(doc["marketplaces"][0]["source_type"], "github")
@@ -182,6 +192,143 @@ class PluginDoctorTests(unittest.TestCase):
 
             bad = _run_doctor(cfg, "--unknown-flag")
             self.assertEqual(bad.returncode, 2)
+
+    def test_rejects_symlinks_fifo_and_oversized_files(self):
+        # H4: symlinked installed_plugins.json must be refused (exit 2) without leaking target
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside = base / "outside_secret.json"
+            outside.write_text(
+                json.dumps({"version": 2, "plugins": {"leaked-plugin": [{"scope": "user", "version": "1.0.0"}]}}),
+                encoding="utf-8",
+            )
+            cfg = base / "cfg_file_symlink"
+            pdir = cfg / "plugins"
+            pdir.mkdir(parents=True)
+            (pdir / "installed_plugins.json").symlink_to(outside)
+
+            res = _run_doctor(cfg, "--json")
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertNotIn("leaked-plugin", res.stdout)
+            self.assertIn("symlink", res.stderr.lower())
+
+        # H4: symlinked plugins directory must be refused (exit 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            real_pdir = base / "other_plugins"
+            real_pdir.mkdir()
+            (real_pdir / "installed_plugins.json").write_text('{"version": 2, "plugins": {}}', encoding="utf-8")
+            cfg = base / "cfg_dir_symlink"
+            cfg.mkdir()
+            (cfg / "plugins").symlink_to(real_pdir)
+
+            res = _run_doctor(cfg, "--json")
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("symlink", res.stderr.lower())
+
+        # M8/H4: FIFO must be rejected non-blockingly (exit 2, no hang)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp)
+            pdir = cfg / "plugins"
+            pdir.mkdir()
+            os.mkfifo(pdir / "installed_plugins.json")
+
+            res = _run_doctor(cfg, "--json")
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("non-regular", res.stderr.lower())
+
+        # M8/H4: oversized (> 4 MiB) JSON file must be refused (exit 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp)
+            pdir = cfg / "plugins"
+            pdir.mkdir()
+            (pdir / "installed_plugins.json").write_bytes(b" " * (4 * 1024 * 1024 + 128))
+
+            res = _run_doctor(cfg, "--json")
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("limit", res.stderr.lower())
+
+    def test_sanitizes_marketplace_url_userinfo_query_and_fragment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp)
+            _write_plugins_state(
+                cfg,
+                {"version": 2, "plugins": {}},
+                {
+                    "private-mkt": {
+                        "source": {
+                            "source": "url",
+                            "url": "https://alice:SUPER_SECRET_PASS@git.example.com:8443/org/kit.git?token=SECRET_Q#frag123",
+                        },
+                        "lastUpdated": "2026-12-03T12:00:00Z",
+                    }
+                },
+            )
+            for args in ((), ("--json",)):
+                with self.subTest(args=args):
+                    res = _run_doctor(cfg, *args)
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertNotIn("SUPER_SECRET_PASS", res.stdout)
+                    self.assertNotIn("SECRET_Q", res.stdout)
+                    self.assertNotIn("frag123", res.stdout)
+                    self.assertNotIn("alice", res.stdout)
+                    self.assertIn("https://git.example.com:8443/org/kit.git", res.stdout)
+
+    def test_distinct_project_paths_without_user_scope_are_not_a_conflict(self):
+        # M8: Project A and Project B independently pinned to different versions do NOT shadow each other
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp)
+            _write_plugins_state(
+                cfg,
+                {
+                    "version": 2,
+                    "plugins": {
+                        "vagaa-media@claude-kit": [
+                            {"scope": "project", "projectPath": "/tmp/proj-a", "version": "0.4.5"},
+                            {"scope": "project", "projectPath": "/tmp/proj-b", "version": "0.5.0"},
+                        ]
+                    },
+                },
+                {},
+            )
+            res = _run_doctor(cfg, "--json")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(json.loads(res.stdout)["conflicts"], [])
+
+            # Same projectPath with two different versions (e.g. project vs local) IS a conflict
+            _write_plugins_state(
+                cfg,
+                {
+                    "version": 2,
+                    "plugins": {
+                        "vagaa-media@claude-kit": [
+                            {"scope": "project", "projectPath": "/tmp/proj-a", "version": "0.4.5"},
+                            {"scope": "local", "projectPath": "/tmp/proj-a", "version": "0.5.0"},
+                        ]
+                    },
+                },
+                {},
+            )
+            res_same = _run_doctor(cfg, "--json")
+            self.assertEqual(res_same.returncode, 1, res_same.stdout + res_same.stderr)
+            conflicts = json.loads(res_same.stdout)["conflicts"]
+            self.assertEqual(len(conflicts), 1)
+            self.assertTrue(any("/tmp/proj-a" in c for c in conflicts[0]["cleanup_commands"]))
+
+    def test_malformed_json_structures_exit_2_never_clean(self):
+        malformed_docs = [
+            {"version": 2, "plugins": []},
+            ["not", "a", "dict"],
+            {"version": 2, "plugins": {"vagaa-media@claude-kit": "not-a-list-or-dict"}},
+            {"version": 2, "plugins": {"vagaa-media@claude-kit": ["not-an-object"]}},
+        ]
+        for bad_doc in malformed_docs:
+            with self.subTest(bad_doc=bad_doc):
+                with tempfile.TemporaryDirectory() as tmp:
+                    cfg = Path(tmp)
+                    _write_plugins_state(cfg, bad_doc, {})
+                    res = _run_doctor(cfg, "--json")
+                    self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
 
 
 if __name__ == "__main__":

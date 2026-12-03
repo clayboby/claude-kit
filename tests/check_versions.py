@@ -26,7 +26,8 @@ README_VER_RE = re.compile(
     r"^\|\s*Plugin version\s*\|\s*\*\*([0-9]+\.[0-9]+\.[0-9]+)\*\*\s*\|$",
     re.MULTILINE,
 )
-SKILLS_REV_RE = re.compile(r"\bskills_rev=([0-9a-fA-F]+)\b")
+SKILLS_REV_FIELD_RE = re.compile(r"\bskills_rev=([^\s|]*)")
+SKILLS_REV_HEX_RE = re.compile(r"^[0-9a-f]{12}\Z")
 
 
 def parse_semver(version: object) -> tuple[int, int, int] | None:
@@ -122,22 +123,76 @@ def check_three_way_consistency(repo_root: Path) -> list[str]:
 
         if name == "vagaa-dgx":
             m_entry = market_entries.get(name, {})
-            m_disp = m_entry.get("displayName", "")
-            p_disp = p_doc.get("displayName", "")
-            if "Manual Config" not in str(m_disp):
+            m_disp = str(m_entry.get("displayName", ""))
+            p_disp = str(p_doc.get("displayName", ""))
+            m_desc = str(m_entry.get("description", ""))
+            p_desc = str(p_doc.get("description", ""))
+            dgx_readme = readme_path.read_text(encoding="utf-8")
+
+            if "Manual Config" not in m_disp:
                 errors.append(f"vagaa-dgx: marketplace.json displayName must indicate Manual Config, got {m_disp!r}")
-            if "Manual Config" not in str(p_disp):
+            if "Manual Config" not in p_disp:
                 errors.append(f"vagaa-dgx: plugin.json displayName must indicate Manual Config, got {p_disp!r}")
+
+            def _has_no_prompt_warning(text: str) -> bool:
+                lower = text.lower()
+                return (
+                    "不自动弹配置窗" in text
+                    or "不会自动弹出配置窗口" in text
+                    or "without prompting for options" in lower
+                    or "does not prompt" in lower
+                    or "does not auto-prompt" in lower
+                )
+
+            def _has_single_plugin_guidance(text: str) -> bool:
+                lower = text.lower()
+                return (
+                    "vagaa-media" in text
+                    and "vagaa-web-evidence" in text
+                    and (
+                        "单独安装" in text
+                        or "individually" in lower
+                        or "on its own" in lower
+                        or "install vagaa-media" in lower
+                    )
+                )
+
+            if not _has_no_prompt_warning(m_desc) or not _has_single_plugin_guidance(m_desc):
+                errors.append(
+                    "vagaa-dgx: marketplace.json description must warn that CC does not auto-prompt for options and recommend installing vagaa-media / vagaa-web-evidence individually"
+                )
+            if not _has_no_prompt_warning(p_desc) or not _has_single_plugin_guidance(p_desc):
+                errors.append(
+                    "vagaa-dgx: plugin.json description must warn that CC does not auto-prompt for options and recommend installing vagaa-media / vagaa-web-evidence individually"
+                )
+            if not _has_no_prompt_warning(dgx_readme) or not _has_single_plugin_guidance(dgx_readme):
+                errors.append(
+                    "vagaa-dgx: plugins/vagaa-dgx/README.md must warn that CC does not auto-prompt for options and recommend installing vagaa-media / vagaa-web-evidence individually"
+                )
+
+            root_readme_path = repo_root / "README.md"
+            if root_readme_path.is_file():
+                root_readme = root_readme_path.read_text(encoding="utf-8")
+                if not _has_no_prompt_warning(root_readme) or not _has_single_plugin_guidance(root_readme):
+                    errors.append(
+                        "vagaa-dgx: root README.md must warn that bundle install does not prompt for options and recommend installing vagaa-media / vagaa-web-evidence individually"
+                    )
 
     exported_from = plugins_dir / "vagaa-media/skills/EXPORTED-FROM"
     if exported_from.is_file():
         exp_text = exported_from.read_text(encoding="utf-8")
-        rev_match = SKILLS_REV_RE.search(exp_text)
-        if rev_match:
-            declared = rev_match.group(1)
+        rev_matches = SKILLS_REV_FIELD_RE.findall(exp_text)
+        if rev_matches:
             expected = compute_skills_rev(plugins_dir / "vagaa-media/skills")
-            if declared != expected:
-                errors.append(f"vagaa-media: EXPORTED-FROM skills_rev={declared} does not match tree digest {expected}")
+            for raw_val in rev_matches:
+                if not SKILLS_REV_HEX_RE.match(raw_val):
+                    errors.append(
+                        f"vagaa-media: EXPORTED-FROM has invalid skills_rev={raw_val!r} (expected 12 lowercase hex chars)"
+                    )
+                elif raw_val != expected:
+                    errors.append(
+                        f"vagaa-media: EXPORTED-FROM skills_rev={raw_val} does not match tree digest {expected}"
+                    )
 
     return errors
 

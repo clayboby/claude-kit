@@ -74,7 +74,7 @@ If `claude plugin update` appears not to take effect, an older `project`-scope i
 bash tools/plugin-doctor.sh          # add --json for machine-readable output
 ```
 
-If it flags a shadowing conflict, run the printed cleanup command, e.g. `claude plugin uninstall vagaa-media@claude-kit --scope project`.
+If it flags a shadowing conflict, run the printed cleanup command in the listed `project` directory, e.g. `cd <project-path> && claude plugin uninstall vagaa-media@claude-kit --scope project`.
 
 Each plugin reads its connection endpoint and credentials from `userConfig` at install time. Packaged
 skills include facts from the deployment they were verified against; check the live service before reusing them. Credentials are

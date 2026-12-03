@@ -91,32 +91,70 @@ notify_path = repo_root / "plugins/vagaa-media/scripts/asset-notify.sh"
 
 try:
     hooks_doc = json.loads(hooks_path.read_text(encoding="utf-8"))
-    matcher = hooks_doc["hooks"]["PostToolUse"][0]["matcher"]
-except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
-    print(f"!! failed reading PostToolUse matcher from hooks.json: {exc}", file=sys.stderr)
+    post_groups = hooks_doc["hooks"]["PostToolUse"]
+except (OSError, ValueError, KeyError, TypeError) as exc:
+    print(f"!! failed reading PostToolUse from hooks.json: {exc}", file=sys.stderr)
     raise SystemExit(2)
 
-m = re.match(r"^\^mcp__\(plugin_vagaa-media_media\|media\)__\(([a-z0-9_|]+)\)\$$", matcher)
+if not isinstance(post_groups, list) or len(post_groups) != 1 or not isinstance(post_groups[0], dict):
+    print(
+        f"!! hooks.json PostToolUse must contain exactly 1 matcher group, got {type(post_groups).__name__} len={len(post_groups) if isinstance(post_groups, list) else 'n/a'}",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+
+post_group = post_groups[0]
+matcher = post_group.get("matcher")
+if not isinstance(matcher, str):
+    print("!! hooks.json PostToolUse[0] missing string matcher", file=sys.stderr)
+    raise SystemExit(2)
+
+post_hooks = post_group.get("hooks")
+if not isinstance(post_hooks, list) or not post_hooks:
+    print("!! hooks.json PostToolUse[0].hooks must be a non-empty list", file=sys.stderr)
+    raise SystemExit(2)
+
+def _invokes_asset_notify(h: object) -> bool:
+    if not isinstance(h, dict) or h.get("type") != "command":
+        return False
+    cmd = h.get("command")
+    if isinstance(cmd, str) and "asset-notify.sh" in cmd:
+        return True
+    args = h.get("args")
+    if isinstance(args, list) and any(isinstance(a, str) and "asset-notify.sh" in a for a in args):
+        return True
+    return False
+
+if not any(_invokes_asset_notify(h) for h in post_hooks):
+    print("!! hooks.json PostToolUse[0].hooks must invoke asset-notify.sh", file=sys.stderr)
+    raise SystemExit(2)
+
+m = re.match(r"^\^mcp__\(plugin_vagaa-media_media\|media\)__\(([a-z0-9_|]+)\)\$\Z", matcher)
 if not m:
     print(f"!! unexpected PostToolUse matcher format in hooks.json: {matcher!r}", file=sys.stderr)
     raise SystemExit(2)
 hooks_tools = set(m.group(1).split("|"))
 
-if notify_path.is_file():
-    notify_text = notify_path.read_text(encoding="utf-8")
-    nm = re.search(
-        r'\^mcp__\(plugin_vagaa-media_media\|media\)__\(([a-z0-9_|]+)\)\$',
-        notify_text,
+if not notify_path.is_file():
+    print(f"!! asset-notify.sh missing: {notify_path}", file=sys.stderr)
+    raise SystemExit(2)
+
+notify_text = notify_path.read_text(encoding="utf-8")
+nm = re.search(
+    r'\^mcp__\(plugin_vagaa-media_media\|media\)__\(([a-z0-9_|]+)\)(?:\$|\\Z)',
+    notify_text,
+)
+if not nm:
+    print("!! asset-notify.sh missing internal tool whitelist regex", file=sys.stderr)
+    raise SystemExit(2)
+notify_tools = set(nm.group(1).split("|"))
+if notify_tools != hooks_tools:
+    print(
+        f"!! asset-notify.sh internal whitelist does not match hooks/hooks.json: "
+        f"hooks={sorted(hooks_tools)} script={sorted(notify_tools)}",
+        file=sys.stderr,
     )
-    if nm:
-        notify_tools = set(nm.group(1).split("|"))
-        if notify_tools != hooks_tools:
-            print(
-                f"!! asset-notify.sh internal whitelist does not match hooks/hooks.json: "
-                f"hooks={sorted(hooks_tools)} script={sorted(notify_tools)}",
-                file=sys.stderr,
-            )
-            raise SystemExit(2)
+    raise SystemExit(2)
 
 meta_py = media_repo / "media_mcp/_skills_meta.py"
 brief_json = media_repo / "media_mcp/descriptions/brief_zh.json"
@@ -132,21 +170,60 @@ if meta_py.is_file():
     except (OSError, SyntaxError) as exc:
         print(f"!! failed parsing {source_label}: {exc}", file=sys.stderr)
         raise SystemExit(2)
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for tgt in node.targets:
-                if isinstance(tgt, ast.Name) and tgt.id == "ASSET_PRODUCER_TOOLS":
-                    try:
-                        val = ast.literal_eval(node.value)
-                    except (ValueError, TypeError) as exc:
-                        print(f"!! non-literal ASSET_PRODUCER_TOOLS in {source_label}: {exc}", file=sys.stderr)
-                        raise SystemExit(2)
-                    if not isinstance(val, (tuple, list, set)) or not all(isinstance(x, str) for x in val):
-                        print(f"!! invalid ASSET_PRODUCER_TOOLS type in {source_label}", file=sys.stderr)
-                        raise SystemExit(2)
-                    source_tools = set(val)
-    if source_tools is None:
-        print(f"!! ASSET_PRODUCER_TOOLS not defined in {source_label}", file=sys.stderr)
+
+    top_level_nodes = set(tree.body)
+    assign_count = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AugAssign):
+            if any(isinstance(n, ast.Name) and n.id == "ASSET_PRODUCER_TOOLS" for n in ast.walk(node.target)):
+                print(f"!! augmented assignment to ASSET_PRODUCER_TOOLS forbidden in {source_label}", file=sys.stderr)
+                raise SystemExit(2)
+        elif isinstance(node, ast.Delete):
+            if any(isinstance(n, ast.Name) and n.id == "ASSET_PRODUCER_TOOLS" for t in node.targets for n in ast.walk(t)):
+                print(f"!! deletion of ASSET_PRODUCER_TOOLS forbidden in {source_label}", file=sys.stderr)
+                raise SystemExit(2)
+        elif isinstance(node, ast.Assign):
+            hits = any(
+                isinstance(n, ast.Name) and n.id == "ASSET_PRODUCER_TOOLS"
+                for tgt in node.targets
+                for n in ast.walk(tgt)
+            )
+            if hits:
+                assign_count += 1
+                if node not in top_level_nodes or len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+                    print(f"!! ASSET_PRODUCER_TOOLS must be a single top-level literal assignment in {source_label}", file=sys.stderr)
+                    raise SystemExit(2)
+                try:
+                    val = ast.literal_eval(node.value)
+                except (ValueError, TypeError) as exc:
+                    print(f"!! non-literal ASSET_PRODUCER_TOOLS in {source_label}: {exc}", file=sys.stderr)
+                    raise SystemExit(2)
+                if not isinstance(val, (tuple, list, set)) or not all(isinstance(x, str) for x in val):
+                    print(f"!! invalid ASSET_PRODUCER_TOOLS type in {source_label}", file=sys.stderr)
+                    raise SystemExit(2)
+                source_tools = set(val)
+        elif isinstance(node, ast.AnnAssign):
+            hits = any(isinstance(n, ast.Name) and n.id == "ASSET_PRODUCER_TOOLS" for n in ast.walk(node.target))
+            if hits:
+                assign_count += 1
+                if node not in top_level_nodes or not isinstance(node.target, ast.Name) or node.value is None:
+                    print(f"!! ASSET_PRODUCER_TOOLS must be a single top-level literal assignment in {source_label}", file=sys.stderr)
+                    raise SystemExit(2)
+                try:
+                    val = ast.literal_eval(node.value)
+                except (ValueError, TypeError) as exc:
+                    print(f"!! non-literal ASSET_PRODUCER_TOOLS in {source_label}: {exc}", file=sys.stderr)
+                    raise SystemExit(2)
+                if not isinstance(val, (tuple, list, set)) or not all(isinstance(x, str) for x in val):
+                    print(f"!! invalid ASSET_PRODUCER_TOOLS type in {source_label}", file=sys.stderr)
+                    raise SystemExit(2)
+                source_tools = set(val)
+
+    if assign_count != 1 or source_tools is None:
+        print(
+            f"!! ASSET_PRODUCER_TOOLS must be assigned exactly once in {source_label} (found {assign_count})",
+            file=sys.stderr,
+        )
         raise SystemExit(2)
 elif brief_json.is_file():
     source_label = "media_mcp/descriptions/brief_zh.json"
@@ -158,8 +235,33 @@ elif brief_json.is_file():
     if not isinstance(brief_doc, dict):
         print(f"!! invalid JSON object in {source_label}", file=sys.stderr)
         raise SystemExit(2)
-    excluded = {"embed_batch_fetch"}
-    source_tools = {k for k in brief_doc if (k.endswith("_fetch") or k == "tts")} - excluded
+    non_producer_tools = {
+        "embed_batch_fetch",
+        "asset_get",
+        "assets_search",
+        "asset_upload",
+        "asset_again",
+        "asset_delete",
+        "asset_feedback_get",
+        "asset_rate",
+        "asset_set_in_library",
+        "asset_tag",
+        "assets_presence",
+    }
+    has_asset_markers = any(
+        isinstance(v, str) and ("asset_url" in v or "/assets/" in v)
+        for v in brief_doc.values()
+    )
+    if has_asset_markers:
+        source_tools = {
+            k
+            for k, v in brief_doc.items()
+            if k not in non_producer_tools
+            and isinstance(v, str)
+            and ("asset_url" in v or "/assets/" in v)
+        }
+    else:
+        source_tools = {k for k in brief_doc if (k.endswith("_fetch") or k == "tts")} - non_producer_tools
 elif media_pkg.is_dir():
     print(
         "!! media_mcp/ directory present but neither media_mcp/_skills_meta.py nor media_mcp/descriptions/brief_zh.json found",
@@ -220,6 +322,7 @@ do_rollback() {
   fi
 }
 
+# shellcheck disable=SC2329
 cleanup() {
   if [ "$WRITES_STARTED" -eq 1 ] && [ "$COMPLETED_OK" -eq 0 ]; then
     do_rollback || true
@@ -624,8 +727,9 @@ apply_staged_versions() {
 run_check_versions() {
   local base_ref="${KIT_BASE_REF:-HEAD}"
   local check_out
-  if ! check_out=$(KIT_BASE_REF="$base_ref" python3 "$CHECK_VERSIONS" all "$REPO_ROOT" "$base_ref" 2>&1); then
-    echo "$check_out" >&2
+  # Preserve stderr warnings (e.g. missing KIT_BASE_REF) instead of swallowing them.
+  if ! check_out=$(KIT_BASE_REF="$base_ref" python3 "$CHECK_VERSIONS" all "$REPO_ROOT" "$base_ref"); then
+    [ -n "$check_out" ] && printf '%s\n' "$check_out" >&2
     return 1
   fi
   return 0
