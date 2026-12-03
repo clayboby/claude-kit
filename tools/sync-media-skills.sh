@@ -159,13 +159,39 @@ py_blocks = re.findall(
 )
 notify_pattern_str = None
 def _iter_module_scope(mod: ast.Module):
-    """Yield every AST node in module scope (excluding FunctionDef/AsyncFunctionDef/ClassDef bodies)."""
+    """Yield every AST node evaluated in module scope (including def/class decorators,
+    defaults, annotations, and class bases, while excluding def/class local bodies)."""
     stack: list[ast.AST] = list(reversed(mod.body))
     while stack:
         node = stack.pop()
         yield node
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            # Do not descend into local function/class bodies (still inspect decorators/defaults above if needed)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            eval_exprs: list[ast.AST] = []
+            eval_exprs.extend(node.decorator_list)
+            if node.returns is not None:
+                eval_exprs.append(node.returns)
+            for d in node.args.defaults:
+                if d is not None:
+                    eval_exprs.append(d)
+            for d in node.args.kw_defaults:
+                if d is not None:
+                    eval_exprs.append(d)
+            for a in (
+                list(node.args.posonlyargs)
+                + list(node.args.args)
+                + ([node.args.vararg] if node.args.vararg is not None else [])
+                + list(node.args.kwonlyargs)
+                + ([node.args.kwarg] if node.args.kwarg is not None else [])
+            ):
+                if a.annotation is not None:
+                    eval_exprs.append(a.annotation)
+            for expr in reversed(eval_exprs):
+                stack.append(expr)
+            continue
+        if isinstance(node, ast.ClassDef):
+            eval_exprs = list(node.decorator_list) + list(node.bases) + list(node.keywords)
+            for expr in reversed(eval_exprs):
+                stack.append(expr)
             continue
         for child in reversed(list(ast.iter_child_nodes(node))):
             stack.append(child)
@@ -506,12 +532,6 @@ elif brief_json.is_file():
         r"(?:`?(?:asset_url|/assets/)`?|assets?|outputs?|artifacts?)",
         re.IGNORECASE,
     )
-    positive_fetch_re = re.compile(
-        r"(?:拉取|取回|下载|获取).{0,12}(?:视频|图片|图像|音频|音乐|分镜|成片|作品|结果)"
-        r"|\b(?:fetch|retrieve|download)\b.{0,20}\b(?:video|image|audio|music|result|clip|artifact)s?\b",
-        re.IGNORECASE,
-    )
-
     def _describes_asset_output(desc: object) -> bool:
         if not isinstance(desc, str):
             return False
@@ -521,11 +541,7 @@ elif brief_json.is_file():
     def _explicitly_non_asset(desc: object) -> bool:
         if not isinstance(desc, str) or _describes_asset_output(desc):
             return False
-        if negated_asset_re.search(desc):
-            return True
-        if positive_fetch_re.search(desc):
-            return False
-        return bool(non_asset_fallback_re.search(desc))
+        return bool(negated_asset_re.search(desc) or non_asset_fallback_re.search(desc))
 
     has_asset_markers = any(_describes_asset_output(v) for v in brief_doc.values())
     if has_asset_markers:

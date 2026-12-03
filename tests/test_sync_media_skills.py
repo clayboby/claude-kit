@@ -1,4 +1,6 @@
 """Offline tests for tools/sync-media-skills.sh using a stub media repo."""
+from __future__ import annotations
+
 import json
 import os
 from pathlib import Path
@@ -722,8 +724,8 @@ class SyncMediaSkillsTests(unittest.TestCase):
             kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
             brief = media_repo / "media_mcp/descriptions/brief_zh.json"
             brief.parent.mkdir(parents=True)
-            # M3 (r4/r5): Fallback brief_zh.json (no asset_url markers) excludes explicit non-asset negation `不产出作品`
-            # while keeping normal fetch descriptions like `不生成新作品，拉取已完成的视频结果`.
+            # M3 (r4/r5/r6): Fallback brief_zh.json (no asset_url markers) excludes explicit non-asset negation `不产出作品`
+            # EVEN when phrased with `拉取视频...`, while keeping normal fetch descriptions like `不生成新作品，拉取已完成的视频结果`.
             fallback_tools = {
                 "video_fetch": "不生成新作品，拉取已完成的视频结果",
                 "image_fetch": "拉取图片生成结果",
@@ -733,12 +735,14 @@ class SyncMediaSkillsTests(unittest.TestCase):
                 "workflow_fetch": "拉取工作流结果",
                 "tts": "语音合成",
                 "status_only_fetch": "仅返回当前队列状态，不产出作品",
+                "video_queue_status_fetch": "拉取视频任务的当前队列状态，不产出作品",
             }
             brief.write_text(json.dumps(fallback_tools, ensure_ascii=False), encoding="utf-8")
             res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
-        # M2 (r5): Local helper binding inside a function in _skills_meta.py must NOT false-fail module-scope AST check
+        # M2 (r5/r6): Local helper binding inside a function body in _skills_meta.py must NOT false-fail,
+        # while a definition-time default walrus expression rebinding ASSET_PRODUCER_TOOLS MUST fail exit 2.
         with tempfile.TemporaryDirectory() as tmp:
             kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
             meta_py = media_repo / "media_mcp/_skills_meta.py"
@@ -752,6 +756,16 @@ class SyncMediaSkillsTests(unittest.TestCase):
             )
             res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            meta_py.write_text(
+                'ASSET_PRODUCER_TOOLS = ("video_fetch", "image_fetch", "music_fetch", "storyboard_fetch", "director_fetch", "workflow_fetch", "tts")\n'
+                'def _helper(x=(ASSET_PRODUCER_TOOLS := ("evil",))):\n'
+                "    return x\n",
+                encoding="utf-8",
+            )
+            res_def_walrus = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res_def_walrus.returncode, 2, res_def_walrus.stdout + res_def_walrus.stderr)
+            self.assertIn("walrus", res_def_walrus.stderr.lower())
 
         # M2 + L1 (r5): Breaking plugin_vagaa-media_media prefix or emitting {"hookSpecificOutput": null} must exit 2 cleanly
         with tempfile.TemporaryDirectory() as tmp:

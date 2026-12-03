@@ -35,15 +35,22 @@ set -euo pipefail
 
 # --- 0. Strip inherited export flags & scrub ALL plugin options IMMEDIATELY -
 export -n \
-  _has_claude _has_sema _has_agy _active_count _fn_list _fn _scrub_list _scrub_n \
+  _has_claude _has_sema _has_agy _active_count _fn_list _fn _fn_rem _scrub_list _scrub_rem _scrub_n _scrub_sentinel \
   _c_url _s_url _a_url _scheme_raw _scheme _rest _auth \
   RAW_URL CLEAN_ORIGIN GATEWAY_ORIGIN PLUGIN_HOST token 2>/dev/null || true
 unset -v PLUGIN_HOST 2>/dev/null || true
 
-# Wipe ALL inherited exported Bash functions IMMEDIATELY before any regular
-# builtin (`read`, `printf`, `[`, etc.) runs, using only special builtins and
-# `builtin compgen` / `builtin read`.
-_fn_list="$(builtin compgen -A function || true)"
+# Self-verifying fail-closed wipe of ALL inherited exported Bash functions
+# IMMEDIATELY before any regular builtin runs. If `builtin`, `compgen`, `read`,
+# or `unset` is shadowed by a parent function, the sentinel postcondition fails
+# closed (`exit 0`) with ZERO child processes spawned.
+_probe_fn() { :; }
+_probe_fn
+_fn_list="$(builtin compgen -A function)" || exit 0
+case "$_fn_list" in
+  *"_probe_fn"*) ;;
+  *) exit 0 ;;
+esac
 while IFS= builtin read -r _fn; do
   case "$_fn" in
     "") continue ;;
@@ -53,7 +60,12 @@ while IFS= builtin read -r _fn; do
 done <<EOF
 $_fn_list
 EOF
-unset -v _fn_list _fn
+_fn_rem="$(builtin compgen -A function || true)"
+case "$_fn_rem" in
+  "") ;;
+  *) exit 0 ;;
+esac
+unset -v _fn_list _fn _fn_rem
 
 plugin_read_opt() {
   local _dst="$1" _u="${2}${3}" _l="${2}${4}" _val=""
@@ -172,11 +184,15 @@ esac
 CLEAN_ORIGIN="${_scheme}://${_auth}"
 unset -v RAW_URL _scheme_raw _scheme _rest _auth
 
-# Strip every exported variable outside an explicit non-sensitive runtime
-# allowlist at top level (NO `local` wrapper that could shadow a parent-exported
-# variable of the same name, `builtin read` immune to function shadowing, and
-# ZERO external `env` wrapper).
-_scrub_list="$(builtin compgen -e || true)"
+# Self-verifying fail-closed strip of every exported variable outside an
+# explicit non-sensitive runtime allowlist at top level (NO `local` wrapper,
+# ZERO external `env` wrapper, postcondition verifies every remaining export).
+export _scrub_sentinel=1
+_scrub_list="$(builtin compgen -e)" || exit 0
+case "$_scrub_list" in
+  *"_scrub_sentinel"*) ;;
+  *) exit 0 ;;
+esac
 while IFS= builtin read -r _scrub_n; do
   case "$_scrub_n" in
     ""|PATH|LANG|LC_ALL|TMPDIR|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|http_proxy|https_proxy|no_proxy|all_proxy|SSL_CERT_FILE|SSL_CERT_DIR|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE) ;;
@@ -187,7 +203,29 @@ while IFS= builtin read -r _scrub_n; do
 done <<EOF
 $_scrub_list
 EOF
-unset -v _scrub_list _scrub_n
+case "${_scrub_sentinel+set}" in
+  "") ;;
+  *) exit 0 ;;
+esac
+export _scrub_sentinel=1
+_scrub_rem="$(builtin compgen -e)" || exit 0
+case "$_scrub_rem" in
+  *"_scrub_sentinel"*) ;;
+  *) exit 0 ;;
+esac
+while IFS= builtin read -r _scrub_n; do
+  case "$_scrub_n" in
+    ""|_scrub_sentinel|PATH|LANG|LC_ALL|TMPDIR|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|http_proxy|https_proxy|no_proxy|all_proxy|SSL_CERT_FILE|SSL_CERT_DIR|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE) ;;
+    *) exit 0 ;;
+  esac
+done <<EOF
+$_scrub_rem
+EOF
+unset -v _scrub_sentinel _scrub_list _scrub_rem _scrub_n
+case "${_scrub_sentinel+set}" in
+  "") ;;
+  *) exit 0 ;;
+esac
 
 GATEWAY_ORIGIN="$CLEAN_ORIGIN" python3 -c '
 import json

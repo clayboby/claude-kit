@@ -1,4 +1,6 @@
 """Execute the shipped manifests using Claude Code's command/args hook contract."""
+from __future__ import annotations
+
 import hashlib
 import http.server
 import json
@@ -618,6 +620,66 @@ class HookManifestTests(unittest.TestCase):
                     timeout=10,
                 )
                 self.assertEqual(r_h1r4.returncode, 0, r_h1r4.stderr)
+
+            # 3c. H1 (r6): hostile parent shadowing `builtin` (returning 0 or 1) MUST fail-closed
+            # with ZERO child python3/curl invocations across all three hook scripts.
+            before_count = len(log_path.read_text(encoding="utf-8").strip().splitlines()) if log_path.exists() else 0
+            for builtin_body in ("return 0", "return 1"):
+                for sp, extra_env, stdin_payload in (
+                    (
+                        ROOT / "plugins/vagaa-media/scripts/asset-notify.sh",
+                        {"CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": "https://media.example.com/mcp"},
+                        json.dumps(
+                            {
+                                "tool_name": "mcp__plugin_vagaa-media_media__video_fetch",
+                                "tool_response": {"asset_url": "https://media.example.com/assets/as-h1r6001"},
+                            }
+                        ),
+                    ),
+                    (
+                        ROOT / "plugins/vagaa-media/scripts/preflight.sh",
+                        {
+                            "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": "http://127.0.0.1:1/mcp",
+                            "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "SENTINEL_OPT_MEDIA_TOK_7711",
+                        },
+                        "",
+                    ),
+                    (
+                        ROOT / "plugins/vagaa-web-evidence/scripts/preflight.sh",
+                        {
+                            "CLAUDE_PLUGIN_OPTION_NOLE_MCP_URL": "http://127.0.0.1:1/mcp-compact",
+                            "CLAUDE_PLUGIN_OPTION_NOLE_CREDENTIAL": "SENTINEL_OPT_AGY_TOK_7733",
+                        },
+                        "",
+                    ),
+                ):
+                    env_h1r6 = _clean_env({"PATH": path_with_shims, **extra_env})
+                    r_h1r6 = subprocess.run(
+                        [
+                            BASH,
+                            "-c",
+                            (
+                                'export secret="SENTINEL_PARENT_SECRET_7777"; '
+                                f'builtin() {{ {builtin_body}; }}; '
+                                'export -f builtin; '
+                                'exec "$0" "$@"'
+                            ),
+                            BASH,
+                            str(sp),
+                        ],
+                        input=stdin_payload,
+                        capture_output=True,
+                        text=True,
+                        env=env_h1r6,
+                        timeout=10,
+                    )
+                    self.assertEqual(r_h1r6.returncode, 0, r_h1r6.stderr)
+                    after_count = len(log_path.read_text(encoding="utf-8").strip().splitlines()) if log_path.exists() else 0
+                    self.assertEqual(
+                        after_count,
+                        before_count,
+                        f"shadowed `builtin` ({builtin_body}) must spawn 0 child processes for {sp.name}",
+                    )
 
             # 4. M1 (r2): preflight rejects URLs with userinfo/query/fragment with 0 argv leak
             for sp, ukey, tkey, bad_url in (
