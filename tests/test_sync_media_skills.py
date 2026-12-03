@@ -574,6 +574,64 @@ class SyncMediaSkillsTests(unittest.TestCase):
             self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
             self.assertIn("whitelist regex", res.stderr.lower())
 
+        # M4 (r2): List literal + .append() mutation on ASSET_PRODUCER_TOOLS must fail exit 2
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            meta_py = media_repo / "media_mcp/_skills_meta.py"
+            meta_py.parent.mkdir(parents=True)
+            meta_py.write_text(
+                'ASSET_PRODUCER_TOOLS = ["video_fetch", "image_fetch", "music_fetch", "storyboard_fetch", "director_fetch", "workflow_fetch", "tts"]\n'
+                'ASSET_PRODUCER_TOOLS.append("sneaky_fetch")\n',
+                encoding="utf-8",
+            )
+            res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+
+        # M4 (r2): Even a plain mutable list literal without .append() must be rejected (tuple required)
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            meta_py = media_repo / "media_mcp/_skills_meta.py"
+            meta_py.parent.mkdir(parents=True)
+            meta_py.write_text(
+                'ASSET_PRODUCER_TOOLS = ["video_fetch", "image_fetch", "music_fetch", "storyboard_fetch", "director_fetch", "workflow_fetch", "tts"]\n',
+                encoding="utf-8",
+            )
+            res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("tuple", res.stderr.lower())
+
+        # M4 (r2): No-op comment command containing `asset-notify.sh` substring in hooks.json must fail exit 2
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            hp = kit_repo / "plugins/vagaa-media/hooks/hooks.json"
+            hdoc = json.loads(hp.read_text(encoding="utf-8"))
+            hdoc["hooks"]["PostToolUse"][0]["hooks"][0]["command"] = (
+                'true # bash "${CLAUDE_PLUGIN_ROOT}/scripts/asset-notify.sh"'
+            )
+            hp.write_text(json.dumps(hdoc), encoding="utf-8")
+            res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("asset-notify.sh", res.stderr)
+
+        # M4 (r2): Forged regex inside comment of asset-notify.sh must fail exit 2
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            np = kit_repo / "plugins/vagaa-media/scripts/asset-notify.sh"
+            np.write_text(
+                "#!/usr/bin/env bash\n"
+                '# ALLOWED_TOOL_RE = re.compile(r"^mcp__(plugin_vagaa-media_media|media)__(video_fetch|image_fetch|music_fetch|storyboard_fetch|director_fetch|workflow_fetch|tts)\\Z")\n'
+                "python3 -c '\n"
+                "import re\n"
+                '# ALLOWED_TOOL_RE = re.compile(r"^mcp__(plugin_vagaa-media_media|media)__(video_fetch|image_fetch|music_fetch|storyboard_fetch|director_fetch|workflow_fetch|tts)\\Z")\n'
+                'ALLOWED_TOOL_RE = re.compile(r".*")\n'
+                "ALLOWED_TOOL_RE.match(\"x\")\n"
+                "'\n",
+                encoding="utf-8",
+            )
+            res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("whitelist regex", res.stderr.lower())
+
     def test_p_brief_zh_semantic_fallback_and_check_versions_stderr_passthrough(self):
         with tempfile.TemporaryDirectory() as tmp:
             kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
@@ -591,6 +649,8 @@ class SyncMediaSkillsTests(unittest.TestCase):
                 "embed_batch_fetch": "批量向量 JSONL，带 asset_url",
                 "asset_get": "查询已有作品的 asset_url",
                 "status_only_fetch": "仅返回当前队列状态，不产出作品",
+                "negated_zh_status": "只查询状态，不返回 `asset_url`，无 /assets/ 链接",
+                "negated_en_status": "Status query only; does not return asset_url or /assets/ links",
             }
             brief.write_text(json.dumps(rich_tools, ensure_ascii=False), encoding="utf-8")
             ok_res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)

@@ -79,6 +79,7 @@ O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_MISSING = object()
 
 config_dir_str = sys.argv[1]
 json_out = sys.argv[2] == "1"
@@ -89,25 +90,28 @@ def fail(msg: str) -> None:
     raise SystemExit(2)
 
 
-def open_dir_nofollow(path_or_name: str, label: str, *, dir_fd: int | None = None) -> int | None:
+def _is_symlink_open_error(exc: OSError, name: str, dir_fd: int | None) -> bool:
+    if exc.errno == errno.ELOOP:
+        return True
+    if exc.errno == errno.ENOTDIR:
+        try:
+            lst = os.lstat(name, dir_fd=dir_fd) if dir_fd is not None else os.lstat(name)
+            return stat.S_ISLNK(lst.st_mode)
+        except OSError:
+            return False
+    return False
+
+
+def _open_dir_segment(parent_fd: int, name: str, label: str) -> int | None:
+    """Open one literal directory segment under parent_fd with O_NOFOLLOW."""
     flags = os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
     try:
-        if dir_fd is None:
-            fd = os.open(path_or_name, flags)
-        else:
-            fd = os.open(path_or_name, flags, dir_fd=dir_fd)
+        fd = os.open(name, flags, dir_fd=parent_fd)
     except FileNotFoundError:
         return None
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            fail(f"refusing symlink directory for {label}")
-        if exc.errno == errno.ENOTDIR:
-            try:
-                lst = os.lstat(path_or_name, dir_fd=dir_fd) if dir_fd is not None else os.lstat(path_or_name)
-                if stat.S_ISLNK(lst.st_mode):
-                    fail(f"refusing symlink directory for {label}")
-            except OSError:
-                pass
+        if _is_symlink_open_error(exc, name, parent_fd):
+            fail(f"refusing symlink directory in path for {label}: {name}")
         fail(f"failed opening directory {label}: {exc}")
     st = os.fstat(fd)
     if not stat.S_ISDIR(st.st_mode):
@@ -116,12 +120,81 @@ def open_dir_nofollow(path_or_name: str, label: str, *, dir_fd: int | None = Non
     return fd
 
 
+def open_dir_nofollow(path_str: str, label: str) -> int | None:
+    """Walk path_str segment-by-segment from '/' with O_NOFOLLOW (never Path.resolve).
+
+    Only exempts macOS system root symlinks (/tmp, /var, /etc -> private/<part>)
+    at segment index 0 after verifying os.readlink(f'/{part}') == f'private/{part}'.
+    Every other symlink anywhere in the path fails with exit 2.
+    """
+    if "\x00" in path_str:
+        fail(f"invalid path for {label}")
+    abs_path = os.path.abspath(path_str)
+    parts = [p for p in abs_path.split("/") if p]
+    try:
+        cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    except OSError as exc:
+        fail(f"failed opening root directory for {label}: {exc}")
+
+    flags = os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    try:
+        for idx, part in enumerate(parts):
+            try:
+                next_fd = os.open(part, flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                os.close(cur_fd)
+                return None
+            except OSError as exc:
+                if _is_symlink_open_error(exc, part, cur_fd):
+                    if (
+                        idx == 0
+                        and sys.platform == "darwin"
+                        and part in ("tmp", "var", "etc")
+                    ):
+                        try:
+                            target = os.readlink(f"/{part}")
+                        except OSError:
+                            target = None
+                        if target == f"private/{part}":
+                            priv_fd = _open_dir_segment(cur_fd, "private", label)
+                            if priv_fd is None:
+                                os.close(cur_fd)
+                                return None
+                            os.close(cur_fd)
+                            cur_fd = priv_fd
+                            next_fd = _open_dir_segment(cur_fd, part, label)
+                            if next_fd is None:
+                                os.close(cur_fd)
+                                return None
+                            os.close(cur_fd)
+                            cur_fd = next_fd
+                            continue
+                    os.close(cur_fd)
+                    fail(f"refusing symlink directory in path for {label}: {part}")
+                os.close(cur_fd)
+                fail(f"failed opening directory {label}: {exc}")
+            st = os.fstat(next_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                os.close(next_fd)
+                os.close(cur_fd)
+                fail(f"expected directory for {label}")
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+        raise
+
+
 def load_optional_json_at(dir_fd: int, filename: str, label: str):
     flags = os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
     try:
         fd = os.open(filename, flags, dir_fd=dir_fd)
     except FileNotFoundError:
-        return None
+        return _MISSING
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             fail(f"refusing symlink for {label}")
@@ -156,43 +229,66 @@ def load_optional_json_at(dir_fd: int, filename: str, label: str):
 
 
 def sanitize_source_ref(ref: str) -> str:
-    """Strip userinfo, query, and fragment from URL-like marketplace sources."""
+    """Strip userinfo, query, and fragment from all URL-like marketplace sources.
+
+    Handles:
+      1. scheme://[userinfo@]host[:port]/path[?query][#frag]
+      2. protocol-relative //[userinfo@]host[:port]/path[?query][#frag]
+      3. SCP-style [user[:pass]@]host:path[?query][#frag] or any '@' credential
+      4. Fallback: unparseable strings containing '@', '?', or '#' -> '<redacted-url>'
+    """
     s = ref.strip()
-    if "://" in s:
+    if not s:
+        return s
+
+    if "://" in s or s.startswith("//"):
         try:
             parts = urlsplit(s)
         except ValueError:
-            return "[redacted-url]"
+            return "<redacted-url>"
         scheme = parts.scheme.lower()
+        if not s.startswith("//") and scheme == "file" and not parts.netloc and "@" not in s:
+            return f"file://{parts.path}"
         host = parts.hostname
-        if not scheme or not host:
-            return "[redacted-url]"
-        host_fmt = f"[{host}]" if ":" in host else host
+        if not host:
+            return "<redacted-url>"
         try:
             port = parts.port
         except ValueError:
-            return "[redacted-url]"
+            return "<redacted-url>"
+        host_fmt = f"[{host}]" if ":" in host else host
         netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
+        if "@" in netloc:
+            return "<redacted-url>"
+        if s.startswith("//"):
+            return f"//{netloc}{parts.path}"
+        if not scheme:
+            return "<redacted-url>"
         return f"{scheme}://{netloc}{parts.path}"
 
-    # Handle SCP-style git URLs (e.g. user:token@host:org/repo.git?x=1)
-    if "@" in s and ":" in s.split("@", 1)[1]:
-        after_at = s.split("@", 1)[1]
+    if "@" in s:
+        after_at = s.rsplit("@", 1)[1]
         after_at = after_at.split("?", 1)[0].split("#", 1)[0]
-        return after_at
+        if ":" in after_at:
+            host_part, path_part = after_at.split(":", 1)
+            if host_part and not any(ch.isspace() for ch in after_at):
+                return f"{host_part}:{path_part}"
+        return "<redacted-url>"
 
     if "?" in s or "#" in s:
-        return s.split("?", 1)[0].split("#", 1)[0]
+        cleaned = s.split("?", 1)[0].split("#", 1)[0]
+        return cleaned if cleaned else "<redacted-url>"
+
     return s
 
 
-installed_raw = None
-marketplaces_raw = None
+installed_raw = _MISSING
+marketplaces_raw = _MISSING
 
 cfg_fd = open_dir_nofollow(config_dir_str, "config_dir")
 if cfg_fd is not None:
     try:
-        plugins_fd = open_dir_nofollow("plugins", "plugins", dir_fd=cfg_fd)
+        plugins_fd = _open_dir_segment(cfg_fd, "plugins", "plugins")
         if plugins_fd is not None:
             try:
                 installed_raw = load_optional_json_at(
@@ -206,9 +302,9 @@ if cfg_fd is not None:
     finally:
         os.close(cfg_fd)
 
-# Strictly validate installed_plugins.json structure
+# Strictly validate installed_plugins.json structure (top-level null -> exit 2)
 plugins_map = {}
-if installed_raw is not None:
+if installed_raw is not _MISSING:
     if not isinstance(installed_raw, dict):
         fail("installed_plugins.json: top-level JSON must be an object")
     if "version" in installed_raw:
@@ -239,7 +335,8 @@ for plugin_id in sorted(plugins_map.keys()):
         scope_name = entry.get("scope") if isinstance(entry.get("scope"), str) else "unknown"
         version = entry.get("version") if isinstance(entry.get("version"), str) else "unknown"
         enabled = entry.get("enabled") if isinstance(entry.get("enabled"), bool) else None
-        project_path = entry.get("projectPath") if isinstance(entry.get("projectPath"), str) else None
+        raw_pp = entry.get("projectPath")
+        project_path = raw_pp.strip() if isinstance(raw_pp, str) and raw_pp.strip() else None
         last_updated = entry.get("lastUpdated") if isinstance(entry.get("lastUpdated"), str) else None
         scopes.append(
             {
@@ -251,14 +348,15 @@ for plugin_id in sorted(plugins_map.keys()):
             }
         )
 
-    # Conflict only when entries actually shadow each other:
+    # Conflict only when active (enabled is not False) entries actually shadow each other:
     #   1) user scope has multiple distinct versions, OR
     #   2) user scope exists and a project/local/other entry has a different version, OR
     #   3) multiple entries share the same project_path with distinct versions.
     # Different projectPath entries with no user scope do NOT shadow each other.
-    user_entries = [s for s in scopes if s["scope"] == "user"]
+    active_scopes = [s for s in scopes if s["enabled"] is not False]
+    user_entries = [s for s in active_scopes if s["scope"] == "user"]
     user_versions = {s["version"] for s in user_entries}
-    non_user_entries = [s for s in scopes if s["scope"] != "user"]
+    non_user_entries = [s for s in active_scopes if s["scope"] != "user"]
 
     by_project: dict[str | None, list[dict]] = {}
     for s in non_user_entries:
@@ -288,20 +386,32 @@ for plugin_id in sorted(plugins_map.keys()):
     if is_conflict:
         if conflict_targets:
             for sc, proj_path in conflict_targets:
-                base_cmd = f"claude plugin uninstall {plugin_id} --scope {sc}"
                 if proj_path:
+                    base_cmd = f"claude plugin uninstall {plugin_id} --scope {sc}"
                     hint = f"在 {proj_path} 目录下执行 {base_cmd}"
+                    cleanup_commands.append(hint)
+                    cleanup_actions.append(
+                        {
+                            "scope": sc,
+                            "project_path": proj_path,
+                            "command": base_cmd,
+                            "hint": hint,
+                        }
+                    )
                 else:
-                    hint = base_cmd
-                cleanup_commands.append(hint)
-                cleanup_actions.append(
-                    {
-                        "scope": sc,
-                        "project_path": proj_path,
-                        "command": base_cmd,
-                        "hint": hint,
-                    }
-                )
+                    hint = (
+                        f"[需人工核对] {plugin_id} 的 {sc} scope 条目缺少有效 projectPath，无法定位目标项目目录；"
+                        f"请先核对 installed_plugins.json 确认归属项目并切入该目录后再处理，勿在当前目录直接卸载。"
+                    )
+                    cleanup_commands.append(hint)
+                    cleanup_actions.append(
+                        {
+                            "scope": sc,
+                            "project_path": None,
+                            "command": None,
+                            "hint": hint,
+                        }
+                    )
         else:
             base_cmd = f"claude plugin uninstall {plugin_id} --scope user"
             cleanup_commands.append(base_cmd)
@@ -333,7 +443,7 @@ for plugin_id in sorted(plugins_map.keys()):
         )
 
 marketplaces_report = []
-if marketplaces_raw is not None:
+if marketplaces_raw is not _MISSING:
     if not isinstance(marketplaces_raw, dict):
         fail("known_marketplaces.json: top-level JSON must be an object")
     for mname in sorted(marketplaces_raw.keys()):

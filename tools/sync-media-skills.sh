@@ -114,19 +114,27 @@ if not isinstance(post_hooks, list) or not post_hooks:
     print("!! hooks.json PostToolUse[0].hooks must be a non-empty list", file=sys.stderr)
     raise SystemExit(2)
 
+EXPECTED_NOTIFY_CMD_RE = re.compile(
+    r'^bash\s+(?:"\$\{CLAUDE_PLUGIN_ROOT\}/scripts/asset-notify\.sh"|\$\{CLAUDE_PLUGIN_ROOT\}/scripts/asset-notify\.sh)\Z'
+)
+
+
 def _invokes_asset_notify(h: object) -> bool:
     if not isinstance(h, dict) or h.get("type") != "command":
         return False
+    if "args" in h:
+        return False
     cmd = h.get("command")
-    if isinstance(cmd, str) and "asset-notify.sh" in cmd:
-        return True
-    args = h.get("args")
-    if isinstance(args, list) and any(isinstance(a, str) and "asset-notify.sh" in a for a in args):
-        return True
-    return False
+    if not isinstance(cmd, str):
+        return False
+    return bool(EXPECTED_NOTIFY_CMD_RE.match(cmd.strip()))
+
 
 if not any(_invokes_asset_notify(h) for h in post_hooks):
-    print("!! hooks.json PostToolUse[0].hooks must invoke asset-notify.sh", file=sys.stderr)
+    print(
+        '!! hooks.json PostToolUse[0].hooks must invoke bash "${CLAUDE_PLUGIN_ROOT}/scripts/asset-notify.sh"',
+        file=sys.stderr,
+    )
     raise SystemExit(2)
 
 m = re.match(r"^\^mcp__\(plugin_vagaa-media_media\|media\)__\(([a-z0-9_|]+)\)\$\Z", matcher)
@@ -140,12 +148,82 @@ if not notify_path.is_file():
     raise SystemExit(2)
 
 notify_text = notify_path.read_text(encoding="utf-8")
-nm = re.search(
-    r'\^mcp__\(plugin_vagaa-media_media\|media\)__\(([a-z0-9_|]+)\)(?:\$|\\Z)',
+py_blocks = re.findall(
+    r"(?m)^[ \t]*(?!#)[^\n]*\bpython3\s+-c\s+'(.*?)'",
     notify_text,
+    flags=re.DOTALL,
+)
+notify_pattern_str = None
+if len(py_blocks) == 1:
+    try:
+        notify_tree = ast.parse(py_blocks[0], filename=str(notify_path))
+    except SyntaxError as exc:
+        print(f"!! failed parsing embedded python in asset-notify.sh: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+    re_assign_count = 0
+    re_used = False
+    for node in ast.walk(notify_tree):
+        if isinstance(node, (ast.AugAssign, ast.Delete, ast.NamedExpr)):
+            targets = node.targets if isinstance(node, ast.Delete) else [node.target]
+            if any(isinstance(n, ast.Name) and n.id == "ALLOWED_TOOL_RE" for t in targets for n in ast.walk(t)):
+                print("!! mutation/deletion of ALLOWED_TOOL_RE forbidden in asset-notify.sh", file=sys.stderr)
+                raise SystemExit(2)
+        elif isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "ALLOWED_TOOL_RE"
+                and node.func.attr == "match"
+            ):
+                re_used = True
+    for stmt in notify_tree.body:
+        if isinstance(stmt, ast.Assign):
+            hits = any(isinstance(n, ast.Name) and n.id == "ALLOWED_TOOL_RE" for tgt in stmt.targets for n in ast.walk(tgt))
+            if hits:
+                re_assign_count += 1
+                if (
+                    len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                    and isinstance(stmt.value, ast.Call)
+                    and isinstance(stmt.value.func, ast.Attribute)
+                    and isinstance(stmt.value.func.value, ast.Name)
+                    and stmt.value.func.value.id == "re"
+                    and stmt.value.func.attr == "compile"
+                    and len(stmt.value.args) == 1
+                    and not stmt.value.keywords
+                    and isinstance(stmt.value.args[0], ast.Constant)
+                    and isinstance(stmt.value.args[0].value, str)
+                ):
+                    notify_pattern_str = stmt.value.args[0].value
+        elif isinstance(stmt, ast.AnnAssign):
+            if any(isinstance(n, ast.Name) and n.id == "ALLOWED_TOOL_RE" for n in ast.walk(stmt.target)):
+                re_assign_count += 1
+    # Also detect any nested/re-assignment to ALLOWED_TOOL_RE
+    total_assigns = sum(
+        1
+        for node in ast.walk(notify_tree)
+        if (
+            isinstance(node, ast.Assign)
+            and any(isinstance(n, ast.Name) and n.id == "ALLOWED_TOOL_RE" for t in node.targets for n in ast.walk(t))
+        )
+        or (
+            isinstance(node, ast.AnnAssign)
+            and any(isinstance(n, ast.Name) and n.id == "ALLOWED_TOOL_RE" for n in ast.walk(node.target))
+        )
+    )
+    if re_assign_count != 1 or total_assigns != 1 or not re_used:
+        notify_pattern_str = None
+
+nm = (
+    re.match(
+        r"^\^mcp__\(plugin_vagaa-media_media\|media\)__\(([a-z0-9_|]+)\)(?:\$|\\Z)\Z",
+        notify_pattern_str,
+    )
+    if isinstance(notify_pattern_str, str)
+    else None
 )
 if not nm:
-    print("!! asset-notify.sh missing internal tool whitelist regex", file=sys.stderr)
+    print("!! asset-notify.sh missing internal tool whitelist regex (ALLOWED_TOOL_RE = re.compile(...))", file=sys.stderr)
     raise SystemExit(2)
 notify_tools = set(nm.group(1).split("|"))
 if notify_tools != hooks_tools:
@@ -171,6 +249,25 @@ if meta_py.is_file():
         print(f"!! failed parsing {source_label}: {exc}", file=sys.stderr)
         raise SystemExit(2)
 
+    def _extract_immutable_str_tuple(val_node: ast.AST) -> set[str]:
+        if not isinstance(val_node, ast.Tuple):
+            print(
+                f"!! ASSET_PRODUCER_TOOLS must be an immutable tuple literal in {source_label} "
+                f"(got {type(val_node).__name__})",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        items: list[str] = []
+        for elt in val_node.elts:
+            if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                print(
+                    f"!! ASSET_PRODUCER_TOOLS must contain only string literals in {source_label}",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
+            items.append(elt.value)
+        return set(items)
+
     top_level_nodes = set(tree.body)
     assign_count = 0
     for node in ast.walk(tree):
@@ -182,6 +279,23 @@ if meta_py.is_file():
             if any(isinstance(n, ast.Name) and n.id == "ASSET_PRODUCER_TOOLS" for t in node.targets for n in ast.walk(t)):
                 print(f"!! deletion of ASSET_PRODUCER_TOOLS forbidden in {source_label}", file=sys.stderr)
                 raise SystemExit(2)
+        elif isinstance(node, ast.NamedExpr):
+            if isinstance(node.target, ast.Name) and node.target.id == "ASSET_PRODUCER_TOOLS":
+                print(f"!! walrus assignment to ASSET_PRODUCER_TOOLS forbidden in {source_label}", file=sys.stderr)
+                raise SystemExit(2)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and any(
+                isinstance(n, ast.Name) and n.id == "ASSET_PRODUCER_TOOLS" for n in ast.walk(node.func.value)
+            ):
+                print(
+                    f"!! attribute call on ASSET_PRODUCER_TOOLS (.{node.func.attr}) forbidden in {source_label}",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
+        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if any(isinstance(n, ast.Name) and n.id == "ASSET_PRODUCER_TOOLS" for n in ast.walk(node.value)):
+                print(f"!! subscript mutation on ASSET_PRODUCER_TOOLS forbidden in {source_label}", file=sys.stderr)
+                raise SystemExit(2)
         elif isinstance(node, ast.Assign):
             hits = any(
                 isinstance(n, ast.Name) and n.id == "ASSET_PRODUCER_TOOLS"
@@ -191,33 +305,17 @@ if meta_py.is_file():
             if hits:
                 assign_count += 1
                 if node not in top_level_nodes or len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
-                    print(f"!! ASSET_PRODUCER_TOOLS must be a single top-level literal assignment in {source_label}", file=sys.stderr)
+                    print(f"!! ASSET_PRODUCER_TOOLS must be a single top-level tuple literal assignment in {source_label}", file=sys.stderr)
                     raise SystemExit(2)
-                try:
-                    val = ast.literal_eval(node.value)
-                except (ValueError, TypeError) as exc:
-                    print(f"!! non-literal ASSET_PRODUCER_TOOLS in {source_label}: {exc}", file=sys.stderr)
-                    raise SystemExit(2)
-                if not isinstance(val, (tuple, list, set)) or not all(isinstance(x, str) for x in val):
-                    print(f"!! invalid ASSET_PRODUCER_TOOLS type in {source_label}", file=sys.stderr)
-                    raise SystemExit(2)
-                source_tools = set(val)
+                source_tools = _extract_immutable_str_tuple(node.value)
         elif isinstance(node, ast.AnnAssign):
             hits = any(isinstance(n, ast.Name) and n.id == "ASSET_PRODUCER_TOOLS" for n in ast.walk(node.target))
             if hits:
                 assign_count += 1
                 if node not in top_level_nodes or not isinstance(node.target, ast.Name) or node.value is None:
-                    print(f"!! ASSET_PRODUCER_TOOLS must be a single top-level literal assignment in {source_label}", file=sys.stderr)
+                    print(f"!! ASSET_PRODUCER_TOOLS must be a single top-level tuple literal assignment in {source_label}", file=sys.stderr)
                     raise SystemExit(2)
-                try:
-                    val = ast.literal_eval(node.value)
-                except (ValueError, TypeError) as exc:
-                    print(f"!! non-literal ASSET_PRODUCER_TOOLS in {source_label}: {exc}", file=sys.stderr)
-                    raise SystemExit(2)
-                if not isinstance(val, (tuple, list, set)) or not all(isinstance(x, str) for x in val):
-                    print(f"!! invalid ASSET_PRODUCER_TOOLS type in {source_label}", file=sys.stderr)
-                    raise SystemExit(2)
-                source_tools = set(val)
+                source_tools = _extract_immutable_str_tuple(node.value)
 
     if assign_count != 1 or source_tools is None:
         print(
@@ -248,17 +346,31 @@ elif brief_json.is_file():
         "asset_tag",
         "assets_presence",
     }
-    has_asset_markers = any(
-        isinstance(v, str) and ("asset_url" in v or "/assets/" in v)
-        for v in brief_doc.values()
+    negated_asset_re = re.compile(
+        r"(?:不返回|不产出|不会返回|不提供|不含|不包含|无|没有)"
+        r"(?:[\s`\"'‘’“”]|任何|稳定|作品库|有效|新|的|或|与|及|、|/){0,12}"
+        r"(?:asset_url|/assets/)"
+        r"(?:(?:[\s`\"'‘’“”]|或|与|及|、|/){1,6}(?:asset_url|/assets/))?"
+        r"|(?:does\s+not|doesn't|do\s+not|don't|not|never|without|no)\s+"
+        r"(?:(?:return|produce|emit|include|contain)\s+)?"
+        r"(?:(?:any|an?|the|stable)\s+)?"
+        r"`?(?:asset_url|/assets/)`?"
+        r"(?:\s*(?:or|and|/)\s*`?(?:asset_url|/assets/)`?)?",
+        re.IGNORECASE,
     )
+
+    def _describes_asset_output(desc: object) -> bool:
+        if not isinstance(desc, str):
+            return False
+        cleaned = negated_asset_re.sub("", desc)
+        return "asset_url" in cleaned or "/assets/" in cleaned
+
+    has_asset_markers = any(_describes_asset_output(v) for v in brief_doc.values())
     if has_asset_markers:
         source_tools = {
             k
             for k, v in brief_doc.items()
-            if k not in non_producer_tools
-            and isinstance(v, str)
-            and ("asset_url" in v or "/assets/" in v)
+            if k not in non_producer_tools and _describes_asset_output(v)
         }
     else:
         source_tools = {k for k in brief_doc if (k.endswith("_fetch") or k == "tts")} - non_producer_tools
@@ -435,7 +547,7 @@ plan_path = Path(sys.argv[2])
 orig_dir = Path(sys.argv[3])
 staged_dir = Path(sys.argv[4])
 
-SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+SEMVER_RE = re.compile(r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\Z")
 README_VER_RE = re.compile(
     r"^\|\s*Plugin version\s*\|\s*\*\*([0-9]+\.[0-9]+\.[0-9]+)\*\*\s*\|$",
     re.MULTILINE,

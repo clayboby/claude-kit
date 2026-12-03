@@ -14,7 +14,7 @@ DOCTOR = ROOT / "tools/plugin-doctor.sh"
 BASH = "/bin/bash" if Path("/bin/bash").exists() else "bash"
 
 
-def _run_doctor(config_dir: Path, *extra_args: str) -> subprocess.CompletedProcess[str]:
+def _run_doctor(config_dir: Path | str, *extra_args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
     env = {
         k: v
         for k, v in os.environ.items()
@@ -25,6 +25,7 @@ def _run_doctor(config_dir: Path, *extra_args: str) -> subprocess.CompletedProce
         capture_output=True,
         text=True,
         env=env,
+        cwd=str(cwd) if cwd is not None else None,
         timeout=10,
     )
 
@@ -248,6 +249,28 @@ class PluginDoctorTests(unittest.TestCase):
             self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
             self.assertIn("limit", res.stderr.lower())
 
+        # H3 (r2): Ancestor symlink directory (alias -> dir_b, --config-dir alias/cfg) must exit 2 and leak 0 sentinels
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dir_b = base / "dir_b"
+            cfg_b = dir_b / "cfg"
+            sentinel = "SENTINEL_ANCESTOR_SECRET_PLUGIN_9911"
+            _write_plugins_state(
+                cfg_b,
+                {"version": 2, "plugins": {sentinel: [{"scope": "user", "version": "1.0.0"}]}},
+                {},
+            )
+            (base / "alias").symlink_to(dir_b, target_is_directory=True)
+
+            # Test both absolute path and relative path alias/cfg
+            for arg, cwd in ((base / "alias" / "cfg", None), ("alias/cfg", base)):
+                with self.subTest(ancestor_arg=str(arg)):
+                    res = _run_doctor(arg, "--json", cwd=cwd)
+                    self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                    self.assertNotIn(sentinel, res.stdout)
+                    self.assertNotIn(sentinel, res.stderr)
+                    self.assertIn("symlink", res.stderr.lower())
+
     def test_sanitizes_marketplace_url_userinfo_query_and_fragment(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp)
@@ -261,18 +284,53 @@ class PluginDoctorTests(unittest.TestCase):
                             "url": "https://alice:SUPER_SECRET_PASS@git.example.com:8443/org/kit.git?token=SECRET_Q#frag123",
                         },
                         "lastUpdated": "2026-12-03T12:00:00Z",
-                    }
+                    },
+                    "proto-rel-mkt": {
+                        "source": {
+                            "source": "url",
+                            "url": "//user:SENTINEL_PROTO_PASS@git.example.test/org/kit.git?k=SENTINEL_PROTO_Q#SENTINEL_PROTO_F",
+                        },
+                        "lastUpdated": "2026-12-03T12:00:00Z",
+                    },
+                    "scp-mkt": {
+                        "source": {
+                            "source": "git",
+                            "url": "user:SENTINEL_SCP_PASS@git.example.test:org/kit.git?tok=SENTINEL_SCP_Q#SENTINEL_SCP_F",
+                        },
+                        "lastUpdated": "2026-12-03T12:00:00Z",
+                    },
+                    "opaque-at-mkt": {
+                        "source": {
+                            "source": "url",
+                            "url": "user:SENTINEL_OPAQUE_PASS@git.example.test/no-scheme-or-colon",
+                        },
+                        "lastUpdated": "2026-12-03T12:00:00Z",
+                    },
                 },
             )
             for args in ((), ("--json",)):
                 with self.subTest(args=args):
                     res = _run_doctor(cfg, *args)
                     self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-                    self.assertNotIn("SUPER_SECRET_PASS", res.stdout)
-                    self.assertNotIn("SECRET_Q", res.stdout)
-                    self.assertNotIn("frag123", res.stdout)
-                    self.assertNotIn("alice", res.stdout)
+                    for secret in (
+                        "SUPER_SECRET_PASS",
+                        "SECRET_Q",
+                        "frag123",
+                        "alice",
+                        "SENTINEL_PROTO_PASS",
+                        "SENTINEL_PROTO_Q",
+                        "SENTINEL_PROTO_F",
+                        "SENTINEL_SCP_PASS",
+                        "SENTINEL_SCP_Q",
+                        "SENTINEL_SCP_F",
+                        "SENTINEL_OPAQUE_PASS",
+                    ):
+                        self.assertNotIn(secret, res.stdout)
+                        self.assertNotIn(secret, res.stderr)
                     self.assertIn("https://git.example.com:8443/org/kit.git", res.stdout)
+                    self.assertIn("//git.example.test/org/kit.git", res.stdout)
+                    self.assertIn("git.example.test:org/kit.git", res.stdout)
+                    self.assertIn("<redacted-url>", res.stdout)
 
     def test_distinct_project_paths_without_user_scope_are_not_a_conflict(self):
         # M8: Project A and Project B independently pinned to different versions do NOT shadow each other
@@ -317,18 +375,85 @@ class PluginDoctorTests(unittest.TestCase):
 
     def test_malformed_json_structures_exit_2_never_clean(self):
         malformed_docs = [
+            None,
             {"version": 2, "plugins": []},
             ["not", "a", "dict"],
             {"version": 2, "plugins": {"vagaa-media@claude-kit": "not-a-list-or-dict"}},
             {"version": 2, "plugins": {"vagaa-media@claude-kit": ["not-an-object"]}},
         ]
         for bad_doc in malformed_docs:
-            with self.subTest(bad_doc=bad_doc):
+            with self.subTest(installed=bad_doc):
                 with tempfile.TemporaryDirectory() as tmp:
                     cfg = Path(tmp)
                     _write_plugins_state(cfg, bad_doc, {})
                     res = _run_doctor(cfg, "--json")
                     self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+
+        # M5 (r2): top-level null in known_marketplaces.json must also exit 2 (never clean)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp)
+            _write_plugins_state(cfg, {"version": 2, "plugins": {}}, None)
+            res = _run_doctor(cfg, "--json")
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+
+    def test_disabled_entry_skipped_and_missing_project_path_omits_bare_uninstall(self):
+        # M5 (r2): user + disabled project entry without projectPath must NOT be flagged as a conflict
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp)
+            _write_plugins_state(
+                cfg,
+                {
+                    "version": 2,
+                    "plugins": {
+                        "vagaa-media@claude-kit": [
+                            {"scope": "user", "version": "0.5.0", "enabled": True},
+                            {"scope": "project", "version": "0.4.5", "enabled": False},
+                        ]
+                    },
+                },
+                {},
+            )
+            res = _run_doctor(cfg, "--json")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(json.loads(res.stdout)["conflicts"], [])
+
+        # M5 (r2): user + enabled (True or omitted) project entry missing projectPath -> conflict (exit 1),
+        # but MUST NOT output a bare `claude plugin uninstall <id> --scope project` command!
+        for enabled_val in (True, None):
+            with self.subTest(enabled=enabled_val):
+                with tempfile.TemporaryDirectory() as tmp:
+                    cfg = Path(tmp)
+                    proj_entry = {"scope": "project", "version": "0.4.5"}
+                    if enabled_val is not None:
+                        proj_entry["enabled"] = enabled_val
+                    _write_plugins_state(
+                        cfg,
+                        {
+                            "version": 2,
+                            "plugins": {
+                                "vagaa-media@claude-kit": [
+                                    {"scope": "user", "version": "0.5.0", "enabled": True},
+                                    proj_entry,
+                                ]
+                            },
+                        },
+                        {},
+                    )
+                    res_txt = _run_doctor(cfg)
+                    self.assertEqual(res_txt.returncode, 1, res_txt.stdout + res_txt.stderr)
+                    self.assertIn("projectPath", res_txt.stdout)
+                    self.assertNotIn("claude plugin uninstall", res_txt.stdout)
+
+                    res_json = _run_doctor(cfg, "--json")
+                    self.assertEqual(res_json.returncode, 1, res_json.stdout + res_json.stderr)
+                    doc = json.loads(res_json.stdout)
+                    self.assertEqual(len(doc["conflicts"]), 1)
+                    conflict = doc["conflicts"][0]
+                    self.assertTrue(conflict["cleanup_actions"])
+                    self.assertIsNone(conflict["cleanup_actions"][0]["command"])
+                    self.assertIsNone(conflict["cleanup_actions"][0]["project_path"])
+                    for cmd in conflict["cleanup_commands"]:
+                        self.assertNotIn("claude plugin uninstall", cmd)
 
 
 if __name__ == "__main__":
