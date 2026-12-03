@@ -6,8 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/preflight.sh"],
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/preflight.sh\"",
             "timeout": 15
           }
         ]
@@ -19,8 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/asset-notify.sh"],
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/asset-notify.sh\"",
             "timeout": 10
           }
         ]

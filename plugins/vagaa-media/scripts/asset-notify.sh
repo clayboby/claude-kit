@@ -6,21 +6,32 @@
 # does NOT reach the model, only that field does.
 #
 # Trust boundary:
-#   - Locks a single host option prefix (CLAUDE_PLUGIN_OPTION_,
-#     SEMA_PLUGIN_OPTION_, or AGY_PLUGIN_OPTION_); refuses on ambiguity.
-#   - Unconditionally unsets ALL variables under all three prefixes BEFORE
-#     starting python3, passing only a single non-sensitive GATEWAY_ORIGIN.
+#   - Strips export attributes on internal variables and unconditionally unsets
+#     ALL variables under CLAUDE_PLUGIN_OPTION_ / SEMA_PLUGIN_OPTION_ /
+#     AGY_PLUGIN_OPTION_ using pure Bash built-ins BEFORE starting python3.
+#   - Never trusts inherited PLUGIN_HOST; requires exactly one active prefix.
+#   - Strips path, query, and fragment in pure Bash and rejects any userinfo
+#     ('@') before passing only scheme://host[:port] via GATEWAY_ORIGIN.
 #   - Caps stdin at 2 MiB before JSON parsing.
 #   - Enforces a second-layer tool_name whitelist (7 tools on approved server
-#     prefixes only) inside the script, matching hooks/hooks.json.
+#     prefixes only, \Z-anchored) inside the script, matching hooks/hooks.json.
+#   - Treats structuredContent as authoritative when present (never falls back
+#     to content[].text when structuredContent exists; rejects isError=true).
 #   - Only relays URLs matching the exact gateway origin and strict path
-#     ^/assets/[A-Za-z0-9_-]{6,64}$ (no trailing segments, query, fragment,
-#     userinfo, or control chars); rejects isError and incomplete/pending TTS;
+#     ^/assets/[A-Za-z0-9_-]{6,64}\Z (no trailing segments, query, fragment,
+#     userinfo, port :0, or control chars); rejects incomplete/pending TTS;
 #     preserves storyboard_fetch shots[] and director/workflow artifacts[];
-#     caps at 5 URLs and 1 KB total.
+#     caps at 5 URLs and 1 KB total (continuing past oversized candidates).
 #
 # Dependencies: bash (3.2+), python3.
 set -euo pipefail
+
+# --- 0. Strip inherited export flags & scrub ALL plugin options IMMEDIATELY -
+export -n \
+  _has_claude _has_sema _has_agy _active_count \
+  _c_url _s_url _a_url _scheme_raw _scheme _rest _auth \
+  RAW_URL CLEAN_ORIGIN GATEWAY_ORIGIN PLUGIN_HOST 2>/dev/null || true
+unset -v PLUGIN_HOST 2>/dev/null || true
 
 plugin_read_opt() {
   local _dst="$1" _u="${2}${3}" _l="${2}${4}" _val=""
@@ -80,37 +91,66 @@ _c_url=""; _s_url=""; _a_url=""
 plugin_read_opt _c_url CLAUDE_PLUGIN_OPTION_ MEDIA_MCP_URL media_mcp_url
 plugin_read_opt _s_url SEMA_PLUGIN_OPTION_ MEDIA_MCP_URL media_mcp_url
 plugin_read_opt _a_url AGY_PLUGIN_OPTION_ MEDIA_MCP_URL media_mcp_url
-_explicit_host="${PLUGIN_HOST:-}"
 
 if ! plugin_scrub_all_opts; then
+  unset -v _c_url _s_url _a_url
   exit 0
 fi
 
+# Require exactly one active prefix (no PLUGIN_HOST bypass, no cross-host mix).
 RAW_URL=""
 _active_count=$((_has_claude + _has_sema + _has_agy))
-case "$_explicit_host" in
-  claude) RAW_URL="$_c_url" ;;
-  sema) RAW_URL="$_s_url" ;;
-  agy) RAW_URL="$_a_url" ;;
-  *)
-    if [ "$_active_count" -ne 1 ]; then
-      exit 0
-    elif [ "$_has_sema" -eq 1 ]; then
-      RAW_URL="$_s_url"
-    elif [ "$_has_agy" -eq 1 ]; then
-      RAW_URL="$_a_url"
-    else
-      RAW_URL="$_c_url"
-    fi
-    ;;
-esac
-unset -v _c_url _s_url _a_url _has_claude _has_sema _has_agy _active_count _explicit_host
+if [ "$_active_count" -ne 1 ]; then
+  unset -v _c_url _s_url _a_url _has_claude _has_sema _has_agy _active_count
+  exit 0
+elif [ "$_has_sema" -eq 1 ]; then
+  RAW_URL="$_s_url"
+elif [ "$_has_agy" -eq 1 ]; then
+  RAW_URL="$_a_url"
+else
+  RAW_URL="$_c_url"
+fi
+unset -v _c_url _s_url _a_url _has_claude _has_sema _has_agy _active_count
 
 if [ -z "$RAW_URL" ] || has_ctrl "$RAW_URL"; then
+  unset -v RAW_URL
   exit 0
 fi
 
-GATEWAY_ORIGIN="$RAW_URL" python3 -c '
+# Trim leading/trailing ASCII spaces and strip to pure scheme://host[:port]
+# in pure Bash so userinfo/path/query/fragment NEVER enter python3 env.
+while [ "${RAW_URL# }" != "$RAW_URL" ]; do RAW_URL="${RAW_URL# }"; done
+while [ "${RAW_URL% }" != "$RAW_URL" ]; do RAW_URL="${RAW_URL% }"; done
+
+_scheme_raw="${RAW_URL%%://*}"
+if [ "$_scheme_raw" = "$RAW_URL" ]; then
+  unset -v RAW_URL _scheme_raw
+  exit 0
+fi
+_rest="${RAW_URL#*://}"
+case "$_scheme_raw" in
+  [Hh][Tt][Tt][Pp]) _scheme="http" ;;
+  [Hh][Tt][Tt][Pp][Ss]) _scheme="https" ;;
+  *)
+    unset -v RAW_URL _scheme_raw _rest
+    exit 0
+    ;;
+esac
+
+_auth="${_rest%%/*}"
+_auth="${_auth%%\?*}"
+_auth="${_auth%%#*}"
+case "$_auth" in
+  ""|*@*)
+    unset -v RAW_URL _scheme_raw _scheme _rest _auth
+    exit 0
+    ;;
+esac
+
+CLEAN_ORIGIN="${_scheme}://${_auth}"
+unset -v RAW_URL _scheme_raw _scheme _rest _auth
+
+GATEWAY_ORIGIN="$CLEAN_ORIGIN" python3 -c '
 import json
 import os
 import re
@@ -120,9 +160,9 @@ from urllib.parse import urlsplit
 MAX_STDIN_BYTES = 2 * 1024 * 1024
 MAX_URLS = 5
 MAX_TOTAL_BYTES = 1024
-ASSET_PATH = re.compile(r"^/assets/[A-Za-z0-9_-]{6,64}$")
+ASSET_PATH = re.compile(r"^/assets/[A-Za-z0-9_-]{6,64}\Z")
 ALLOWED_TOOL_RE = re.compile(
-    r"^mcp__(plugin_vagaa-media_media|media)__(video_fetch|image_fetch|music_fetch|storyboard_fetch|director_fetch|workflow_fetch|tts)$"
+    r"^mcp__(plugin_vagaa-media_media|media)__(video_fetch|image_fetch|music_fetch|storyboard_fetch|director_fetch|workflow_fetch|tts)\Z"
 )
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 DEFAULT_PORTS = {"http": "80", "https": "443"}
@@ -139,15 +179,21 @@ def origin(url):
     scheme = parts.scheme.lower()
     if scheme not in ("http", "https"):
         return None
-    if parts.username or parts.password:
+    if "@" in parts.netloc or parts.username is not None or parts.password is not None:
         return None
     host = (parts.hostname or "").lower()
     if not host:
         return None
     try:
-        port = str(parts.port) if parts.port else DEFAULT_PORTS[scheme]
+        port_num = parts.port
     except ValueError:
         return None
+    if port_num is not None:
+        if port_num <= 0 or port_num > 65535:
+            return None
+        port = str(port_num)
+    else:
+        port = DEFAULT_PORTS[scheme]
     return scheme + "://" + host + ":" + port
 
 
@@ -166,27 +212,30 @@ def parse_json_object(text):
 
 
 def unwrap_mcp_results(tool_response):
-    """Unwrap only known MCP tool_response shapes; never recurse into arbitrary fields."""
+    """Unwrap only known MCP tool_response shapes; never recurse into arbitrary fields.
+
+    When structuredContent (dict) is present, it is authoritative:
+      - structuredContent.isError == True rejects the entire response;
+      - content[].text is NOT unwrapped alongside structuredContent.
+    """
     results = []
     if isinstance(tool_response, dict):
         if tool_response.get("isError") is True:
             return results
-        unwrapped_wrapper = False
         structured = tool_response.get("structuredContent")
         if isinstance(structured, dict):
-            unwrapped_wrapper = True
-            if structured.get("isError") is not True:
-                results.append(structured)
+            if structured.get("isError") is True:
+                return []
+            return [structured]
         content = tool_response.get("content")
         if isinstance(content, list):
-            unwrapped_wrapper = True
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "text":
                     obj = parse_json_object(block.get("text"))
                     if obj is not None and obj.get("isError") is not True:
                         results.append(obj)
-        if not unwrapped_wrapper:
-            results.append(tool_response)
+            return results
+        results.append(tool_response)
     elif isinstance(tool_response, list):
         for item in tool_response:
             if not isinstance(item, dict) or item.get("isError") is True:
@@ -209,6 +258,14 @@ def parse_allowed_tool(tool_name):
     return m.group(2)
 
 
+def _clean_candidate_url(val):
+    """Return ASCII-space-trimmed URL, rejecting any control characters (including trailing \\n)."""
+    if not isinstance(val, str) or CONTROL.search(val):
+        return None
+    trimmed = val.strip(" ")
+    return trimmed if trimmed else None
+
+
 def extract_asset_urls(doc, tool_short):
     """Extract documented top-level artifact asset_url fields for the 7 allowed tools."""
     out = []
@@ -220,14 +277,14 @@ def extract_asset_urls(doc, tool_short):
             return out
         if doc.get("done") is False or doc.get("asset_pending") is True:
             return out
-        val = doc.get("asset_url")
-        if isinstance(val, str) and val.strip():
-            out.append(val.strip())
+        val = _clean_candidate_url(doc.get("asset_url"))
+        if val:
+            out.append(val)
         return out
 
-    val = doc.get("asset_url")
-    if isinstance(val, str) and val.strip():
-        out.append(val.strip())
+    val = _clean_candidate_url(doc.get("asset_url"))
+    if val:
+        out.append(val)
     list_keys = ()
     if tool_short == "storyboard_fetch":
         list_keys = ("shots",)
@@ -238,9 +295,9 @@ def extract_asset_urls(doc, tool_short):
         if isinstance(entries, list):
             for entry in entries:
                 if isinstance(entry, dict):
-                    ev = entry.get("asset_url")
-                    if isinstance(ev, str) and ev.strip():
-                        out.append(ev.strip())
+                    ev = _clean_candidate_url(entry.get("asset_url"))
+                    if ev:
+                        out.append(ev)
     return out
 
 
@@ -286,7 +343,7 @@ for url in candidates:
     line = "作品记录（需鉴权；浏览器请用 fetch 的 url）:" + url
     cost = len(line.encode("utf-8")) + 1
     if cost > budget:
-        break
+        continue
     budget -= cost
     seen.add(url)
     accepted.append(line)

@@ -7,33 +7,40 @@
 #      validation + optional `min_plugin_version` lower-bound upgrade check).
 #
 # Security & multi-host invariants:
-#   - Locks a single host option prefix (CLAUDE_PLUGIN_OPTION_,
-#     SEMA_PLUGIN_OPTION_, or AGY_PLUGIN_OPTION_); refuses credentialed probes
-#     on ambiguous multi-prefix nested sessions.
-#   - Rejects URLs or tokens containing control characters.
-#   - Unconditionally unsets ALL variables under all three prefixes BEFORE
-#     spawning any child process (including the first curl or python3).
-#   - Passes `-q` as curl's first flag and sends Bearer only via curl stdin.
+#   - Strips export attributes on internal variables and unconditionally unsets
+#     ALL variables under CLAUDE_PLUGIN_OPTION_ / SEMA_PLUGIN_OPTION_ /
+#     AGY_PLUGIN_OPTION_ using pure Bash built-ins BEFORE spawning any child
+#     process (no dirname/curl/python3 before scrub).
+#   - Never trusts inherited PLUGIN_HOST; binds host solely from strict
+#     agy stdin protocol (non-empty string conversationId) or a single active
+#     option prefix; refuses credentialed probes on ambiguous multi-prefix
+#     nested sessions.
+#   - Never passes stdin events or messages via process argv.
+#   - Passes `-q -g` to curl (ignoring ~/.curlrc and disabling URL globbing)
+#     and sends Bearer only via curl stdin config.
 #   - Adapts stdout to `agy` SessionStart JSON protocol when stdin JSON
-#     contains `"conversationId"` ({} when healthy, injectSteps on warning).
+#     contains a non-empty string `"conversationId"` ({} when healthy,
+#     injectSteps on warning).
 #
 # Dependencies: bash (3.2+), curl, python3.
 set -euo pipefail
 
+# --- 0. Strip inherited export flags & scrub ALL plugin options IMMEDIATELY -
+# Pure Bash built-ins only; ZERO external commands or $(...) subshells here.
+export -n \
+  TIMEOUT_S PLUGIN_NAME LABEL SCRIPT_DIR PLUGIN_ROOT PLUGIN_JSON \
+  _script_src _script_dir_raw \
+  _has_claude _has_sema _has_agy _active_count \
+  _c_url _c_tok _s_url _s_tok _a_url _a_tok \
+  HOST_PROTOCOL CLIENT URL token esc_url esc_token esc_body probe_body \
+  base health HEALTH_404_WARN discover verdict_line verdict \
+  _rest _local_v _min_v MSG_BUF PLUGIN_HOST 2>/dev/null || true
+unset -v PLUGIN_HOST 2>/dev/null || true
+
 TIMEOUT_S=3
 PLUGIN_NAME="vagaa-media"
 LABEL="media gateway"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
-PLUGIN_JSON="$PLUGIN_ROOT/.claude-plugin/plugin.json"
 
-# --- 0. Bounded non-blocking stdin read (pure bash, zero child processes) --
-STDIN_DATA=""
-if [ ! -t 0 ]; then
-  IFS= read -r -t 1 -n 65536 -d "" STDIN_DATA || true
-fi
-
-# --- 1. Snapshot candidate prefixes & scrub ALL plugin options IMMEDIATELY -
 plugin_read_opt() {
   # $1 = target var name, $2 = prefix, $3 = UPPER_KEY, $4 = lower_key
   local _dst="$1" _u="${2}${3}" _l="${2}${4}" _val=""
@@ -91,25 +98,82 @@ plugin_read_opt _s_tok SEMA_PLUGIN_OPTION_ MEDIA_MCP_TOKEN media_mcp_token
 plugin_read_opt _a_url AGY_PLUGIN_OPTION_ MEDIA_MCP_URL media_mcp_url
 plugin_read_opt _a_tok AGY_PLUGIN_OPTION_ MEDIA_MCP_TOKEN media_mcp_token
 
-_explicit_host="${PLUGIN_HOST:-}"
-
 if ! plugin_scrub_all_opts; then
   unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok
   printf '[%s] %s: failed to clear plugin environment variables — skipping probe.\n' "$PLUGIN_NAME" "$LABEL"
   exit 0
 fi
 
-# --- 2. Detect agy SessionStart JSON protocol (after env scrub!) -----------
-HOST_PROTOCOL="text"
-case "$STDIN_DATA" in
-  *conversationId*)
-    if python3 -c 'import json, sys; d = json.loads(sys.argv[1]); sys.exit(0 if isinstance(d, dict) and "conversationId" in d else 1)' "$STDIN_DATA" 2>/dev/null; then
-      HOST_PROTOCOL="agy"
-      _explicit_host="agy"
-    fi
-    ;;
+# --- 1. Resolve plugin manifest path (ONLY after env scrub!) ---------------
+_script_src="${BASH_SOURCE[0]}"
+case "$_script_src" in
+  */*) _script_dir_raw="${_script_src%/*}" ;;
+  *) _script_dir_raw="." ;;
 esac
-unset -v STDIN_DATA
+SCRIPT_DIR="$(cd "$_script_dir_raw" && pwd -P)"
+PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+PLUGIN_JSON="$PLUGIN_ROOT/.claude-plugin/plugin.json"
+unset -v _script_src _script_dir_raw
+
+# --- 2. Detect agy SessionStart JSON protocol via bounded stdin (<= 2 MiB) -
+HOST_PROTOCOL="text"
+if [ ! -t 0 ]; then
+  HOST_PROTOCOL="$(
+    python3 -c '
+import json
+import os
+import select
+import sys
+import time
+
+MAX_BYTES = 2 * 1024 * 1024
+fd = sys.stdin.fileno()
+chunks = []
+total = 0
+deadline = time.monotonic() + 2.0
+first_wait = True
+
+while True:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        break
+    timeout = min(1.0, remaining) if first_wait else min(0.5, remaining)
+    try:
+        ready, _, _ = select.select([fd], [], [], timeout)
+    except (OSError, ValueError):
+        break
+    if not ready:
+        break
+    first_wait = False
+    try:
+        data = os.read(fd, 65536)
+    except OSError:
+        break
+    if not data:
+        break
+    total += len(data)
+    if total > MAX_BYTES:
+        print("text")
+        sys.exit(0)
+    chunks.append(data)
+
+raw = b"".join(chunks).strip()
+if raw.startswith(b"{"):
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+        cid = doc.get("conversationId") if isinstance(doc, dict) else None
+        if isinstance(cid, str) and cid.strip():
+            print("agy")
+            sys.exit(0)
+    except (UnicodeDecodeError, ValueError, TypeError):
+        pass
+print("text")
+' 2>/dev/null
+  )" || HOST_PROTOCOL="text"
+fi
+if [ "$HOST_PROTOCOL" != "agy" ]; then
+  HOST_PROTOCOL="text"
+fi
 
 MSG_BUF=""
 add_msg() {
@@ -127,7 +191,11 @@ finish() {
     if [ -z "$MSG_BUF" ]; then
       printf '{}\n'
     else
-      python3 -c 'import json, sys; print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": sys.argv[1]}}]}, ensure_ascii=False))' "$MSG_BUF"
+      printf '%s' "$MSG_BUF" | python3 -c '
+import json, sys
+msg = sys.stdin.read()
+print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}, ensure_ascii=False))
+'
     fi
   else
     if [ -n "$MSG_BUF" ]; then
@@ -151,31 +219,35 @@ URL=""
 token=""
 _active_count=$((_has_claude + _has_sema + _has_agy))
 
-case "$_explicit_host" in
-  claude)
-    CLIENT="claude"; URL="$_c_url"; token="$_c_tok"
-    ;;
-  sema)
-    CLIENT="sema"; URL="$_s_url"; token="$_s_tok"
-    ;;
-  agy)
-    CLIENT="agy"; URL="$_a_url"; token="$_a_tok"
-    ;;
-  *)
-    if [ "$_active_count" -gt 1 ]; then
-      unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok
-      add_msg "检测到多端插件环境变量冲突，跳过自动探针 — 请仅保留当前客户端的插件配置。"
-      finish
-    elif [ "$_has_sema" -eq 1 ]; then
-      CLIENT="sema"; URL="$_s_url"; token="$_s_tok"
-    elif [ "$_has_agy" -eq 1 ]; then
-      CLIENT="agy"; URL="$_a_url"; token="$_a_tok"
+if [ "$HOST_PROTOCOL" = "agy" ]; then
+  CLIENT="agy"
+  if [ "$_active_count" -gt 1 ]; then
+    if [ -n "$_a_url" ] && [ -n "$_a_tok" ]; then
+      URL="$_a_url"
+      token="$_a_tok"
     else
-      CLIENT="claude"; URL="$_c_url"; token="$_c_tok"
+      unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok
+      add_msg "检测到多端插件环境变量冲突（agy 未完整配置 media_mcp_url / media_mcp_token），跳过自动探针 — 请仅在当前客户端补齐插件配置。"
+      finish
     fi
-    ;;
-esac
-unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok _has_claude _has_sema _has_agy _active_count _explicit_host
+  else
+    URL="$_a_url"
+    token="$_a_tok"
+  fi
+else
+  if [ "$_active_count" -gt 1 ]; then
+    unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok
+    add_msg "检测到多端插件环境变量冲突，跳过自动探针 — 请仅保留当前客户端的插件配置。"
+    finish
+  elif [ "$_has_sema" -eq 1 ]; then
+    CLIENT="sema"; URL="$_s_url"; token="$_s_tok"
+  elif [ "$_has_agy" -eq 1 ]; then
+    CLIENT="agy"; URL="$_a_url"; token="$_a_tok"
+  else
+    CLIENT="claude"; URL="$_c_url"; token="$_c_tok"
+  fi
+fi
+unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok _has_claude _has_sema _has_agy _active_count
 
 if [ -z "$URL" ]; then
   add_msg "${LABEL}: not configured, so its tools are absent this session — tell the user once: /plugin → Installed → vagaa-media → Configure options, then /reload-plugins."
@@ -206,10 +278,10 @@ base="${URL%/}"
 base="${base%/mcp-compact}"
 base="${base%/mcp}"
 
-# --- 4. health probe (curl -q ignores ~/.curlrc) ---------------------------
+# --- 4. health probe (curl -q -g ignores ~/.curlrc & disables globbing) ----
 http_code() {
   local code
-  code="$(curl -q -s -o /dev/null -w '%{http_code}' \
+  code="$(curl -q -g -s -o /dev/null -w '%{http_code}' \
     --max-time "$TIMEOUT_S" --connect-timeout "$TIMEOUT_S" \
     -H 'Accept: application/json' "$1" 2>/dev/null)" || true
   case "$code" in
@@ -219,6 +291,7 @@ http_code() {
   printf '%s' "$code"
 }
 
+HEALTH_404_WARN=""
 health="$(http_code "${base}/healthz")"
 if [ "$health" = "404" ]; then
   health="$(http_code "${base}/health")"
@@ -229,21 +302,24 @@ case "$health" in
     add_msg "${LABEL}: unreachable (no answer in ${TIMEOUT_S}s) — its tools will fail this session; check the network, the VPN or the service."
     finish
     ;;
+  404)
+    HEALTH_404_WARN="${LABEL}: health check answered HTTP 404 — its tools may fail this session."
+    ;;
   *)
     add_msg "${LABEL}: health check answered HTTP ${health} — its tools may fail this session."
     ;;
 esac
 
-# --- 5. authenticated server/discover (Bearer via stdin config only) -------
+# --- 5. authenticated server/discover (Bearer via stdin config + globoff) --
 probe_body='{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'
 esc_url="${URL//\\/\\\\}"; esc_url="${esc_url//\"/\\\"}"
 esc_token="${token//\\/\\\\}"; esc_token="${esc_token//\"/\\\"}"
 esc_body="${probe_body//\\/\\\\}"; esc_body="${esc_body//\"/\\\"}"
 
 discover="$(
-  printf 'url = "%s"\nrequest = "POST"\nheader = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\nheader = "Accept: application/json, text/event-stream"\nheader = "MCP-Protocol-Version: 2026-07-28"\nheader = "Mcp-Method: server/discover"\ndata = "%s"\nmax-time = %s\nconnect-timeout = %s\nmax-filesize = 1048576\nsilent\nwrite-out = "\\n%%{http_code}"\n' \
+  printf 'globoff\nurl = "%s"\nrequest = "POST"\nheader = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\nheader = "Accept: application/json, text/event-stream"\nheader = "MCP-Protocol-Version: 2026-07-28"\nheader = "Mcp-Method: server/discover"\ndata = "%s"\nmax-time = %s\nconnect-timeout = %s\nmax-filesize = 1048576\nsilent\nwrite-out = "\\n%%{http_code}"\n' \
     "$esc_url" "$esc_token" "$esc_body" "$TIMEOUT_S" "$TIMEOUT_S" \
-  | curl -q --config - 2>/dev/null
+  | curl -q -g --config - 2>/dev/null
 )" || true
 unset -v token esc_token esc_url esc_body
 
@@ -255,7 +331,8 @@ import re
 import sys
 
 MAX_BODY_BYTES = 262144
-SEMVER_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)$")
+SEMVER_RE = re.compile(r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\Z")
+SSE_FIELD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*\Z")
 
 
 def parse_semver(val):
@@ -264,14 +341,24 @@ def parse_semver(val):
     m = SEMVER_RE.match(val)
     if not m:
         return None
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    try:
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except (ValueError, OverflowError):
+        return None
 
 
 def parse_sse_events(text):
+    """Parse SSE stream strictly on blank-line event boundaries.
+
+    - Only events terminated by a blank line are dispatched (EOF without blank
+      line is rejected).
+    - Unknown valid-identifier SSE fields are ignored per spec without dropping
+      the stream.
+    - Non-SSE lines (e.g. HTML tags) immediately invalidate the stream.
+    """
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     events = []
     data_lines = []
-    saw_field = False
     for line in normalized.split("\n"):
         if line == "":
             if data_lines:
@@ -279,26 +366,25 @@ def parse_sse_events(text):
                 data_lines = []
             continue
         if line.startswith(":"):
-            saw_field = True
             continue
         if ":" in line:
             field, rest = line.split(":", 1)
         else:
             field, rest = line, ""
-        if field not in ("event", "data", "id", "retry"):
+        if not SSE_FIELD_RE.match(field):
             return []
-        saw_field = True
         if field == "data":
             if rest.startswith(" "):
                 rest = rest[1:]
             data_lines.append(rest)
-    if data_lines:
-        events.append("\n".join(data_lines))
-    return events if saw_field else []
+    return events
 
 
 def extract_discover_result(text):
-    """Return ("ok", result_dict) | ("rpc_error", None) | ("protocol", None)."""
+    """Return (status, result_dict|None).
+
+    status in {"ok", "discover_unsupported", "rpc_error", "protocol"}.
+    """
     stripped = text.strip()
     candidates = []
     if stripped.startswith("{"):
@@ -306,7 +392,7 @@ def extract_discover_result(text):
     else:
         candidates.extend(parse_sse_events(text))
 
-    saw_rpc_error = False
+    matched = []
     for cand in candidates:
         if not cand:
             continue
@@ -321,13 +407,39 @@ def extract_discover_result(text):
         req_id = doc.get("id")
         if isinstance(req_id, bool) or req_id != 1:
             continue
-        if "error" in doc:
-            saw_rpc_error = True
-            continue
-        result = doc.get("result")
-        if isinstance(result, dict):
-            return ("ok", result)
-    return ("rpc_error" if saw_rpc_error else "protocol", None)
+        matched.append(doc)
+
+    if not matched:
+        return ("protocol", None)
+
+    has_error = False
+    has_result = False
+    for doc in matched:
+        err_present = "error" in doc
+        res_present = "result" in doc
+        if err_present and res_present:
+            return ("rpc_error", None)
+        if err_present:
+            has_error = True
+        if res_present:
+            has_result = True
+
+    if has_error and has_result:
+        return ("rpc_error", None)
+
+    first = matched[0]
+    if "error" in first:
+        for doc in matched:
+            err = doc.get("error")
+            code = err.get("code") if isinstance(err, dict) else None
+            if isinstance(code, bool) or code != -32601:
+                return ("rpc_error", None)
+        return ("discover_unsupported", None)
+
+    result = first.get("result")
+    if isinstance(result, dict):
+        return ("ok", result)
+    return ("protocol", None)
 
 
 raw_bytes = sys.stdin.buffer.read(MAX_BODY_BYTES + 64)
@@ -390,7 +502,21 @@ unset -v discover
 
 verdict="${verdict_line%%$'\t'*}"
 case "$verdict" in
-  ok) ;;
+  ok|upgrade|discover_unsupported)
+    # Authenticated discover succeeded (or server cleanly reported -32601);
+    # suppress stale health-404 warning to avoid contradictory output.
+    HEALTH_404_WARN=""
+    ;;
+  *)
+    if [ -n "$HEALTH_404_WARN" ]; then
+      add_msg "$HEALTH_404_WARN"
+      HEALTH_404_WARN=""
+    fi
+    ;;
+esac
+
+case "$verdict" in
+  ok|discover_unsupported) ;;
   upgrade)
     _rest="${verdict_line#*$'\t'}"
     _local_v="${_rest%%$'\t'*}"
