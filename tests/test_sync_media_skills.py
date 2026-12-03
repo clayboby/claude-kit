@@ -677,6 +677,94 @@ class SyncMediaSkillsTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn("WARNING:", res.stderr)
 
+    def test_q_r4_static_gates_fallback_negation_and_max_semver_unchanged(self):
+        # M2a (r4): ImportFrom alias rebinding ASSET_PRODUCER_TOOLS must fail exit 2
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            meta_py = media_repo / "media_mcp/_skills_meta.py"
+            meta_py.parent.mkdir(parents=True)
+            meta_py.write_text(
+                'ASSET_PRODUCER_TOOLS = ("video_fetch", "image_fetch", "music_fetch", "storyboard_fetch", "director_fetch", "workflow_fetch", "tts")\n'
+                "from .producers import TOOLS as ASSET_PRODUCER_TOOLS\n",
+                encoding="utf-8",
+            )
+            res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("import", res.stderr.lower())
+
+        # M2b (r4): U+00A0 NBSP after `bash` in hooks.json command must fail exit 2
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            hp = kit_repo / "plugins/vagaa-media/hooks/hooks.json"
+            hdoc = json.loads(hp.read_text(encoding="utf-8"))
+            hdoc["hooks"]["PostToolUse"][0]["hooks"][0]["command"] = (
+                'bash\u00a0"${CLAUDE_PLUGIN_ROOT}/scripts/asset-notify.sh"'
+            )
+            hp.write_text(json.dumps(hdoc, ensure_ascii=False), encoding="utf-8")
+            res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("asset-notify.sh", res.stderr)
+
+        # M2c (r4): Unreachable `python3 -c` preceded by `exit 0` in asset-notify.sh must fail exit 2
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            np = kit_repo / "plugins/vagaa-media/scripts/asset-notify.sh"
+            orig = np.read_text(encoding="utf-8")
+            patched = orig.replace('GATEWAY_ORIGIN="$CLEAN_ORIGIN" python3 -c', 'exit 0\nGATEWAY_ORIGIN="$CLEAN_ORIGIN" python3 -c', 1)
+            self.assertNotEqual(orig, patched)
+            np.write_text(patched, encoding="utf-8")
+            res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("smoke check", res.stderr.lower())
+
+        # M3 (r4): Fallback brief_zh.json (no asset_url markers) excludes explicit non-asset negation `不产出作品`
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            brief = media_repo / "media_mcp/descriptions/brief_zh.json"
+            brief.parent.mkdir(parents=True)
+            fallback_tools = {
+                "video_fetch": "拉取视频生成结果",
+                "image_fetch": "拉取图片生成结果",
+                "music_fetch": "拉取音乐生成结果",
+                "storyboard_fetch": "拉取分镜结果",
+                "director_fetch": "拉取导演台成片",
+                "workflow_fetch": "拉取工作流结果",
+                "tts": "语音合成",
+                "status_only_fetch": "仅返回当前队列状态，不产出作品",
+            }
+            brief.write_text(json.dumps(fallback_tools, ensure_ascii=False), encoding="utf-8")
+            res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        # L1 (r4): Valid max-patch semver 0.5.999999999 succeeds when unchanged, and fails exit 2 only when bump needed
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            pj = kit_repo / "plugins/vagaa-media/.claude-plugin/plugin.json"
+            mp = kit_repo / ".claude-plugin/marketplace.json"
+            rm = kit_repo / "plugins/vagaa-media/README.md"
+            cur_v = json.loads(pj.read_text(encoding="utf-8"))["version"]
+            max_v = "0.5.999999999"
+            pj.write_text(pj.read_text(encoding="utf-8").replace(f'"{cur_v}"', f'"{max_v}"', 1), encoding="utf-8")
+            mp.write_text(mp.read_text(encoding="utf-8").replace(f'"{cur_v}"', f'"{max_v}"', 1), encoding="utf-8")
+            rm.write_text(rm.read_text(encoding="utf-8").replace(f"**{cur_v}**", f"**{max_v}**", 1), encoding="utf-8")
+            self.assertEqual(_git(kit_repo, "add", ".").returncode, 0)
+            self.assertEqual(_git(kit_repo, "commit", "-m", "max patch").returncode, 0)
+
+            r_chk = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(r_chk.returncode, 0, r_chk.stdout + r_chk.stderr)
+            self.assertIn("VERSION_BUMP none", r_chk.stdout)
+
+            r_sync = _run_sync(kit_repo, [str(media_repo)], tmpdir=tmpdir)
+            self.assertEqual(r_sync.returncode, 0, r_sync.stdout + r_sync.stderr)
+            self.assertIn("VERSION_BUMP none", r_sync.stdout)
+
+            # Now mutate skills so a patch bump IS needed -> must fail exit 2 before touching repo
+            src = media_repo / "skills_fixture/media-production/SKILL.md"
+            src.write_text(src.read_text(encoding="utf-8") + "\n<!-- overflow -->\n", encoding="utf-8")
+            r_over = _run_sync(kit_repo, [str(media_repo)], tmpdir=tmpdir)
+            self.assertEqual(r_over.returncode, 2, r_over.stdout + r_over.stderr)
+            self.assertIn("exceeds semver bounds", r_over.stderr.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

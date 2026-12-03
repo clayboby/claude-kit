@@ -9,9 +9,10 @@
 #   - Disables inherited allexport (`set +a`), strips export attributes on
 #     internal variables, unconditionally unsets ALL variables under
 #     CLAUDE_PLUGIN_OPTION_ / SEMA_PLUGIN_OPTION_ / AGY_PLUGIN_OPTION_ using
-#     pure Bash built-ins BEFORE spawning python3, and executes python3 via
-#     `env -i` with an explicit whitelist of non-sensitive runtime variables
-#     plus only the scrubbed `GATEWAY_ORIGIN`.
+#     pure Bash built-ins BEFORE spawning python3, and scrubs every
+#     non-allowlisted exported variable and exported Bash function at top level
+#     (`builtin compgen -A function` + `builtin compgen -e`, zero external
+#     `env` wrapper) before passing only the scrubbed `GATEWAY_ORIGIN`.
 #   - Never trusts inherited PLUGIN_HOST; requires exactly one active prefix.
 #   - Strips path, query, and fragment in pure Bash and rejects any userinfo
 #     ('@') before passing only scheme://host[:port] via GATEWAY_ORIGIN.
@@ -156,25 +157,33 @@ esac
 CLEAN_ORIGIN="${_scheme}://${_auth}"
 unset -v RAW_URL _scheme_raw _scheme _rest _auth
 
-# Strip every exported variable outside an explicit non-sensitive runtime
-# allowlist using Bash's built-in `compgen -e` (zero external `env` wrapper).
-scrub_non_allowlist_env() {
-  local _exported _n
-  _exported="$(compgen -e)"
-  while IFS= read -r _n; do
-    case "$_n" in
-      ""|PATH|LANG|LC_ALL|TMPDIR|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|http_proxy|https_proxy|no_proxy|all_proxy|SSL_CERT_FILE|SSL_CERT_DIR|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE) ;;
-      *)
-        unset -v "$_n" 2>/dev/null || export -n "${_n?}" 2>/dev/null || true
-        ;;
-    esac
-  done <<EOF
-$_exported
+# Strip every exported Bash function and every exported variable outside an
+# explicit non-sensitive runtime allowlist at top level (NO `local` wrapper
+# that could shadow a parent-exported variable of the same name, and ZERO
+# external `env` wrapper).
+export -n _fn_list _fn _scrub_list _scrub_n 2>/dev/null || true
+_fn_list="$(builtin compgen -A function || true)"
+while IFS= read -r _fn; do
+  [ -n "$_fn" ] || continue
+  export -fn "${_fn?}" 2>/dev/null || true
+  unset -f "${_fn?}" 2>/dev/null || true
+done <<EOF
+$_fn_list
 EOF
-  unset -v _exported _n
-}
+unset -v _fn_list _fn
 
-scrub_non_allowlist_env
+_scrub_list="$(builtin compgen -e || true)"
+while IFS= read -r _scrub_n; do
+  case "$_scrub_n" in
+    ""|PATH|LANG|LC_ALL|TMPDIR|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|http_proxy|https_proxy|no_proxy|all_proxy|SSL_CERT_FILE|SSL_CERT_DIR|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE) ;;
+    *)
+      unset -v "$_scrub_n" 2>/dev/null || export -n "${_scrub_n?}" 2>/dev/null || true
+      ;;
+  esac
+done <<EOF
+$_scrub_list
+EOF
+unset -v _scrub_list _scrub_n
 
 GATEWAY_ORIGIN="$CLEAN_ORIGIN" python3 -c '
 import json

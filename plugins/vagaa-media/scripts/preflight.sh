@@ -10,9 +10,10 @@
 #   - Disables inherited allexport (`set +a`), strips export attributes on
 #     internal variables, unconditionally unsets ALL variables under
 #     CLAUDE_PLUGIN_OPTION_ / SEMA_PLUGIN_OPTION_ / AGY_PLUGIN_OPTION_ using
-#     pure Bash built-ins BEFORE spawning any child process, and executes every
-#     child process (`curl`, `python3`) via `env -i` with an explicit whitelist
-#     of non-sensitive runtime variables.
+#     pure Bash built-ins BEFORE spawning any child process, and scrubs every
+#     non-allowlisted exported variable and exported Bash function at top level
+#     (`builtin compgen -A function` + `builtin compgen -e`, zero external
+#     `env` wrapper).
 #   - Never trusts inherited PLUGIN_HOST; uses strict three-state fail-closed
 #     stdin protocol detection (`agy` / `text` / `incomplete`), exiting with 0
 #     HTTP requests on incomplete/timed-out/malformed stdin streams.
@@ -108,27 +109,33 @@ if ! plugin_scrub_all_opts; then
   exit 0
 fi
 
-# Strip every exported variable outside an explicit non-sensitive runtime
-# allowlist using Bash's built-in `compgen -e` (zero external `env` wrapper,
-# so authenticated proxy URLs never appear in argv and inherited secrets never
-# reach any child process).
-scrub_non_allowlist_env() {
-  local _exported _n
-  _exported="$(compgen -e)"
-  while IFS= read -r _n; do
-    case "$_n" in
-      ""|PATH|LANG|LC_ALL|TMPDIR|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|http_proxy|https_proxy|no_proxy|all_proxy|SSL_CERT_FILE|SSL_CERT_DIR|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE) ;;
-      *)
-        unset -v "$_n" 2>/dev/null || export -n "${_n?}" 2>/dev/null || true
-        ;;
-    esac
-  done <<EOF
-$_exported
+# Strip every exported Bash function and every exported variable outside an
+# explicit non-sensitive runtime allowlist at top level (NO `local` wrapper
+# that could shadow a parent-exported variable of the same name, and ZERO
+# external `env` wrapper so authenticated proxy URLs never appear in argv).
+export -n _fn_list _fn _scrub_list _scrub_n 2>/dev/null || true
+_fn_list="$(builtin compgen -A function || true)"
+while IFS= read -r _fn; do
+  [ -n "$_fn" ] || continue
+  export -fn "${_fn?}" 2>/dev/null || true
+  unset -f "${_fn?}" 2>/dev/null || true
+done <<EOF
+$_fn_list
 EOF
-  unset -v _exported _n
-}
+unset -v _fn_list _fn
 
-scrub_non_allowlist_env
+_scrub_list="$(builtin compgen -e || true)"
+while IFS= read -r _scrub_n; do
+  case "$_scrub_n" in
+    ""|PATH|LANG|LC_ALL|TMPDIR|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|http_proxy|https_proxy|no_proxy|all_proxy|SSL_CERT_FILE|SSL_CERT_DIR|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE) ;;
+    *)
+      unset -v "$_scrub_n" 2>/dev/null || export -n "${_scrub_n?}" 2>/dev/null || true
+      ;;
+  esac
+done <<EOF
+$_scrub_list
+EOF
+unset -v _scrub_list _scrub_n
 
 run_clean_env() {
   "$@"
@@ -202,11 +209,11 @@ while True:
         sys.exit(0)
     chunks.append(data)
 
-raw = b"".join(chunks).strip()
+raw_bytes = b"".join(chunks)
 if io_err or timed_out or not eof:
     print("incomplete")
     sys.exit(0)
-if not raw:
+if not raw_bytes.strip(b" \t\r\n"):
     print("text")
     sys.exit(0)
 
@@ -216,7 +223,7 @@ def _reject_const(_val):
 
 
 try:
-    doc = json.loads(raw.decode("utf-8"), parse_constant=_reject_const)
+    doc = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_const)
 except (UnicodeDecodeError, ValueError, TypeError):
     print("incomplete")
     sys.exit(0)
@@ -458,7 +465,7 @@ def parse_sse_events(text):
             if (
                 not field
                 or "\x00" in field
-                or any(ch.isspace() for ch in field)
+                or " " in field
                 or "<" in field
                 or ">" in field
             ):

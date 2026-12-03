@@ -562,6 +562,60 @@ class HookManifestTests(unittest.TestCase):
             doc3 = json.loads(r3.stdout)
             self.assertIn("injectSteps", doc3)
 
+            # 3b. H1 (r4): parent-exported `_exported` / `_scrub_list` / `_n` AND exported Bash function
+            # must NEVER leak into child python3/curl across all three hook scripts.
+            for sp, extra_env, stdin_payload in (
+                (
+                    ROOT / "plugins/vagaa-media/scripts/asset-notify.sh",
+                    {"CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": "https://media.example.com/mcp"},
+                    json.dumps(
+                        {
+                            "tool_name": "mcp__plugin_vagaa-media_media__video_fetch",
+                            "tool_response": {"asset_url": "https://media.example.com/assets/as-h1r4001"},
+                        }
+                    ),
+                ),
+                (
+                    ROOT / "plugins/vagaa-media/scripts/preflight.sh",
+                    {
+                        "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": "http://127.0.0.1:1/mcp",
+                        "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "SENTINEL_OPT_MEDIA_TOK_7711",
+                    },
+                    "",
+                ),
+                (
+                    ROOT / "plugins/vagaa-web-evidence/scripts/preflight.sh",
+                    {
+                        "CLAUDE_PLUGIN_OPTION_NOLE_MCP_URL": "http://127.0.0.1:1/mcp-compact",
+                        "CLAUDE_PLUGIN_OPTION_NOLE_CREDENTIAL": "SENTINEL_OPT_AGY_TOK_7733",
+                    },
+                    "",
+                ),
+            ):
+                env_h1r4 = _clean_env({"PATH": path_with_shims, **extra_env})
+                r_h1r4 = subprocess.run(
+                    [
+                        BASH,
+                        "-c",
+                        (
+                            'export _exported="SENTINEL_PARENT_SECRET_7777" '
+                            '_scrub_list="SENTINEL_PARENT_SECRET_7777" '
+                            '_n="SENTINEL_PARENT_SECRET_7777"; '
+                            'leaked_fn() { echo "SENTINEL_PARENT_SECRET_7777"; }; '
+                            'export -f leaked_fn; '
+                            'exec "$0" "$@"'
+                        ),
+                        BASH,
+                        str(sp),
+                    ],
+                    input=stdin_payload,
+                    capture_output=True,
+                    text=True,
+                    env=env_h1r4,
+                    timeout=10,
+                )
+                self.assertEqual(r_h1r4.returncode, 0, r_h1r4.stderr)
+
             # 4. M1 (r2): preflight rejects URLs with userinfo/query/fragment with 0 argv leak
             for sp, ukey, tkey, bad_url in (
                 (
@@ -757,8 +811,8 @@ class HookManifestTests(unittest.TestCase):
                     self.assertEqual(hits["outer"], 0, "must never contact outer CC gateway")
                     self.assertGreater(hits["inner"], 0, "must probe inner agy gateway")
 
-                # Case 5 (H2 r2): Slow-write agy event (partial JSON, sleep past chunk timeout, then remainder)
-                # with outer CC configured and inner agy unconfigured -> fail-closed 0 HTTP requests to outer CC!
+                # Case 5 (H2 r2 + L2 r4): Slow-write agy event — keep pipe OPEN until child exits on its own
+                # via chunk timeout (no scheduling race / false green) -> fail-closed 0 HTTP requests to outer CC!
                 with self.subTest(plugin=plugin, case="slow_write_agy_fails_closed_zero_outer_requests"):
                     hits["outer"] = hits["inner"] = 0
                     env = _clean_env(
@@ -774,25 +828,27 @@ class HookManifestTests(unittest.TestCase):
                         stderr=subprocess.PIPE,
                         env=env,
                     )
-                    assert proc.stdin is not None
-                    proc.stdin.write(b'{"conversationId":"c-1",')
-                    proc.stdin.flush()
-                    time.sleep(1.3)
+                    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
                     try:
-                        proc.stdin.write(b'"hookEventName":"SessionStart"}')
+                        proc.stdin.write(b'{"conversationId":"c-1",')
                         proc.stdin.flush()
-                    except BrokenPipeError:
-                        pass
-                    try:
-                        proc.stdin.close()
-                    except OSError:
-                        pass
-                    proc.stdin = None
-                    out_b, err_b = proc.communicate(timeout=10)
-                    self.assertEqual(proc.returncode, 0, err_b.decode("utf-8", "replace"))
+                        rc = proc.wait(timeout=5)
+                        err_b = proc.stderr.read()
+                    finally:
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+                        proc.stdout.close()
+                        proc.stderr.close()
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                    self.assertEqual(rc, 0, err_b.decode("utf-8", "replace"))
                     self.assertEqual(hits["outer"], 0, "slow-write agy event must NEVER probe outer CC")
 
-                # Case 5b (H2 r3): Delayed first byte past initial 0.3s window (open pipe, 0 bytes initially) -> fail-closed 0 HTTP requests
+                # Case 5b (H2 r3 + L2 r4): Open pipe with 0 bytes — keep pipe OPEN until child exits on its own
+                # via initial 0.3s timeout (no scheduling race / false green) -> fail-closed 0 HTTP requests!
                 with self.subTest(plugin=plugin, case="delayed_first_byte_agy_fails_closed_zero_outer_requests"):
                     hits["outer"] = hits["inner"] = 0
                     env = _clean_env(
@@ -808,26 +864,29 @@ class HookManifestTests(unittest.TestCase):
                         stderr=subprocess.PIPE,
                         env=env,
                     )
-                    assert proc.stdin is not None
-                    time.sleep(0.55)
+                    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
                     try:
-                        proc.stdin.write(b'{"conversationId":"c-late","hookEventName":"SessionStart"}')
-                        proc.stdin.flush()
-                    except BrokenPipeError:
-                        pass
-                    try:
-                        proc.stdin.close()
-                    except OSError:
-                        pass
-                    proc.stdin = None
-                    out_b, err_b = proc.communicate(timeout=10)
-                    self.assertEqual(proc.returncode, 0, err_b.decode("utf-8", "replace"))
+                        rc = proc.wait(timeout=5)
+                        err_b = proc.stderr.read()
+                    finally:
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+                        proc.stdout.close()
+                        proc.stderr.close()
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                    self.assertEqual(rc, 0, err_b.decode("utf-8", "replace"))
                     self.assertEqual(hits["outer"], 0, "delayed first-byte agy event must NEVER probe outer CC")
 
-                # Case 6 (H2 r2/r3): Malformed/non-JSON/NaN stdin or >2 MiB stdin -> fail-closed 0 HTTP requests
+                # Case 6 (H2 r2/r3/r4): Malformed/non-JSON/NaN/vertical-tab-prefix or >2 MiB stdin -> fail-closed 0 HTTP requests
                 for label, bad_stdin in (
                     ("malformed_json", '{"conversationId":"c-1"'),
                     ("nan_json", '{"conversationId":NaN}'),
+                    ("vtab_prefix_json", '\x0b{"hookEventName":"SessionStart"}'),
+                    ("ff_prefix_json", '\x0c{"hookEventName":"SessionStart"}'),
                     ("non_object_json", '["not-an-object"]'),
                     ("oversized_2mib", '{"conversationId":"c-1","pad":"' + ("x" * (2 * 1024 * 1024 + 2048)) + '"}'),
                 ):
@@ -1119,6 +1178,60 @@ class HookManifestTests(unittest.TestCase):
         context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
         self.assertIn("as-abcdef012345", context)
         self.assertNotIn("invalid", context)
+
+    def test_sse_colonless_tab_field_is_accepted_by_both_preflights(self):
+        """M1 (r4): valid colon-less WHATWG SSE field containing TAB must not drop the stream."""
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b'x\tvendor\ndata: {"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}\n\n')
+
+            def log_message(self, format, *args):
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            for plugin, script, extra_opts in (
+                (
+                    "vagaa-media",
+                    str(ROOT / "plugins/vagaa-media/scripts/preflight.sh"),
+                    {
+                        "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": f"http://127.0.0.1:{port}/mcp",
+                        "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "synthetic-tok",
+                    },
+                ),
+                (
+                    "vagaa-web-evidence",
+                    str(ROOT / "plugins/vagaa-web-evidence/scripts/preflight.sh"),
+                    {
+                        "CLAUDE_PLUGIN_OPTION_NOLE_MCP_URL": f"http://127.0.0.1:{port}/mcp-compact",
+                        "CLAUDE_PLUGIN_OPTION_NOLE_CREDENTIAL": "synthetic-tok",
+                        "CLAUDE_PLUGIN_OPTION_PROFILE": "lan",
+                    },
+                ),
+            ):
+                with self.subTest(plugin=plugin):
+                    env = _clean_env(extra_opts)
+                    res = subprocess.run([BASH, script], input="", capture_output=True, text=True, env=env, timeout=10)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertEqual(res.stdout.strip(), "", f"{plugin} falsely reported protocol error: {res.stdout!r}")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

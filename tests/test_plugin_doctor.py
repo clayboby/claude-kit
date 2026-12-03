@@ -497,6 +497,32 @@ class PluginDoctorTests(unittest.TestCase):
             doc_sp = json.loads(r_sp.stdout)
             self.assertEqual(doc_sp["conflicts"][0]["cleanup_actions"][0]["project_path"], "/work/demo ")
 
+    def test_doctor_runs_under_system_python39_when_available(self):
+        """M4 (r4): embedded Python must use `from __future__ import annotations` for CPython 3.9."""
+        script_text = DOCTOR.read_text(encoding="utf-8")
+        self.assertIn("from __future__ import annotations", script_text)
+        sys_py = Path("/usr/bin/python3")
+        if not sys_py.is_file():
+            self.skipTest("/usr/bin/python3 not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg"
+            _write_plugins_state(cfg, {"version": 2, "plugins": {}}, {})
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "LANG": os.environ.get("LANG", "C.UTF-8"),
+                "HOME": tmp,
+            }
+            res = subprocess.run(
+                [BASH, str(DOCTOR), "--config-dir", str(cfg), "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            doc = json.loads(res.stdout)
+            self.assertEqual(doc["conflicts"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -67,6 +67,8 @@ EOF
 done
 
 python3 - "$CONFIG_DIR" "$JSON_OUT" <<'PY'
+from __future__ import annotations
+
 import errno
 import json
 import os

@@ -77,9 +77,13 @@ fi
 # Static consistency gate: verify vagaa-media hooks/hooks.json (and asset-notify.sh)
 # 7-tool PostToolUse allowlist aligns with media-mcp's asset-producer tool list.
 python3 - "$REPO_ROOT" "$MEDIA_REPO" <<'PY'
+from __future__ import annotations
+
 import ast
 import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -115,7 +119,7 @@ if not isinstance(post_hooks, list) or not post_hooks:
     raise SystemExit(2)
 
 EXPECTED_NOTIFY_CMD_RE = re.compile(
-    r'^bash\s+"\$\{CLAUDE_PLUGIN_ROOT\}/scripts/asset-notify\.sh"\Z'
+    r'^bash[ ]+"\$\{CLAUDE_PLUGIN_ROOT\}/scripts/asset-notify\.sh"\Z'
 )
 
 
@@ -127,7 +131,7 @@ def _invokes_asset_notify(h: object) -> bool:
     cmd = h.get("command")
     if not isinstance(cmd, str):
         return False
-    return bool(EXPECTED_NOTIFY_CMD_RE.match(cmd.strip()))
+    return bool(EXPECTED_NOTIFY_CMD_RE.match(cmd))
 
 
 if not any(_invokes_asset_notify(h) for h in post_hooks):
@@ -167,6 +171,16 @@ if len(py_blocks) == 1:
             targets = node.targets if isinstance(node, ast.Delete) else [node.target]
             if any(isinstance(n, ast.Name) and n.id == "ALLOWED_TOOL_RE" for t in targets for n in ast.walk(t)):
                 print("!! mutation/deletion of ALLOWED_TOOL_RE forbidden in asset-notify.sh", file=sys.stderr)
+                raise SystemExit(2)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                if bound == "ALLOWED_TOOL_RE" or alias.name == "*":
+                    print("!! import rebinding of ALLOWED_TOOL_RE forbidden in asset-notify.sh", file=sys.stderr)
+                    raise SystemExit(2)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler)):
+            if getattr(node, "name", None) == "ALLOWED_TOOL_RE":
+                print("!! redefinition of ALLOWED_TOOL_RE forbidden in asset-notify.sh", file=sys.stderr)
                 raise SystemExit(2)
         elif isinstance(node, ast.Call):
             if (
@@ -234,6 +248,72 @@ if notify_tools != hooks_tools:
     )
     raise SystemExit(2)
 
+# Offline reachability smoke check: prove asset-notify.sh actually reaches its
+# Python filter and enforces the whitelist at runtime (blocks dead/early-exit hooks).
+_smoke_env = {
+    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+    "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": "http://127.0.0.1:18789/mcp",
+}
+_smoke_url = "http://127.0.0.1:18789/assets/smoke123456"
+_smoke_tool = "video_fetch" if "video_fetch" in hooks_tools else sorted(hooks_tools)[0]
+_smoke_pos_in = json.dumps(
+    {
+        "tool_name": f"mcp__media__{_smoke_tool}",
+        "tool_response": {"structuredContent": {"status": "completed", "asset_url": _smoke_url}},
+    }
+)
+_smoke_neg_in = json.dumps(
+    {
+        "tool_name": "mcp__media__non_producer_smoke_probe",
+        "tool_response": {"structuredContent": {"status": "completed", "asset_url": _smoke_url}},
+    }
+)
+try:
+    _smoke_pos = subprocess.run(
+        ["bash", str(notify_path)],
+        input=_smoke_pos_in,
+        capture_output=True,
+        text=True,
+        env=_smoke_env,
+        timeout=5,
+    )
+    _smoke_neg = subprocess.run(
+        ["bash", str(notify_path)],
+        input=_smoke_neg_in,
+        capture_output=True,
+        text=True,
+        env=_smoke_env,
+        timeout=5,
+    )
+except (OSError, subprocess.SubprocessError) as exc:
+    print(f"!! asset-notify.sh runtime smoke check failed to execute: {exc}", file=sys.stderr)
+    raise SystemExit(2)
+
+_smoke_pos_ok = False
+if _smoke_pos.returncode == 0 and _smoke_pos.stdout.strip():
+    try:
+        _smoke_doc = json.loads(_smoke_pos.stdout)
+        _smoke_ctx = (
+            _smoke_doc.get("hookSpecificOutput", {}).get("additionalContext", "")
+            if isinstance(_smoke_doc, dict)
+            else ""
+        )
+        _smoke_pos_ok = isinstance(_smoke_ctx, str) and _smoke_url in _smoke_ctx
+    except ValueError:
+        _smoke_pos_ok = False
+if not _smoke_pos_ok:
+    print(
+        f"!! asset-notify.sh runtime smoke check failed: whitelisted tool {_smoke_tool!r} did not emit expected asset_url",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+if _smoke_neg.returncode != 0 or _smoke_neg.stdout.strip():
+    print(
+        "!! asset-notify.sh runtime smoke check failed: non-whitelisted tool was not suppressed",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+
 meta_py = media_repo / "media_mcp/_skills_meta.py"
 brief_json = media_repo / "media_mcp/descriptions/brief_zh.json"
 media_pkg = media_repo / "media_mcp"
@@ -283,6 +363,16 @@ if meta_py.is_file():
         elif isinstance(node, ast.NamedExpr):
             if isinstance(node.target, ast.Name) and node.target.id == "ASSET_PRODUCER_TOOLS":
                 print(f"!! walrus assignment to ASSET_PRODUCER_TOOLS forbidden in {source_label}", file=sys.stderr)
+                raise SystemExit(2)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                if bound == "ASSET_PRODUCER_TOOLS" or alias.name == "*":
+                    print(f"!! import binding of ASSET_PRODUCER_TOOLS forbidden in {source_label}", file=sys.stderr)
+                    raise SystemExit(2)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler)):
+            if getattr(node, "name", None) == "ASSET_PRODUCER_TOOLS":
+                print(f"!! redefinition of ASSET_PRODUCER_TOOLS forbidden in {source_label}", file=sys.stderr)
                 raise SystemExit(2)
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Attribute) and any(
@@ -374,6 +464,17 @@ elif brief_json.is_file():
         re.IGNORECASE,
     )
 
+    non_asset_fallback_re = re.compile(
+        r"(?:不返回|不产出|不会返回|不会产出|不生成|不提供|不含|不包含|无|没有)"
+        r"(?:[\s`\"'‘’“”]|任何|稳定|作品库|有效|新|媒体|的|或|与|及|、|/){0,12}"
+        r"(?:asset_url|/assets/|作品|资产|素材|成片|音频|图像)"
+        r"|(?:does\s+not|doesn't|do\s+not|don't|not|never|without|no)\s+"
+        r"(?:(?:return|produce|emit|create|generate|include|contain)\s+)?"
+        r"(?:(?:any|an?|the|stable|media)\s+)?"
+        r"(?:`?(?:asset_url|/assets/)`?|assets?|outputs?|artifacts?)",
+        re.IGNORECASE,
+    )
+
     def _describes_asset_output(desc: object) -> bool:
         if not isinstance(desc, str):
             return False
@@ -381,7 +482,11 @@ elif brief_json.is_file():
         return "asset_url" in cleaned or "/assets/" in cleaned
 
     def _explicitly_non_asset(desc: object) -> bool:
-        return isinstance(desc, str) and bool(negated_asset_re.search(desc)) and not _describes_asset_output(desc)
+        return (
+            isinstance(desc, str)
+            and bool(non_asset_fallback_re.search(desc))
+            and not _describes_asset_output(desc)
+        )
 
     has_asset_markers = any(_describes_asset_output(v) for v in brief_doc.values())
     if has_asset_markers:
@@ -488,6 +593,8 @@ fi
 DIFF_FILE="$TMP_PARENT/diff.txt"
 
 python3 - "$NEW_DIR" "$SKILLS_DIR" "$DIFF_FILE" <<'PY'
+from __future__ import annotations
+
 import hashlib
 import os
 import sys
@@ -559,7 +666,9 @@ ORIG_DIR="$TMP_PARENT/orig"
 STAGED_DIR="$TMP_PARENT/staged"
 mkdir -p "$ORIG_DIR" "$STAGED_DIR"
 
-python3 - "$REPO_ROOT" "$BUMP_PLAN" "$ORIG_DIR" "$STAGED_DIR" <<'PY'
+python3 - "$REPO_ROOT" "$BUMP_PLAN" "$ORIG_DIR" "$STAGED_DIR" "$CHANGE_COUNT" <<'PY'
+from __future__ import annotations
+
 import json
 import re
 import subprocess
@@ -570,6 +679,7 @@ repo_root = Path(sys.argv[1])
 plan_path = Path(sys.argv[2])
 orig_dir = Path(sys.argv[3])
 staged_dir = Path(sys.argv[4])
+change_count = int(sys.argv[5])
 
 SEMVER_RE = re.compile(r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\Z")
 README_VER_RE = re.compile(
@@ -762,15 +872,6 @@ if base_tuple is None:
 if cur_tuple < base_tuple:
     fail(f"working tree version {pj_ver} is behind HEAD baseline {base_ver}")
 
-if cur_tuple > base_tuple:
-    new_ver = pj_ver
-    status = "already"
-else:
-    new_ver = f"{cur_tuple[0]}.{cur_tuple[1]}.{cur_tuple[2] + 1}"
-    if parse_semver(new_ver) is None:
-        fail(f"bumped patch version {new_ver!r} exceeds semver bounds")
-    status = "bumped"
-
 # Check whether skills directory is clean at start (for safe rollback) and whether normalized content differs from HEAD.
 st_res = subprocess.run(
     ["git", "-C", str(repo_root), "status", "--porcelain", "--untracked-files=all", "--", "plugins/vagaa-media/skills"],
@@ -802,6 +903,18 @@ changed_vs_head = {
     if p and p != "plugins/vagaa-media/skills/EXPORTED-FROM"
 }
 skills_content_dirty_vs_head = "1" if changed_vs_head else "0"
+
+if cur_tuple > base_tuple:
+    new_ver = pj_ver
+    status = "already"
+elif change_count == 0 and skills_content_dirty_vs_head == "0":
+    new_ver = pj_ver
+    status = "none"
+else:
+    new_ver = f"{cur_tuple[0]}.{cur_tuple[1]}.{cur_tuple[2] + 1}"
+    if parse_semver(new_ver) is None:
+        fail(f"bumped patch version {new_ver!r} exceeds semver bounds")
+    status = "bumped"
 
 # Save original metadata bytes and precompute + validate staged version edits before any repo write.
 (orig_dir / "plugin.json").write_text(pj_text, encoding="utf-8")
