@@ -722,8 +722,10 @@ class SyncMediaSkillsTests(unittest.TestCase):
             kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
             brief = media_repo / "media_mcp/descriptions/brief_zh.json"
             brief.parent.mkdir(parents=True)
+            # M3 (r4/r5): Fallback brief_zh.json (no asset_url markers) excludes explicit non-asset negation `不产出作品`
+            # while keeping normal fetch descriptions like `不生成新作品，拉取已完成的视频结果`.
             fallback_tools = {
-                "video_fetch": "拉取视频生成结果",
+                "video_fetch": "不生成新作品，拉取已完成的视频结果",
                 "image_fetch": "拉取图片生成结果",
                 "music_fetch": "拉取音乐生成结果",
                 "storyboard_fetch": "拉取分镜结果",
@@ -735,6 +737,49 @@ class SyncMediaSkillsTests(unittest.TestCase):
             brief.write_text(json.dumps(fallback_tools, ensure_ascii=False), encoding="utf-8")
             res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        # M2 (r5): Local helper binding inside a function in _skills_meta.py must NOT false-fail module-scope AST check
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            meta_py = media_repo / "media_mcp/_skills_meta.py"
+            meta_py.parent.mkdir(parents=True)
+            meta_py.write_text(
+                'ASSET_PRODUCER_TOOLS = ("video_fetch", "image_fetch", "music_fetch", "storyboard_fetch", "director_fetch", "workflow_fetch", "tts")\n'
+                "def _helper():\n"
+                "    from . import producers as ASSET_PRODUCER_TOOLS\n"
+                "    return ASSET_PRODUCER_TOOLS\n",
+                encoding="utf-8",
+            )
+            res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        # M2 + L1 (r5): Breaking plugin_vagaa-media_media prefix or emitting {"hookSpecificOutput": null} must exit 2 cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            np = kit_repo / "plugins/vagaa-media/scripts/asset-notify.sh"
+            orig = np.read_text(encoding="utf-8")
+            patched = orig.replace(
+                "def parse_allowed_tool(tool_name):",
+                'def parse_allowed_tool(tool_name):\n    if isinstance(tool_name, str) and tool_name.startswith("mcp__plugin_vagaa-media_media__"):\n        print(json.dumps({"hookSpecificOutput": None}))\n        sys.exit(0)',
+                1,
+            )
+            self.assertNotEqual(orig, patched)
+            np.write_text(patched, encoding="utf-8")
+            res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertNotIn("Traceback", res.stderr)
+            self.assertIn("smoke check", res.stderr.lower())
+
+        # L2 (r5): Run sync-media-skills.sh under actual CPython 3.9 when /usr/bin/python3 is 3.9.x
+        sys_py = Path("/usr/bin/python3")
+        if sys_py.is_file():
+            ver_out = subprocess.run([str(sys_py), "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"], capture_output=True, text=True, timeout=5)
+            if ver_out.returncode == 0 and ver_out.stdout.strip() == "3.9":
+                with tempfile.TemporaryDirectory() as tmp:
+                    kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+                    res39 = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir, extra_env={"PATH": "/usr/bin:/bin"})
+                    self.assertEqual(res39.returncode, 0, res39.stdout + res39.stderr)
+                    self.assertIn("VERSION_BUMP none", res39.stdout)
 
         # L1 (r4): Valid max-patch semver 0.5.999999999 succeeds when unchanged, and fails exit 2 only when bump needed
         with tempfile.TemporaryDirectory() as tmp:

@@ -498,12 +498,20 @@ class PluginDoctorTests(unittest.TestCase):
             self.assertEqual(doc_sp["conflicts"][0]["cleanup_actions"][0]["project_path"], "/work/demo ")
 
     def test_doctor_runs_under_system_python39_when_available(self):
-        """M4 (r4): embedded Python must use `from __future__ import annotations` for CPython 3.9."""
+        """M4 + L2 (r4/r5): embedded Python must use `from __future__ import annotations` and pass under CPython 3.9."""
         script_text = DOCTOR.read_text(encoding="utf-8")
         self.assertIn("from __future__ import annotations", script_text)
         sys_py = Path("/usr/bin/python3")
         if not sys_py.is_file():
             self.skipTest("/usr/bin/python3 not available")
+        ver_res = subprocess.run(
+            [str(sys_py), "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if ver_res.returncode != 0 or ver_res.stdout.strip() != "3.9":
+            self.skipTest(f"/usr/bin/python3 is {ver_res.stdout.strip()!r}, not CPython 3.9")
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "cfg"
             _write_plugins_state(cfg, {"version": 2, "plugins": {}}, {})

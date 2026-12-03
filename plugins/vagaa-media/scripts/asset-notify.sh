@@ -35,10 +35,25 @@ set -euo pipefail
 
 # --- 0. Strip inherited export flags & scrub ALL plugin options IMMEDIATELY -
 export -n \
-  _has_claude _has_sema _has_agy _active_count \
+  _has_claude _has_sema _has_agy _active_count _fn_list _fn _scrub_list _scrub_n \
   _c_url _s_url _a_url _scheme_raw _scheme _rest _auth \
   RAW_URL CLEAN_ORIGIN GATEWAY_ORIGIN PLUGIN_HOST token 2>/dev/null || true
 unset -v PLUGIN_HOST 2>/dev/null || true
+
+# Wipe ALL inherited exported Bash functions IMMEDIATELY before any regular
+# builtin (`read`, `printf`, `[`, etc.) runs, using only special builtins and
+# `builtin compgen` / `builtin read`.
+_fn_list="$(builtin compgen -A function || true)"
+while IFS= builtin read -r _fn; do
+  case "$_fn" in
+    "") continue ;;
+  esac
+  export -fn "${_fn?}" 2>/dev/null || true
+  unset -f "${_fn?}" 2>/dev/null || true
+done <<EOF
+$_fn_list
+EOF
+unset -v _fn_list _fn
 
 plugin_read_opt() {
   local _dst="$1" _u="${2}${3}" _l="${2}${4}" _val=""
@@ -157,23 +172,12 @@ esac
 CLEAN_ORIGIN="${_scheme}://${_auth}"
 unset -v RAW_URL _scheme_raw _scheme _rest _auth
 
-# Strip every exported Bash function and every exported variable outside an
-# explicit non-sensitive runtime allowlist at top level (NO `local` wrapper
-# that could shadow a parent-exported variable of the same name, and ZERO
-# external `env` wrapper).
-export -n _fn_list _fn _scrub_list _scrub_n 2>/dev/null || true
-_fn_list="$(builtin compgen -A function || true)"
-while IFS= read -r _fn; do
-  [ -n "$_fn" ] || continue
-  export -fn "${_fn?}" 2>/dev/null || true
-  unset -f "${_fn?}" 2>/dev/null || true
-done <<EOF
-$_fn_list
-EOF
-unset -v _fn_list _fn
-
+# Strip every exported variable outside an explicit non-sensitive runtime
+# allowlist at top level (NO `local` wrapper that could shadow a parent-exported
+# variable of the same name, `builtin read` immune to function shadowing, and
+# ZERO external `env` wrapper).
 _scrub_list="$(builtin compgen -e || true)"
-while IFS= read -r _scrub_n; do
+while IFS= builtin read -r _scrub_n; do
   case "$_scrub_n" in
     ""|PATH|LANG|LC_ALL|TMPDIR|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|http_proxy|https_proxy|no_proxy|all_proxy|SSL_CERT_FILE|SSL_CERT_DIR|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE) ;;
     *)

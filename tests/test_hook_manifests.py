@@ -600,9 +600,12 @@ class HookManifestTests(unittest.TestCase):
                         (
                             'export _exported="SENTINEL_PARENT_SECRET_7777" '
                             '_scrub_list="SENTINEL_PARENT_SECRET_7777" '
-                            '_n="SENTINEL_PARENT_SECRET_7777"; '
+                            '_n="SENTINEL_PARENT_SECRET_7777" '
+                            'secret="SENTINEL_PARENT_SECRET_7777"; '
                             'leaked_fn() { echo "SENTINEL_PARENT_SECRET_7777"; }; '
-                            'export -f leaked_fn; '
+                            'read() { return 1; }; '
+                            'compgen() { return 0; }; '
+                            'export -f leaked_fn read compgen; '
                             'exec "$0" "$@"'
                         ),
                         BASH,
@@ -1180,7 +1183,7 @@ class HookManifestTests(unittest.TestCase):
         self.assertNotIn("invalid", context)
 
     def test_sse_colonless_tab_field_is_accepted_by_both_preflights(self):
-        """M1 (r4): valid colon-less WHATWG SSE field containing TAB must not drop the stream."""
+        """M1 (r4/r5): valid colon-less WHATWG SSE fields containing TAB or ASCII space must not drop the stream."""
 
         class _Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
@@ -1195,7 +1198,9 @@ class HookManifestTests(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                self.wfile.write(b'x\tvendor\ndata: {"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}\n\n')
+                self.wfile.write(
+                    b'x\tvendor\nx vendor\ndata: {"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}\n\n'
+                )
 
             def log_message(self, format, *args):
                 return

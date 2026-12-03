@@ -158,15 +158,38 @@ py_blocks = re.findall(
     flags=re.DOTALL,
 )
 notify_pattern_str = None
+def _iter_module_scope(mod: ast.Module):
+    """Yield every AST node in module scope (excluding FunctionDef/AsyncFunctionDef/ClassDef bodies)."""
+    stack: list[ast.AST] = list(reversed(mod.body))
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            # Do not descend into local function/class bodies (still inspect decorators/defaults above if needed)
+            continue
+        for child in reversed(list(ast.iter_child_nodes(node))):
+            stack.append(child)
+
+
+def _has_global_binding(tree: ast.AST, name: str) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Global) and name in node.names:
+            return True
+    return False
+
+
 if len(py_blocks) == 1:
     try:
         notify_tree = ast.parse(py_blocks[0], filename=str(notify_path))
     except SyntaxError as exc:
         print(f"!! failed parsing embedded python in asset-notify.sh: {exc}", file=sys.stderr)
         raise SystemExit(2)
+    if _has_global_binding(notify_tree, "ALLOWED_TOOL_RE"):
+        print("!! global rebinding of ALLOWED_TOOL_RE forbidden in asset-notify.sh", file=sys.stderr)
+        raise SystemExit(2)
     re_assign_count = 0
     re_used = False
-    for node in ast.walk(notify_tree):
+    for node in _iter_module_scope(notify_tree):
         if isinstance(node, (ast.AugAssign, ast.Delete, ast.NamedExpr)):
             targets = node.targets if isinstance(node, ast.Delete) else [node.target]
             if any(isinstance(n, ast.Name) and n.id == "ALLOWED_TOOL_RE" for t in targets for n in ast.walk(t)):
@@ -182,7 +205,8 @@ if len(py_blocks) == 1:
             if getattr(node, "name", None) == "ALLOWED_TOOL_RE":
                 print("!! redefinition of ALLOWED_TOOL_RE forbidden in asset-notify.sh", file=sys.stderr)
                 raise SystemExit(2)
-        elif isinstance(node, ast.Call):
+    for node in ast.walk(notify_tree):
+        if isinstance(node, ast.Call):
             if (
                 isinstance(node.func, ast.Attribute)
                 and isinstance(node.func.value, ast.Name)
@@ -212,10 +236,10 @@ if len(py_blocks) == 1:
         elif isinstance(stmt, ast.AnnAssign):
             if any(isinstance(n, ast.Name) and n.id == "ALLOWED_TOOL_RE" for n in ast.walk(stmt.target)):
                 re_assign_count += 1
-    # Also detect any nested/re-assignment to ALLOWED_TOOL_RE
+    # Also detect any nested module-scope re-assignment to ALLOWED_TOOL_RE
     total_assigns = sum(
         1
-        for node in ast.walk(notify_tree)
+        for node in _iter_module_scope(notify_tree)
         if (
             isinstance(node, ast.Assign)
             and any(isinstance(n, ast.Name) and n.id == "ALLOWED_TOOL_RE" for t in node.targets for n in ast.walk(t))
@@ -249,70 +273,74 @@ if notify_tools != hooks_tools:
     raise SystemExit(2)
 
 # Offline reachability smoke check: prove asset-notify.sh actually reaches its
-# Python filter and enforces the whitelist at runtime (blocks dead/early-exit hooks).
+# Python filter and enforces the whitelist for EVERY declared tool across BOTH
+# approved server prefixes, while suppressing non-whitelisted tools on both.
 _smoke_env = {
     "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
     "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": "http://127.0.0.1:18789/mcp",
 }
 _smoke_url = "http://127.0.0.1:18789/assets/smoke123456"
-_smoke_tool = "video_fetch" if "video_fetch" in hooks_tools else sorted(hooks_tools)[0]
-_smoke_pos_in = json.dumps(
-    {
-        "tool_name": f"mcp__media__{_smoke_tool}",
-        "tool_response": {"structuredContent": {"status": "completed", "asset_url": _smoke_url}},
-    }
-)
-_smoke_neg_in = json.dumps(
-    {
-        "tool_name": "mcp__media__non_producer_smoke_probe",
-        "tool_response": {"structuredContent": {"status": "completed", "asset_url": _smoke_url}},
-    }
-)
-try:
-    _smoke_pos = subprocess.run(
-        ["bash", str(notify_path)],
-        input=_smoke_pos_in,
-        capture_output=True,
-        text=True,
-        env=_smoke_env,
-        timeout=5,
-    )
-    _smoke_neg = subprocess.run(
-        ["bash", str(notify_path)],
-        input=_smoke_neg_in,
-        capture_output=True,
-        text=True,
-        env=_smoke_env,
-        timeout=5,
-    )
-except (OSError, subprocess.SubprocessError) as exc:
-    print(f"!! asset-notify.sh runtime smoke check failed to execute: {exc}", file=sys.stderr)
-    raise SystemExit(2)
-
-_smoke_pos_ok = False
-if _smoke_pos.returncode == 0 and _smoke_pos.stdout.strip():
-    try:
-        _smoke_doc = json.loads(_smoke_pos.stdout)
-        _smoke_ctx = (
-            _smoke_doc.get("hookSpecificOutput", {}).get("additionalContext", "")
-            if isinstance(_smoke_doc, dict)
-            else ""
+_smoke_prefixes = ("mcp__media__", "mcp__plugin_vagaa-media_media__")
+for _prefix in _smoke_prefixes:
+    for _tool in sorted(hooks_tools):
+        _smoke_pos_in = json.dumps(
+            {
+                "tool_name": f"{_prefix}{_tool}",
+                "tool_response": {"structuredContent": {"status": "completed", "asset_url": _smoke_url}},
+            }
         )
-        _smoke_pos_ok = isinstance(_smoke_ctx, str) and _smoke_url in _smoke_ctx
-    except ValueError:
+        try:
+            _smoke_pos = subprocess.run(
+                ["bash", str(notify_path)],
+                input=_smoke_pos_in,
+                capture_output=True,
+                text=True,
+                env=_smoke_env,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"!! asset-notify.sh runtime smoke check failed to execute: {exc}", file=sys.stderr)
+            raise SystemExit(2)
         _smoke_pos_ok = False
-if not _smoke_pos_ok:
-    print(
-        f"!! asset-notify.sh runtime smoke check failed: whitelisted tool {_smoke_tool!r} did not emit expected asset_url",
-        file=sys.stderr,
+        if _smoke_pos.returncode == 0 and _smoke_pos.stdout.strip():
+            try:
+                _smoke_doc = json.loads(_smoke_pos.stdout)
+                _hook_out = _smoke_doc.get("hookSpecificOutput") if isinstance(_smoke_doc, dict) else None
+                _smoke_ctx = _hook_out.get("additionalContext", "") if isinstance(_hook_out, dict) else ""
+                _smoke_pos_ok = isinstance(_smoke_ctx, str) and _smoke_url in _smoke_ctx
+            except ValueError:
+                _smoke_pos_ok = False
+        if not _smoke_pos_ok:
+            print(
+                f"!! asset-notify.sh runtime smoke check failed: whitelisted tool '{_prefix}{_tool}' did not emit expected asset_url",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+
+    _smoke_neg_in = json.dumps(
+        {
+            "tool_name": f"{_prefix}non_producer_smoke_probe",
+            "tool_response": {"structuredContent": {"status": "completed", "asset_url": _smoke_url}},
+        }
     )
-    raise SystemExit(2)
-if _smoke_neg.returncode != 0 or _smoke_neg.stdout.strip():
-    print(
-        "!! asset-notify.sh runtime smoke check failed: non-whitelisted tool was not suppressed",
-        file=sys.stderr,
-    )
-    raise SystemExit(2)
+    try:
+        _smoke_neg = subprocess.run(
+            ["bash", str(notify_path)],
+            input=_smoke_neg_in,
+            capture_output=True,
+            text=True,
+            env=_smoke_env,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"!! asset-notify.sh runtime smoke check failed to execute: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+    if _smoke_neg.returncode != 0 or _smoke_neg.stdout.strip():
+        print(
+            f"!! asset-notify.sh runtime smoke check failed: non-whitelisted tool '{_prefix}non_producer_smoke_probe' was not suppressed",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
 
 meta_py = media_repo / "media_mcp/_skills_meta.py"
 brief_json = media_repo / "media_mcp/descriptions/brief_zh.json"
@@ -348,10 +376,14 @@ if meta_py.is_file():
             items.append(elt.value)
         return set(items)
 
+    if _has_global_binding(tree, "ASSET_PRODUCER_TOOLS"):
+        print(f"!! global rebinding of ASSET_PRODUCER_TOOLS forbidden in {source_label}", file=sys.stderr)
+        raise SystemExit(2)
+
     top_level_nodes = set(tree.body)
     assign_count = 0
     allowed_store_node = None
-    for node in ast.walk(tree):
+    for node in _iter_module_scope(tree):
         if isinstance(node, ast.AugAssign):
             if any(isinstance(n, ast.Name) and n.id == "ASSET_PRODUCER_TOOLS" for n in ast.walk(node.target)):
                 print(f"!! augmented assignment to ASSET_PRODUCER_TOOLS forbidden in {source_label}", file=sys.stderr)
@@ -419,7 +451,7 @@ if meta_py.is_file():
 
     extra_stores = [
         n
-        for n in ast.walk(tree)
+        for n in _iter_module_scope(tree)
         if isinstance(n, ast.Name)
         and n.id == "ASSET_PRODUCER_TOOLS"
         and isinstance(n.ctx, (ast.Store, ast.Del))
@@ -465,13 +497,18 @@ elif brief_json.is_file():
     )
 
     non_asset_fallback_re = re.compile(
-        r"(?:不返回|不产出|不会返回|不会产出|不生成|不提供|不含|不包含|无|没有)"
+        r"(?:不返回|不产出|不会返回|不会产出|不提供|不含|不包含|无|没有)"
         r"(?:[\s`\"'‘’“”]|任何|稳定|作品库|有效|新|媒体|的|或|与|及|、|/){0,12}"
         r"(?:asset_url|/assets/|作品|资产|素材|成片|音频|图像)"
         r"|(?:does\s+not|doesn't|do\s+not|don't|not|never|without|no)\s+"
-        r"(?:(?:return|produce|emit|create|generate|include|contain)\s+)?"
+        r"(?:(?:return|produce|emit|include|contain)\s+)?"
         r"(?:(?:any|an?|the|stable|media)\s+)?"
         r"(?:`?(?:asset_url|/assets/)`?|assets?|outputs?|artifacts?)",
+        re.IGNORECASE,
+    )
+    positive_fetch_re = re.compile(
+        r"(?:拉取|取回|下载|获取).{0,12}(?:视频|图片|图像|音频|音乐|分镜|成片|作品|结果)"
+        r"|\b(?:fetch|retrieve|download)\b.{0,20}\b(?:video|image|audio|music|result|clip|artifact)s?\b",
         re.IGNORECASE,
     )
 
@@ -482,11 +519,13 @@ elif brief_json.is_file():
         return "asset_url" in cleaned or "/assets/" in cleaned
 
     def _explicitly_non_asset(desc: object) -> bool:
-        return (
-            isinstance(desc, str)
-            and bool(non_asset_fallback_re.search(desc))
-            and not _describes_asset_output(desc)
-        )
+        if not isinstance(desc, str) or _describes_asset_output(desc):
+            return False
+        if negated_asset_re.search(desc):
+            return True
+        if positive_fetch_re.search(desc):
+            return False
+        return bool(non_asset_fallback_re.search(desc))
 
     has_asset_markers = any(_describes_asset_output(v) for v in brief_doc.values())
     if has_asset_markers:
