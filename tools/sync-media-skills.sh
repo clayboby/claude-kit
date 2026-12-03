@@ -188,6 +188,14 @@ def _iter_module_scope(mod: ast.Module):
             for expr in reversed(eval_exprs):
                 stack.append(expr)
             continue
+        if isinstance(node, ast.Lambda):
+            for d in node.args.defaults:
+                if d is not None:
+                    stack.append(d)
+            for d in node.args.kw_defaults:
+                if d is not None:
+                    stack.append(d)
+            continue
         if isinstance(node, ast.ClassDef):
             eval_exprs = list(node.decorator_list) + list(node.bases) + list(node.keywords)
             for expr in reversed(eval_exprs):
