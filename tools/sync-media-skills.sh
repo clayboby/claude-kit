@@ -1056,6 +1056,13 @@ if [ "$CHANGE_COUNT" -eq 0 ]; then
       exit 1
     fi
     WRITES_STARTED=1
+    if [ -f "$NEW_DIR/EXPORTED-FROM" ]; then
+      if ! cp "$NEW_DIR/EXPORTED-FROM" "$SKILLS_DIR/EXPORTED-FROM"; then
+        echo "!! failed updating EXPORTED-FROM on resumed sync" >&2
+        do_rollback
+        exit 2
+      fi
+    fi
     if ! apply_staged_versions; then
       echo "!! failed writing staged version files" >&2
       do_rollback
