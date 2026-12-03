@@ -7,22 +7,26 @@
 #      validation + optional `min_plugin_version` lower-bound upgrade check).
 #
 # Security & multi-host invariants:
-#   - Strips export attributes on internal variables and unconditionally unsets
-#     ALL variables under CLAUDE_PLUGIN_OPTION_ / SEMA_PLUGIN_OPTION_ /
-#     AGY_PLUGIN_OPTION_ using pure Bash built-ins BEFORE spawning any child
-#     process (no dirname/curl/python3 before scrub).
-#   - Never trusts inherited PLUGIN_HOST; binds host solely from strict
-#     agy stdin protocol (non-empty string conversationId) or a single active
-#     option prefix; refuses credentialed probes on ambiguous multi-prefix
-#     nested sessions.
-#   - Never passes stdin events or messages via process argv.
-#   - Passes `-q -g` to curl (ignoring ~/.curlrc and disabling URL globbing)
-#     and sends Bearer only via curl stdin config.
+#   - Disables inherited allexport (`set +a`), strips export attributes on
+#     internal variables, unconditionally unsets ALL variables under
+#     CLAUDE_PLUGIN_OPTION_ / SEMA_PLUGIN_OPTION_ / AGY_PLUGIN_OPTION_ using
+#     pure Bash built-ins BEFORE spawning any child process, and executes every
+#     child process (`curl`, `python3`) via `env -i` with an explicit whitelist
+#     of non-sensitive runtime variables.
+#   - Never trusts inherited PLUGIN_HOST; uses strict three-state fail-closed
+#     stdin protocol detection (`agy` / `text` / `incomplete`), exiting with 0
+#     HTTP requests on incomplete/timed-out/malformed stdin streams.
+#   - Never passes URLs, stdin events, or messages via process argv; rejects
+#     configured URLs containing userinfo (@), query (?), or fragment (#).
+#   - Passes `-q -g --config -` to curl for both health and discover probes
+#     (ignoring ~/.curlrc, disabling URL globbing, keeping URL & Bearer out of
+#     process argv).
 #   - Adapts stdout to `agy` SessionStart JSON protocol when stdin JSON
 #     contains a non-empty string `"conversationId"` ({} when healthy,
 #     injectSteps on warning).
 #
 # Dependencies: bash (3.2+), curl, python3.
+set +a
 set -euo pipefail
 
 # --- 0. Strip inherited export flags & scrub ALL plugin options IMMEDIATELY -
@@ -104,6 +108,29 @@ if ! plugin_scrub_all_opts; then
   exit 0
 fi
 
+# Execute child processes under `env -i` with an explicit whitelist of
+# non-sensitive runtime variables so no secret or inherited export can leak.
+run_clean_env() {
+  local _k
+  local -a _args=()
+  set +u
+  for _k in \
+    PATH LANG LC_ALL TMPDIR \
+    HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY \
+    http_proxy https_proxy no_proxy all_proxy \
+    SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE REQUESTS_CA_BUNDLE; do
+    if [ -n "${!_k}" ]; then
+      _args[${#_args[@]}]="${_k}=${!_k}"
+    fi
+  done
+  set -u
+  if [ "${#_args[@]}" -gt 0 ]; then
+    env -i "${_args[@]}" "$@"
+  else
+    env -i "$@"
+  fi
+}
+
 # --- 1. Resolve plugin manifest path (ONLY after env scrub!) ---------------
 _script_src="${BASH_SOURCE[0]}"
 case "$_script_src" in
@@ -115,11 +142,11 @@ PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 PLUGIN_JSON="$PLUGIN_ROOT/.claude-plugin/plugin.json"
 unset -v _script_src _script_dir_raw
 
-# --- 2. Detect agy SessionStart JSON protocol via bounded stdin (<= 2 MiB) -
+# --- 2. Detect agy SessionStart JSON protocol via fail-closed 3-state stdin -
 HOST_PROTOCOL="text"
 if [ ! -t 0 ]; then
   HOST_PROTOCOL="$(
-    python3 -c '
+    run_clean_env python3 -c '
 import json
 import os
 import select
@@ -127,53 +154,87 @@ import sys
 import time
 
 MAX_BYTES = 2 * 1024 * 1024
+INITIAL_WAIT = 0.3
+CHUNK_WAIT = 1.0
+STREAM_TOTAL_WAIT = 1.5
+
 fd = sys.stdin.fileno()
 chunks = []
 total = 0
-deadline = time.monotonic() + 2.0
-first_wait = True
+eof = False
+timed_out = False
+io_err = False
+stream_deadline = None
 
 while True:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        break
-    timeout = min(1.0, remaining) if first_wait else min(0.5, remaining)
+    if stream_deadline is None:
+        timeout = INITIAL_WAIT
+    else:
+        remaining = stream_deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        timeout = min(CHUNK_WAIT, remaining)
     try:
         ready, _, _ = select.select([fd], [], [], timeout)
     except (OSError, ValueError):
+        io_err = True
         break
     if not ready:
+        timed_out = True
         break
-    first_wait = False
     try:
         data = os.read(fd, 65536)
     except OSError:
+        io_err = True
         break
     if not data:
+        eof = True
         break
+    if stream_deadline is None:
+        stream_deadline = time.monotonic() + STREAM_TOTAL_WAIT
     total += len(data)
     if total > MAX_BYTES:
-        print("text")
+        print("incomplete")
         sys.exit(0)
     chunks.append(data)
 
 raw = b"".join(chunks).strip()
-if raw.startswith(b"{"):
-    try:
-        doc = json.loads(raw.decode("utf-8"))
-        cid = doc.get("conversationId") if isinstance(doc, dict) else None
-        if isinstance(cid, str) and cid.strip():
-            print("agy")
-            sys.exit(0)
-    except (UnicodeDecodeError, ValueError, TypeError):
-        pass
-print("text")
+if io_err:
+    print("incomplete")
+    sys.exit(0)
+if timed_out and not eof:
+    print("incomplete" if raw else "text")
+    sys.exit(0)
+if not eof:
+    print("incomplete")
+    sys.exit(0)
+if not raw:
+    print("text")
+    sys.exit(0)
+try:
+    doc = json.loads(raw.decode("utf-8"))
+except (UnicodeDecodeError, ValueError, TypeError):
+    print("incomplete")
+    sys.exit(0)
+if not isinstance(doc, dict):
+    print("incomplete")
+    sys.exit(0)
+cid = doc.get("conversationId")
+if isinstance(cid, str) and cid.strip():
+    print("agy")
+else:
+    print("text")
 ' 2>/dev/null
-  )" || HOST_PROTOCOL="text"
+  )" || HOST_PROTOCOL="incomplete"
 fi
-if [ "$HOST_PROTOCOL" != "agy" ]; then
-  HOST_PROTOCOL="text"
-fi
+case "$HOST_PROTOCOL" in
+  agy|text) ;;
+  *)
+    unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok _has_claude _has_sema _has_agy
+    exit 0
+    ;;
+esac
 
 MSG_BUF=""
 add_msg() {
@@ -191,7 +252,7 @@ finish() {
     if [ -z "$MSG_BUF" ]; then
       printf '{}\n'
     else
-      printf '%s' "$MSG_BUF" | python3 -c '
+      printf '%s' "$MSG_BUF" | run_clean_env python3 -c '
 import json, sys
 msg = sys.stdin.read()
 print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}, ensure_ascii=False))
@@ -264,6 +325,12 @@ case "$URL" in
     finish
     ;;
 esac
+case "$URL" in
+  *@*|*\?*|*#*)
+    add_msg "${LABEL}: configured URL must not contain userinfo (@), query (?), or fragment (#) — fix media_mcp_url."
+    finish
+    ;;
+esac
 if [ -z "$token" ]; then
   add_msg "${LABEL}: no token configured, so its tools will be refused this session — tell the user once: /plugin → Installed → vagaa-media → Configure options (media_mcp_token), then /reload-plugins."
   finish
@@ -278,12 +345,16 @@ base="${URL%/}"
 base="${base%/mcp-compact}"
 base="${base%/mcp}"
 
-# --- 4. health probe (curl -q -g ignores ~/.curlrc & disables globbing) ----
+# --- 4. health probe (curl -q -g --config - keeps URL out of argv) ---------
 http_code() {
-  local code
-  code="$(curl -q -g -s -o /dev/null -w '%{http_code}' \
-    --max-time "$TIMEOUT_S" --connect-timeout "$TIMEOUT_S" \
-    -H 'Accept: application/json' "$1" 2>/dev/null)" || true
+  local _hurl="$1" _esc_hurl code
+  _esc_hurl="${_hurl//\\/\\\\}"
+  _esc_hurl="${_esc_hurl//\"/\\\"}"
+  code="$(
+    printf 'globoff\nurl = "%s"\nheader = "Accept: application/json"\nmax-time = %s\nconnect-timeout = %s\nsilent\noutput = "/dev/null"\nwrite-out = "%%{http_code}"\n' \
+      "$_esc_hurl" "$TIMEOUT_S" "$TIMEOUT_S" \
+    | run_clean_env curl -q -g --config - 2>/dev/null
+  )" || true
   case "$code" in
     [0-9][0-9][0-9]) ;;
     *) code="000" ;;
@@ -319,20 +390,20 @@ esc_body="${probe_body//\\/\\\\}"; esc_body="${esc_body//\"/\\\"}"
 discover="$(
   printf 'globoff\nurl = "%s"\nrequest = "POST"\nheader = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\nheader = "Accept: application/json, text/event-stream"\nheader = "MCP-Protocol-Version: 2026-07-28"\nheader = "Mcp-Method: server/discover"\ndata = "%s"\nmax-time = %s\nconnect-timeout = %s\nmax-filesize = 1048576\nsilent\nwrite-out = "\\n%%{http_code}"\n' \
     "$esc_url" "$esc_token" "$esc_body" "$TIMEOUT_S" "$TIMEOUT_S" \
-  | curl -q -g --config - 2>/dev/null
+  | run_clean_env curl -q -g --config - 2>/dev/null
 )" || true
 unset -v token esc_token esc_url esc_body
 
 # --- 6. Strict JSON-RPC 2.0 classification + min_plugin_version check ------
 verdict_line="$(
-  python3 -c '
+  run_clean_env python3 -c '
 import json
 import re
 import sys
 
 MAX_BODY_BYTES = 262144
 SEMVER_RE = re.compile(r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\Z")
-SSE_FIELD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*\Z")
+SSE_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def parse_semver(val):
@@ -350,16 +421,20 @@ def parse_semver(val):
 def parse_sse_events(text):
     """Parse SSE stream strictly on blank-line event boundaries.
 
-    - Only events terminated by a blank line are dispatched (EOF without blank
-      line is rejected).
-    - Unknown valid-identifier SSE fields are ignored per spec without dropping
-      the stream.
-    - Non-SSE lines (e.g. HTML tags) immediately invalidate the stream.
+    - Only events terminated by a true blank line are dispatched (EOF with a
+      single trailing LF is rejected).
+    - Valid WHATWG non-empty field names without ":", CR, LF, or control chars
+      (e.g. x.vendor) are ignored when unknown without dropping the stream.
+    - Obvious non-SSE lines (HTML tags starting with "<", or colon-less text
+      containing whitespace) immediately invalidate the stream.
     """
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
     events = []
     data_lines = []
-    for line in normalized.split("\n"):
+    for line in lines:
         if line == "":
             if data_lines:
                 events.append("\n".join(data_lines))
@@ -367,12 +442,22 @@ def parse_sse_events(text):
             continue
         if line.startswith(":"):
             continue
+        if line.lstrip().startswith("<"):
+            return []
         if ":" in line:
             field, rest = line.split(":", 1)
+            if not field or SSE_CTRL_RE.search(field):
+                return []
         else:
             field, rest = line, ""
-        if not SSE_FIELD_RE.match(field):
-            return []
+            if (
+                not field
+                or SSE_CTRL_RE.search(field)
+                or any(ch.isspace() for ch in field)
+                or "<" in field
+                or ">" in field
+            ):
+                return []
         if field == "data":
             if rest.startswith(" "):
                 rest = rest[1:]
@@ -431,8 +516,16 @@ def extract_discover_result(text):
     if "error" in first:
         for doc in matched:
             err = doc.get("error")
-            code = err.get("code") if isinstance(err, dict) else None
-            if isinstance(code, bool) or code != -32601:
+            if not isinstance(err, dict):
+                return ("rpc_error", None)
+            code = err.get("code")
+            msg = err.get("message")
+            if (
+                not isinstance(code, int)
+                or isinstance(code, bool)
+                or code != -32601
+                or not isinstance(msg, str)
+            ):
                 return ("rpc_error", None)
         return ("discover_unsupported", None)
 

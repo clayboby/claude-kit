@@ -104,7 +104,9 @@ for bad in \
   'https://media.example.com:0/assets/abc123def' \
   'https://media.example.com/assets/ab' \
   'https://media.example.com/admin/tokens' \
-  'https://media.example.com/assets/abc123def?sig=leak'
+  'https://media.example.com/assets/abc123def?sig=leak' \
+  'https://media.example.com/assets/abc123def?' \
+  'https://media.example.com/assets/abc123def#'
 do
   expect_empty "rejects ${bad}" "$(payload "$bad" | notify)"
 done
@@ -267,8 +269,12 @@ expect_empty "omitted surface stays silent when healthy" \
 expect_empty "surface=compact on /mcp no longer emits noise" "$(media_pre ok compact)"
 expect_empty "accepts multi-line SSE JSON-RPC 2.0 response" "$(media_pre sse-multiline)"
 expect_empty "accepts SSE with unknown standard field name" "$(media_pre sse-unknown-field)"
+expect_empty "accepts SSE with WHATWG dotted unknown field (x.vendor)" "$(media_pre sse-dot-field)"
 expect_empty "treats -32601 Method not found as discover_unsupported (silent)" "$(media_pre discover-unsupported)"
 expect_contains "rejects SSE missing trailing blank line before EOF" "not with MCP JSON-RPC" "$(media_pre sse-eof)"
+expect_contains "rejects SSE ending with single LF (no blank line)" "not with MCP JSON-RPC" "$(media_pre sse-single-lf)"
+expect_contains "rejects -32601 missing required message field" "JSON-RPC error" "$(media_pre discover-32601-no-msg)"
+expect_contains "rejects -32601 with non-string message field" "JSON-RPC error" "$(media_pre discover-32601-bad-msg)"
 expect_contains "rejects SSE id=1 error followed by id=1 result (never overwrites error)" "JSON-RPC error" "$(media_pre sse-error-then-ok)"
 expect_contains "reports a rejected token" "rejected the configured token" "$(media_pre 401)"
 expect_contains "reports a missing MCP endpoint" "no MCP endpoint at the configured URL" "$(media_pre 404)"
@@ -385,9 +391,13 @@ web_pre() { # $1 stub path, $2 profile
 expect_empty "web-evidence: silent when healthy" "$(web_pre ok)"
 expect_empty "web-evidence: accepts multi-line SSE JSON-RPC" "$(web_pre sse-multiline)"
 expect_empty "web-evidence: accepts SSE with unknown standard field" "$(web_pre sse-unknown-field)"
+expect_empty "web-evidence: accepts SSE with WHATWG dotted field (x.vendor)" "$(web_pre sse-dot-field)"
 expect_empty "web-evidence: treats -32601 Method not found as discover_unsupported (silent)" "$(web_pre discover-unsupported)"
 expect_empty "web-evidence: health 404 + discover ok suppresses stale 404 warning" "$(web_pre health404-ok)"
 expect_contains "web-evidence: rejects SSE missing trailing blank line" "not with MCP JSON-RPC" "$(web_pre sse-eof)"
+expect_contains "web-evidence: rejects SSE ending with single LF (no blank line)" "not with MCP JSON-RPC" "$(web_pre sse-single-lf)"
+expect_contains "web-evidence: rejects -32601 missing required message field" "JSON-RPC error" "$(web_pre discover-32601-no-msg)"
+expect_contains "web-evidence: rejects -32601 with non-string message field" "JSON-RPC error" "$(web_pre discover-32601-bad-msg)"
 expect_contains "web-evidence: rejects SSE id=1 error followed by result" "JSON-RPC error" "$(web_pre sse-error-then-ok)"
 expect_contains "web-evidence: names the two-credential rule on 401" \
   "直连填服务令牌,公网填网关密钥,不可互换" "$(web_pre 401)"

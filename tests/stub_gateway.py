@@ -16,7 +16,11 @@ exercise every branch of a preflight probe. No real endpoint is ever contacted.
   /500-rpc/mcp               -> 500 with JSON-RPC 2.0 result (requires Bearer)
   /sse-multiline/mcp         -> 200 SSE event spanning multiple data: lines (requires Bearer)
   /sse-eof/mcp               -> 200 SSE missing trailing blank line before EOF (requires Bearer)
+  /sse-single-lf/mcp         -> 200 SSE ending with single LF (no blank line) (requires Bearer)
   /sse-unknown-field/mcp     -> 200 SSE with unknown standard SSE field name (requires Bearer)
+  /sse-dot-field/mcp         -> 200 SSE with WHATWG dotted unknown field x.vendor (requires Bearer)
+  /discover-32601-no-msg/mcp -> 200 JSON-RPC -32601 error missing required message (requires Bearer)
+  /discover-32601-bad-msg/mcp-> 200 JSON-RPC -32601 error with non-string message (requires Bearer)
   /sse-error-then-ok/mcp     -> 200 SSE with id=1 error followed by id=1 result (requires Bearer)
   /html-fake-data/mcp        -> 200 text/html containing a stray data: line + blank line (requires Bearer)
   /oversized/mcp             -> 200 JSON-RPC exceeding 256 KiB response cap (requires Bearer)
@@ -170,6 +174,12 @@ class H(http.server.BaseHTTPRequestHandler):
                 'data: {"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {"name": "stub"}}}'
             ).encode()
             self._send(200, body, "text/event-stream")
+        elif kind == "sse-single-lf":
+            # Single trailing LF (no blank line) -> must NOT be accepted as a complete SSE event.
+            body = (
+                'data: {"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {"name": "stub"}}}\n'
+            ).encode()
+            self._send(200, body, "text/event-stream")
         elif kind == "sse-unknown-field":
             # Unknown valid SSE field must be ignored per spec without invalidating the stream.
             body = (
@@ -179,6 +189,38 @@ class H(http.server.BaseHTTPRequestHandler):
                 "\n"
             ).encode()
             self._send(200, body, "text/event-stream")
+        elif kind == "sse-dot-field":
+            # WHATWG SSE dotted unknown field (x.vendor) must be ignored without clearing the stream.
+            body = (
+                "x.vendor: ignored\n"
+                'data: {"jsonrpc": "2.0", "id": 1, "result": {"resultType": "complete", "serverInfo": {"name": "stub"}}}\n'
+                "\n"
+            ).encode()
+            self._send(200, body, "text/event-stream")
+        elif kind == "discover-32601-no-msg":
+            # JSON-RPC 2.0 -32601 missing required string message must NOT be treated as discover_unsupported.
+            self._send(
+                200,
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "error": {"code": -32601},
+                    }
+                ).encode(),
+            )
+        elif kind == "discover-32601-bad-msg":
+            # JSON-RPC 2.0 -32601 with non-string message must NOT be treated as discover_unsupported.
+            self._send(
+                200,
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "error": {"code": -32601, "message": 123},
+                    }
+                ).encode(),
+            )
         elif kind == "sse-error-then-ok":
             # First id=1 error followed by id=1 result -> later result must NEVER overwrite earlier error.
             body = (

@@ -6,31 +6,37 @@
 # does NOT reach the model, only that field does.
 #
 # Trust boundary:
-#   - Strips export attributes on internal variables and unconditionally unsets
-#     ALL variables under CLAUDE_PLUGIN_OPTION_ / SEMA_PLUGIN_OPTION_ /
-#     AGY_PLUGIN_OPTION_ using pure Bash built-ins BEFORE starting python3.
+#   - Disables inherited allexport (`set +a`), strips export attributes on
+#     internal variables, unconditionally unsets ALL variables under
+#     CLAUDE_PLUGIN_OPTION_ / SEMA_PLUGIN_OPTION_ / AGY_PLUGIN_OPTION_ using
+#     pure Bash built-ins BEFORE spawning python3, and executes python3 via
+#     `env -i` with an explicit whitelist of non-sensitive runtime variables
+#     plus only the scrubbed `GATEWAY_ORIGIN`.
 #   - Never trusts inherited PLUGIN_HOST; requires exactly one active prefix.
 #   - Strips path, query, and fragment in pure Bash and rejects any userinfo
 #     ('@') before passing only scheme://host[:port] via GATEWAY_ORIGIN.
 #   - Caps stdin at 2 MiB before JSON parsing.
 #   - Enforces a second-layer tool_name whitelist (7 tools on approved server
 #     prefixes only, \Z-anchored) inside the script, matching hooks/hooks.json.
-#   - Treats structuredContent as authoritative when present (never falls back
-#     to content[].text when structuredContent exists; rejects isError=true).
+#   - Treats structuredContent as authoritative whenever the key is present
+#     (including null/list/non-dict or isError=true — never falls back to
+#     content[].text).
 #   - Only relays URLs matching the exact gateway origin and strict path
-#     ^/assets/[A-Za-z0-9_-]{6,64}\Z (no trailing segments, query, fragment,
-#     userinfo, port :0, or control chars); rejects incomplete/pending TTS;
-#     preserves storyboard_fetch shots[] and director/workflow artifacts[];
-#     caps at 5 URLs and 1 KB total (continuing past oversized candidates).
+#     ^/assets/[A-Za-z0-9_-]{6,64}\Z (no trailing segments, query/fragment
+#     including bare '?' or '#', userinfo, port :0, or control chars); rejects
+#     incomplete/pending TTS; preserves storyboard_fetch shots[] and
+#     director/workflow artifacts[]; caps at 5 URLs and 1 KB total (continuing
+#     past oversized candidates).
 #
 # Dependencies: bash (3.2+), python3.
+set +a
 set -euo pipefail
 
 # --- 0. Strip inherited export flags & scrub ALL plugin options IMMEDIATELY -
 export -n \
   _has_claude _has_sema _has_agy _active_count \
   _c_url _s_url _a_url _scheme_raw _scheme _rest _auth \
-  RAW_URL CLEAN_ORIGIN GATEWAY_ORIGIN PLUGIN_HOST 2>/dev/null || true
+  RAW_URL CLEAN_ORIGIN GATEWAY_ORIGIN PLUGIN_HOST token 2>/dev/null || true
 unset -v PLUGIN_HOST 2>/dev/null || true
 
 plugin_read_opt() {
@@ -150,7 +156,29 @@ esac
 CLEAN_ORIGIN="${_scheme}://${_auth}"
 unset -v RAW_URL _scheme_raw _scheme _rest _auth
 
-GATEWAY_ORIGIN="$CLEAN_ORIGIN" python3 -c '
+# Execute python3 under `env -i` with an explicit whitelist of non-sensitive
+# runtime variables plus only the scrubbed GATEWAY_ORIGIN.
+run_clean_env() {
+  local _origin="$1"
+  shift
+  local _k
+  local -a _args=()
+  set +u
+  for _k in \
+    PATH LANG LC_ALL TMPDIR \
+    HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY \
+    http_proxy https_proxy no_proxy all_proxy \
+    SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE REQUESTS_CA_BUNDLE; do
+    if [ -n "${!_k}" ]; then
+      _args[${#_args[@]}]="${_k}=${!_k}"
+    fi
+  done
+  set -u
+  _args[${#_args[@]}]="GATEWAY_ORIGIN=${_origin}"
+  env -i "${_args[@]}" "$@"
+}
+
+run_clean_env "$CLEAN_ORIGIN" python3 -c '
 import json
 import os
 import re
@@ -214,19 +242,20 @@ def parse_json_object(text):
 def unwrap_mcp_results(tool_response):
     """Unwrap only known MCP tool_response shapes; never recurse into arbitrary fields.
 
-    When structuredContent (dict) is present, it is authoritative:
-      - structuredContent.isError == True rejects the entire response;
-      - content[].text is NOT unwrapped alongside structuredContent.
+    Whenever the structuredContent key is present, it is authoritative:
+      - only a dict with isError is not True is unwrapped;
+      - null, list, non-dict, or isError == True returns [] immediately;
+      - content[].text is NEVER unwrapped as a fallback when structuredContent exists.
     """
     results = []
     if isinstance(tool_response, dict):
         if tool_response.get("isError") is True:
             return results
-        structured = tool_response.get("structuredContent")
-        if isinstance(structured, dict):
-            if structured.get("isError") is True:
-                return []
-            return [structured]
+        if "structuredContent" in tool_response:
+            structured = tool_response["structuredContent"]
+            if isinstance(structured, dict) and structured.get("isError") is not True:
+                return [structured]
+            return []
         content = tool_response.get("content")
         if isinstance(content, list):
             for block in content:
@@ -331,6 +360,8 @@ for url in candidates:
     if len(accepted) >= MAX_URLS or url in seen:
         continue
     if origin(url) != trusted:
+        continue
+    if "?" in url or "#" in url:
         continue
     try:
         parts = urlsplit(url)
