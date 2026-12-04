@@ -31,11 +31,37 @@ def _settings_path(client: str) -> Path:
     raise ValueError(f"Unknown client: {client}")
 
 
+def _extract_wrapped_cmd(cmd: str | None) -> str | None:
+    if not cmd or not isinstance(cmd, str):
+        return None
+    if not cmd.startswith("VAGAA_HUD_WRAP_CMD="):
+        return None
+    try:
+        toks = shlex.split(cmd)
+    except ValueError:
+        return None
+    for tok in toks:
+        if tok.startswith("VAGAA_HUD_WRAP_CMD="):
+            val = tok.split("=", 1)[1]
+            return val if val else None
+    return None
+
+
 def _compose_statusline_command(existing_cmd: str | None, hud_line_path: str) -> str:
     quoted = shlex.quote(hud_line_path)
-    if not existing_cmd or hud_line_path in existing_cmd or "vagaa-hud-line" in existing_cmd:
+    if not existing_cmd:
+        return quoted
+    if "vagaa-hud-line" in existing_cmd:
+        # Preserve any already-wrapped original user command across repeated installs!
+        wrapped = _extract_wrapped_cmd(existing_cmd)
+        if wrapped:
+            return f"VAGAA_HUD_WRAP_CMD={shlex.quote(wrapped)} {quoted}"
         return quoted
     return f"VAGAA_HUD_WRAP_CMD={shlex.quote(existing_cmd)} {quoted}"
+
+
+def _install_meta_path(cache_dir: Path, client: str) -> Path:
+    return cache_dir / f"install-meta-{client}.json"
 
 
 def install_statusline(
@@ -43,9 +69,11 @@ def install_statusline(
     clients: list[str],
     apply: bool = False,
     settings_override: dict[str, Path] | None = None,
+    cache_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Wire statusLine in CC/Sema settings.json safely (dry-run by default; preserves existing statusLine)."""
+    """Wire statusLine in CC/Sema settings.json safely (dry-run by default; idempotent & preserves existing config)."""
     line_script = str(_hud_line_script())
+    cdir = cache_dir or model.default_cache_dir()
     report: list[dict[str, Any]] = []
     for cl in clients:
         sp = (settings_override or {}).get(cl) or _settings_path(cl)
@@ -56,7 +84,11 @@ def install_statusline(
         prev_sl = data.get("statusLine")
         prev_cmd = prev_sl.get("command") if isinstance(prev_sl, dict) else None
         new_cmd = _compose_statusline_command(prev_cmd, line_script)
-        new_sl = {"type": "command", "command": new_cmd, "padding": 1}
+        # Preserve any extra fields on an existing statusLine object (e.g. padding)
+        new_sl: dict[str, Any] = dict(prev_sl) if isinstance(prev_sl, dict) else {}
+        new_sl["type"] = "command"
+        new_sl["command"] = new_cmd
+        new_sl.setdefault("padding", 1)
         entry: dict[str, Any] = {
             "client": cl,
             "path": str(sp),
@@ -71,6 +103,14 @@ def install_statusline(
                 if not bak.exists():
                     shutil.copy2(sp, bak)
                 entry["backup"] = str(bak)
+            # Record original pre-HUD statusLine object once so uninstall restores all fields verbatim
+            meta_p = _install_meta_path(cdir, cl)
+            if not meta_p.exists() and (not prev_cmd or "vagaa-hud-line" not in str(prev_cmd)):
+                model.atomic_write_text(
+                    meta_p,
+                    json.dumps({"schema_version": 1, "client": cl, "original_statusLine": prev_sl}, ensure_ascii=False) + "\n",
+                    mode=0o600,
+                )
             data["statusLine"] = new_sl
             model.atomic_write_text(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=0o600)
             entry["applied"] = True
@@ -83,8 +123,10 @@ def uninstall_statusline(
     clients: list[str],
     apply: bool = False,
     settings_override: dict[str, Path] | None = None,
+    cache_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Cleanly remove vagaa-hud-line wrapper from settings.json, restoring wrapped command if any."""
+    """Cleanly remove vagaa-hud-line from settings.json, restoring the exact original statusLine object."""
+    cdir = cache_dir or model.default_cache_dir()
     report: list[dict[str, Any]] = []
     for cl in clients:
         sp = (settings_override or {}).get(cl) or _settings_path(cl)
@@ -98,17 +140,22 @@ def uninstall_statusline(
             report.append({"client": cl, "path": str(sp), "status": "unchanged", "applied": False})
             continue
         restored: dict[str, Any] | None = None
-        if prev_cmd.startswith("VAGAA_HUD_WRAP_CMD="):
+        meta_p = _install_meta_path(cdir, cl)
+        meta_raw = model.read_regular_file(meta_p, max_bytes=8192)
+        if meta_raw:
             try:
-                toks = shlex.split(prev_cmd)
-                for t in toks:
-                    if t.startswith("VAGAA_HUD_WRAP_CMD="):
-                        orig = t.split("=", 1)[1]
-                        if orig:
-                            restored = {"type": "command", "command": orig}
-                        break
+                meta_doc = json.loads(meta_raw)
+                if isinstance(meta_doc, dict) and "original_statusLine" in meta_doc:
+                    orig_obj = meta_doc["original_statusLine"]
+                    if isinstance(orig_obj, dict):
+                        restored = orig_obj
             except ValueError:
-                restored = None
+                pass
+        if restored is None:
+            wrapped = _extract_wrapped_cmd(prev_cmd)
+            if wrapped:
+                restored = dict(prev_sl) if isinstance(prev_sl, dict) else {"type": "command"}
+                restored["command"] = wrapped
         entry = {"client": cl, "path": str(sp), "previous": prev_sl, "restored": restored, "applied": False}
         if apply:
             if restored is not None:
@@ -116,6 +163,10 @@ def uninstall_statusline(
             else:
                 data.pop("statusLine", None)
             model.atomic_write_text(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+            try:
+                os.unlink(meta_p)
+            except OSError:
+                pass
             entry["applied"] = True
         report.append(entry)
     return report
@@ -183,31 +234,35 @@ def main(argv: list[str] | None = None) -> int:
     cdir = Path(args.cache_dir).expanduser() if args.cache_dir else model.default_cache_dir()
 
     if args.cmd in ("off", "mini", "ribbon", "drawer"):
-        cfg = model.save_mode(mode=args.cmd, cache_dir=cdir)
-        render.write_rendered_artifacts(model.load_snapshot(cdir), cache_dir=cdir, mode_cfg=cfg)
+        with model.publish_lock(cdir):
+            cfg = model.save_mode(mode=args.cmd, cache_dir=cdir)
+            render.write_rendered_artifacts(model.load_snapshot(cdir), cache_dir=cdir, mode_cfg=cfg)
         print(f"[vagaa-hud] 档位已切换为 {cfg['mode']}（自动显隐={'开' if cfg['auto_reveal'] else '关'}，0 LLM token）")
         return 0
 
     if args.cmd == "auto":
-        cfg = model.save_mode(auto_reveal=(args.state == "on"), cache_dir=cdir)
-        render.write_rendered_artifacts(model.load_snapshot(cdir), cache_dir=cdir, mode_cfg=cfg)
+        with model.publish_lock(cdir):
+            cfg = model.save_mode(auto_reveal=(args.state == "on"), cache_dir=cdir)
+            render.write_rendered_artifacts(model.load_snapshot(cdir), cache_dir=cdir, mode_cfg=cfg)
         print(f"[vagaa-hud] 自动显隐已{'开启' if cfg['auto_reveal'] else '关闭'}（当前档位={cfg['mode']}）")
         return 0
 
     if args.cmd == "theme":
-        cfg = model.save_mode(theme=args.name, cache_dir=cdir)
+        with model.publish_lock(cdir):
+            cfg = model.save_mode(theme=args.name, cache_dir=cdir)
         print(f"[vagaa-hud] 桌面伴生主题已切换为 {cfg['theme']}")
         return 0
 
     if args.cmd == "demo":
-        if args.mode:
-            cfg = model.save_mode(mode=args.mode, cache_dir=cdir)
-        else:
-            cfg = model.load_mode(cdir)
-            if cfg["mode"] == "off":
-                cfg = model.save_mode(mode="mini", cache_dir=cdir)
-        snap = model.demo_snapshot()
-        art = render.write_rendered_artifacts(snap, cache_dir=cdir, mode_cfg=cfg)
+        with model.publish_lock(cdir):
+            if args.mode:
+                cfg = model.save_mode(mode=args.mode, cache_dir=cdir)
+            else:
+                cfg = model.load_mode(cdir)
+                if cfg["mode"] == "off":
+                    cfg = model.save_mode(mode="mini", cache_dir=cdir)
+            snap = model.demo_snapshot()
+            art = render.write_rendered_artifacts(snap, cache_dir=cdir, mode_cfg=cfg)
         print(f"[vagaa-hud] 已写入离线演示快照（4 任务含 4 镜分镜 + 本地私密 🔒）")
         print(f"  mini   : {art['mini']}")
         print(f"  ribbon : {art['ribbon']}")
@@ -254,13 +309,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "install":
         clients = ["claude", "sema"] if args.client == "both" else [args.client]
-        rep = install_statusline(clients=clients, apply=args.apply)
+        rep = install_statusline(clients=clients, apply=args.apply, cache_dir=cdir)
         print(json.dumps({"dry_run": not args.apply, "results": rep}, ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == "uninstall":
         clients = ["claude", "sema"] if args.client == "both" else [args.client]
-        rep = uninstall_statusline(clients=clients, apply=args.apply)
+        rep = uninstall_statusline(clients=clients, apply=args.apply, cache_dir=cdir)
         print(json.dumps({"dry_run": not args.apply, "results": rep}, ensure_ascii=False, indent=2))
         return 0
 

@@ -4,8 +4,9 @@
 # Security & hygiene invariants:
 #   - Scrubs exported Bash functions and ALL *_PLUGIN_OPTION_* env vars via pure
 #     Bash built-ins before spawning any child process.
-#   - Never writes credentials to disk, never puts URL/token in argv, never
-#     emits anything to stdout (0 extra tokens injected into the conversation).
+#   - Passes credentials strictly over an anonymous kernel pipe (`builtin printf ... |`),
+#     NEVER via Bash heredocs (which can create /tmp files), NEVER in argv, NEVER on disk.
+#   - Emits nothing to stdout (0 extra tokens injected into the conversation).
 #   - When HUD mode is `off` (or hud-mode.env does not exist yet on SessionStart),
 #     exits 0 immediately with zero background processes spawned.
 set +a
@@ -15,7 +16,7 @@ export -n \
   _fn_list _fn _fn_rem _scrub_list _scrub_rem _scrub_n _scrub_sentinel \
   _has_claude _has_sema _has_agy _active_count \
   _c_url _c_tok _s_url _s_tok _a_url _a_tok \
-  URL token SCRIPT_DIR PLUGIN_ROOT CACHE_DIR MODE_FILE HUD_MODE 2>/dev/null || true
+  URL token SCRIPT_DIR PLUGIN_ROOT CACHE_DIR MODE_FILE HUD_MODE SCOPE_ID 2>/dev/null || true
 unset -v PLUGIN_HOST 2>/dev/null || true
 
 _probe_fn() { :; }
@@ -90,7 +91,6 @@ if [ "$_active_count" -eq 1 ]; then
 fi
 unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok _has_claude _has_sema _has_agy _active_count
 
-# Scrub non-allowlisted exported variables (keep HOME / XDG_CACHE_HOME / VAGAA_HUD_CACHE_DIR for cache path)
 export _scrub_sentinel=1
 _scrub_list="$(builtin compgen -e)" || exit 0
 case "$_scrub_list" in *"_scrub_sentinel"*) ;; *) exit 0 ;; esac
@@ -113,20 +113,40 @@ unset -v _script_src _script_dir_raw
 CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/vagaa-media}"
 MODE_FILE="$CACHE_DIR/hud-mode.env"
 
-# Opt-in hygiene: do nothing if HUD is explicitly off or never initialized on SessionStart
 HUD_MODE=""
 if [ -f "$MODE_FILE" ] && [ ! -L "$MODE_FILE" ]; then
-  HUD_MODE="$(awk -F= '$1=="HUD_MODE"{print $2; exit}' "$MODE_FILE" 2>/dev/null || true)"
+  while IFS='=' builtin read -r _mk _mv; do
+    if [ "$_mk" = "HUD_MODE" ]; then
+      HUD_MODE="$_mv"
+      break
+    fi
+  done < "$MODE_FILE" 2>/dev/null || true
 fi
+unset -v _mk _mv
 if [ "$HUD_MODE" = "off" ]; then
   unset -v URL token
   exit 0
 fi
 
+# Compute non-secret scope id in memory via pure pipe (zero disk temp files)
+SCOPE_ID=""
+if [ -n "$URL" ]; then
+  SCOPE_ID="$(
+    builtin printf '%s\n%s\n' "$URL" "$token" \
+    | PYTHONPATH="$PLUGIN_ROOT" python3 -B -c '
+import sys
+from hud import model
+u = sys.stdin.readline().rstrip("\n")
+t = sys.stdin.readline().rstrip("\n")
+print(model.compute_scope_id(u, t))
+' 2>/dev/null || true
+  )"
+fi
+
 # 1. If stdin has a PostToolUse JSON payload, project it into local snapshot immediately (<30ms)
 if [ ! -t 0 ]; then
-  PYTHONPATH="$PLUGIN_ROOT" python3 -B -c '
-import json, sys
+  VAGAA_HUD_SCOPE="$SCOPE_ID" PYTHONPATH="$PLUGIN_ROOT" python3 -B -c '
+import json, os, sys
 from hud import syncd
 raw = sys.stdin.buffer.read(2 * 1024 * 1024 + 1)
 if not raw or len(raw) > 2 * 1024 * 1024:
@@ -136,25 +156,27 @@ try:
 except (UnicodeDecodeError, ValueError):
     sys.exit(0)
 if isinstance(doc, dict) and doc.get("tool_name") and "tool_response" in doc:
-    syncd.ingest_tool_event(doc)
+    syncd.ingest_tool_event(doc, scope=os.environ.get("VAGAA_HUD_SCOPE", ""))
 ' 2>/dev/null || true
 fi
 
-# 2. Only launch/wake background syncd if HUD has been enabled (hud-mode.env exists & != off) and creds are valid http(s)
+# 2. Launch/wake detached syncd when HUD is enabled and credentials are valid http(s).
+# Uses pure-memory kernel pipe (`builtin printf ... |`); never writes temp files and
+# does NOT bind syncd to this short-lived hook PID (syncd uses bounded idle_exit_s).
 if [ -n "$HUD_MODE" ] && [ -n "$URL" ] && [ -n "$token" ]; then
   case "$URL" in
     http://*|https://*)
       case "$URL" in
         *@*|*\?*|*#*) ;;
         *)
-          # Pass creds strictly via stdin JSON to detached syncd (never argv/disk/env)
-          PYTHONPATH="$PLUGIN_ROOT" python3 -B -c '
-import json, os, subprocess, sys
+          builtin printf '%s\n%s\n' "$URL" "$token" \
+          | PYTHONPATH="$PLUGIN_ROOT" python3 -B -c '
+import json, subprocess, sys
 url = sys.stdin.readline().rstrip("\n")
 tok = sys.stdin.readline().rstrip("\n")
 if not url or not tok:
     sys.exit(0)
-payload = json.dumps({"url": url, "token": tok, "parent_pid": os.getppid()}).encode("utf-8")
+payload = json.dumps({"url": url, "token": tok}).encode("utf-8")
 proc = subprocess.Popen(
     [sys.executable, "-B", "-m", "hud.syncd"],
     stdin=subprocess.PIPE,
@@ -168,15 +190,12 @@ try:
     proc.stdin.close()
 except OSError:
     pass
-' <<EOF 2>/dev/null || true
-$URL
-$token
-EOF
+' 2>/dev/null || true
           ;;
       esac
       ;;
   esac
 fi
 
-unset -v URL token
+unset -v URL token SCOPE_ID
 exit 0

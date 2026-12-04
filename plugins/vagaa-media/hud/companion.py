@@ -497,15 +497,33 @@ def create_server(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
+        def _server_port(self) -> int:
+            return int(self.server.server_address[1])
+
         def _valid_loopback_host(self) -> bool:
-            host = (self.headers.get("Host") or "").split(":")[0].lower()
-            return host in ("127.0.0.1", "localhost")
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            p = self._server_port()
+            return host_hdr in (f"127.0.0.1:{p}", f"localhost:{p}")
+
+        def _valid_origin(self) -> bool:
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            p = self._server_port()
+            if origin:
+                return origin in (f"http://127.0.0.1:{p}", f"http://localhost:{p}")
+            sec_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            return sec_site in ("", "same-origin", "none")
+
+        def _send_security_headers(self) -> None:
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
 
         def _send_json(self, code: int, obj: dict[str, Any]) -> None:
             raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -519,7 +537,11 @@ def create_server(
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self';")
+                self._send_security_headers()
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'none'; frame-ancestors 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self';",
+                )
                 self.send_header("Content-Length", str(len(html_bytes)))
                 self.end_headers()
                 self.wfile.write(html_bytes)
@@ -531,6 +553,7 @@ def create_server(
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
+                self._send_security_headers()
                 self.send_header("Connection", "keep-alive")
                 self.end_headers()
                 last_sig = ""
@@ -554,12 +577,9 @@ def create_server(
             if not self._valid_loopback_host():
                 self.send_error(403, "Loopback host only")
                 return
-            origin = self.headers.get("Origin")
-            if origin:
-                p = urlparse(origin)
-                if p.hostname not in ("127.0.0.1", "localhost"):
-                    self.send_error(403, "Cross-origin refused")
-                    return
+            if not self._valid_origin():
+                self.send_error(403, "Cross-origin refused")
+                return
             if self.headers.get("X-HUD-Token") != csrf_token:
                 self.send_error(403, "Invalid HUD token")
                 return
@@ -583,17 +603,18 @@ def create_server(
             if not isinstance(body, dict):
                 self.send_error(400)
                 return
-            try:
-                new_cfg = model.save_mode(
-                    mode=body.get("mode"),
-                    auto_reveal=body.get("auto_reveal"),
-                    theme=body.get("theme"),
-                    cache_dir=cdir,
-                )
-            except ValueError as exc:
-                self._send_json(400, {"error": str(exc)})
-                return
-            render.write_rendered_artifacts(model.load_snapshot(cdir), cache_dir=cdir, mode_cfg=new_cfg)
+            with model.publish_lock(cdir):
+                try:
+                    new_cfg = model.save_mode(
+                        mode=body.get("mode"),
+                        auto_reveal=body.get("auto_reveal"),
+                        theme=body.get("theme"),
+                        cache_dir=cdir,
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                render.write_rendered_artifacts(model.load_snapshot(cdir), cache_dir=cdir, mode_cfg=new_cfg)
             self._send_json(200, build_state_payload(cdir))
 
     srv = _ThreadingHTTPServer(("127.0.0.1", port), Handler)

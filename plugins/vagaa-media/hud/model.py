@@ -1,17 +1,23 @@
 """Pure state projection, strict allowlist, explicit progress math, and atomic cache I/O.
 
 Zero external dependencies (Python 3 stdlib only). Never persists prompts, tokens,
-or signed presigned URLs. Cache directory is enforced 0700 and files 0600.
+or signed presigned URLs. Cache directory is enforced 0700 and files 0600 with
+O_NOFOLLOW + fstat uid/type verification.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import stat
 import time
-from typing import Any
+from typing import Any, Iterator
+from urllib.parse import urlsplit
 
 SCHEMA_VERSION = 1
 VALID_MODES = ("off", "mini", "ribbon", "drawer")
@@ -49,6 +55,7 @@ _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _SPACE_RE = re.compile(r"\s+")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,80}\Z")
 _SENSITIVE_URL_RE = re.compile(r"https?://\S+", re.I)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
 def default_cache_dir() -> Path:
@@ -61,37 +68,88 @@ def default_cache_dir() -> Path:
     return Path.home() / ".cache" / "vagaa-media"
 
 
-def ensure_secure_dir(path: Path) -> Path:
-    """Create directory with 0700 permissions; refuse symlinks."""
-    if path.is_symlink():
-        raise ValueError(f"Refusing symlink cache path: {path}")
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    st = os.lstat(path)
-    if not stat.S_ISDIR(st.st_mode):
-        raise ValueError(f"Cache path is not a directory: {path}")
+def compute_scope_id(url: str, token: str = "") -> str:
+    """Compute a non-secret 12-hex scope identifier isolating gateways and accounts."""
+    origin = ""
     try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
-    return path
+        p = urlsplit(url.strip())
+        if p.scheme and p.hostname:
+            port = p.port or (443 if p.scheme.lower() == "https" else 80)
+            origin = f"{p.scheme.lower()}://{p.hostname.lower()}:{port}"
+    except ValueError:
+        origin = ""
+    tok_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16] if token else "anon"
+    return hashlib.sha256(f"{origin}|{tok_digest}".encode("utf-8")).hexdigest()[:12]
+
+
+def ensure_secure_dir(path: Path) -> Path:
+    """Create directory with 0700 permissions; refuse symlinks and foreign-owned dirs."""
+    resolved = path.expanduser()
+    if resolved.is_symlink():
+        raise ValueError(f"Refusing symlink cache path: {resolved}")
+    # Also refuse if immediate parent is a symlink owned by another user
+    if resolved.parent.exists() and resolved.parent.is_symlink():
+        pst = os.lstat(resolved.parent)
+        if pst.st_uid != os.getuid():
+            raise ValueError(f"Refusing foreign symlink parent: {resolved.parent}")
+    resolved.mkdir(parents=True, exist_ok=True, mode=0o700)
+    st = os.lstat(resolved)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"Cache path is not a directory: {resolved}")
+    if st.st_uid != os.getuid():
+        raise ValueError(f"Cache directory not owned by current user: {resolved}")
+    os.chmod(resolved, 0o700)
+    return resolved
+
+
+def open_lock_fd(path: Path) -> int:
+    """Open a lock file with O_NOFOLLOW and verify regular file ownership via fstat."""
+    ensure_secure_dir(path.parent)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | _O_NOFOLLOW, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise ValueError(f"Unsafe lock file: {path}")
+        os.fchmod(fd, 0o600)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextmanager
+def publish_lock(cache_dir: Path | None = None) -> Iterator[Path]:
+    """Serialize snapshot/artifact read-merge-write across events, syncd, cli, and companion."""
+    cdir = ensure_secure_dir(cache_dir or default_cache_dir())
+    fd = open_lock_fd(cdir / "publish.lock")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield cdir
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
 
 
 def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
     """Write regular file atomically via same-dir temp file + fsync + os.replace."""
     parent = ensure_secure_dir(path.parent)
-    if path.is_symlink():
-        raise ValueError(f"Refusing to overwrite symlink: {path}")
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing to overwrite symlink: {path}")
+    except FileNotFoundError:
+        pass
     tmp = parent / f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, mode)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        try:
-            os.chmod(tmp, mode)
-        except OSError:
-            pass
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -102,20 +160,28 @@ def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
 
 
 def read_regular_file(path: Path, max_bytes: int = MAX_SNAPSHOT_BYTES) -> str | None:
-    """Read a regular non-symlink file safely up to max_bytes."""
+    """Read a regular non-symlink file owned by current user using O_NOFOLLOW + fstat."""
     try:
-        st = os.lstat(path)
+        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
     except OSError:
         return None
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        return None
-    if st.st_size > max_bytes:
-        return None
     try:
-        with open(path, "r", encoding="utf-8") as fh:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return None
+        if st.st_size > max_bytes:
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
             data = fh.read(max_bytes + 1)
     except (OSError, UnicodeDecodeError):
         return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if len(data.encode("utf-8")) > max_bytes:
         return None
     return data
@@ -185,6 +251,7 @@ def normalize_progress(
 ) -> int | None:
     """Explicitly convert progress to integer [0..100] or None (indeterminate).
 
+    Validates finiteness of numerator, denominator, and computed percentage.
     NEVER guesses unit from `value <= 1`: callers MUST specify `unit` in
     {"fraction", "percent", "ratio", "unknown"}.
     """
@@ -194,28 +261,29 @@ def normalize_progress(
         num = float(value)
     except (TypeError, ValueError):
         return None
-    if num != num or num in (float("inf"), float("-inf")):
+    if not math.isfinite(num) or num < 0.0:
         return None
 
     if unit == "fraction":
-        if num < 0.0:
-            return None
-        return max(0, min(100, int(round(num * 100.0))))
-    if unit == "percent":
-        if num < 0.0:
-            return None
-        return max(0, min(100, int(round(num))))
-    if unit == "ratio":
+        pct = num * 100.0
+    elif unit == "percent":
+        pct = num
+    elif unit == "ratio":
         if total is None or isinstance(total, bool):
             return None
         try:
             den = float(total)
         except (TypeError, ValueError):
             return None
-        if den <= 0.0 or num < 0.0:
+        if not math.isfinite(den) or den <= 0.0:
             return None
-        return max(0, min(100, int(round((num / den) * 100.0))))
-    return None
+        pct = (num / den) * 100.0
+    else:
+        return None
+
+    if not math.isfinite(pct):
+        return None
+    return max(0, min(100, int(round(pct))))
 
 
 def normalize_eta(value: Any) -> int | None:
@@ -225,7 +293,7 @@ def normalize_eta(value: Any) -> int | None:
         num = float(value)
     except (TypeError, ValueError):
         return None
-    if num != num or num < 0.0 or num > 86400.0:
+    if not math.isfinite(num) or num < 0.0 or num > 86400.0:
         return None
     return int(round(num))
 
@@ -274,6 +342,13 @@ def project_job_row(raw: dict[str, Any], *, progress_unit: str = "fraction") -> 
     status = normalize_status(raw.get("status") or raw.get("state"))
     is_private = normalize_private(raw.get("private")) or redacted
 
+    try:
+        updated_ts = float(raw.get("updated_at") or raw.get("created_at") or 0.0)
+        if not math.isfinite(updated_ts):
+            updated_ts = 0.0
+    except (TypeError, ValueError):
+        updated_ts = 0.0
+
     # Conservative privacy boundary: redacted rows never carry preset/node/asset/error detail.
     if redacted:
         return {
@@ -290,7 +365,7 @@ def project_job_row(raw: dict[str, Any], *, progress_unit: str = "fraction") -> 
             "asset_id": "",
             "has_artifact": False,
             "error_short": "",
-            "updated_at": float(raw.get("updated_at") or raw.get("created_at") or 0.0),
+            "updated_at": updated_ts,
             "shots": [],
         }
 
@@ -309,7 +384,6 @@ def project_job_row(raw: dict[str, Any], *, progress_unit: str = "fraction") -> 
         progress = normalize_progress(raw_prog, unit=progress_unit)
 
     node = sanitize_text(raw.get("node") or raw.get("backend") or "", 20)
-    # Never expose raw URLs as node names
     if "://" in node:
         node = ""
     preset = sanitize_text(raw.get("preset") or "", 24)
@@ -321,16 +395,18 @@ def project_job_row(raw: dict[str, Any], *, progress_unit: str = "fraction") -> 
     if isinstance(raw.get("shots"), list):
         sorted_shots = sorted(
             [s for s in raw["shots"] if isinstance(s, dict)],
-            key=lambda x: int(x.get("idx", 0)) if isinstance(x.get("idx"), int) else 0,
+            key=lambda x: int(x.get("idx", 0)) if isinstance(x.get("idx"), int) and not isinstance(x.get("idx"), bool) else 0,
         )
         for s in sorted_shots[:MAX_SHOTS]:
             rv = s.get("review_overall")
-            rv_num = round(float(rv), 1) if isinstance(rv, (int, float)) and not isinstance(rv, bool) else None
+            rv_num = round(float(rv), 1) if isinstance(rv, (int, float)) and not isinstance(rv, bool) and math.isfinite(float(rv)) else None
             ss = s.get("seam_ssim")
-            ss_num = round(float(ss), 3) if isinstance(ss, (int, float)) and not isinstance(ss, bool) else None
+            ss_num = round(float(ss), 3) if isinstance(ss, (int, float)) and not isinstance(ss, bool) and math.isfinite(float(ss)) else None
+            idx_v = s.get("idx")
+            idx_int = int(idx_v) if isinstance(idx_v, int) and not isinstance(idx_v, bool) else len(shots) + 1
             shots.append(
                 {
-                    "idx": int(s.get("idx", len(shots) + 1)) if isinstance(s.get("idx"), int) else len(shots) + 1,
+                    "idx": idx_int,
                     "status": normalize_status(s.get("status")),
                     "job_id": sanitize_id(s.get("job_id")),
                     "review_overall": rv_num,
@@ -338,12 +414,6 @@ def project_job_row(raw: dict[str, Any], *, progress_unit: str = "fraction") -> 
                     "has_artifact": bool(s.get("has_artifact")),
                 }
             )
-
-    updated_at = raw.get("updated_at") or raw.get("created_at") or 0.0
-    try:
-        updated_ts = float(updated_at)
-    except (TypeError, ValueError):
-        updated_ts = 0.0
 
     item: dict[str, Any] = {
         "id": jid,
@@ -362,7 +432,13 @@ def project_job_row(raw: dict[str, Any], *, progress_unit: str = "fraction") -> 
         "updated_at": updated_ts,
         "shots": shots,
     }
-    if isinstance(shots_done, int) and isinstance(shots_total, int) and shots_total > 0:
+    if (
+        isinstance(shots_done, int)
+        and not isinstance(shots_done, bool)
+        and isinstance(shots_total, int)
+        and not isinstance(shots_total, bool)
+        and shots_total > 0
+    ):
         item["shots_done"] = shots_done
         item["shots_total"] = shots_total
     return item
@@ -372,6 +448,7 @@ def build_snapshot(
     rows: list[dict[str, Any]],
     *,
     source: str = "poll",
+    scope: str = "",
     generation: int = 1,
     seq: int = 1,
     now: float | None = None,
@@ -379,10 +456,9 @@ def build_snapshot(
     expire_after_s: float = EXPIRE_AFTER_S,
     gateway_ok: bool = True,
 ) -> dict[str, Any]:
-    """Deduplicate, sort by urgency (failed -> running -> queued -> completed), cap & count."""
+    """Deduplicate, preserve terminal states against stale polls, sort by urgency, cap & count."""
     ts = time.time() if now is None else float(now)
 
-    # Deduplicate shot sub-jobs owned by a storyboard run so counts don't double-count
     owned_shot_jobs: set[str] = set()
     for r in rows:
         for sh in r.get("shots") or []:
@@ -401,7 +477,6 @@ def build_snapshot(
         if prev is None:
             by_id[rid] = r
         else:
-            # Never let a stale poll overwrite a terminal state of the same job ID
             prev_term = prev["status"] in DONE_STATUSES or prev["status"] in FAILED_STATUSES
             cur_term = r["status"] in DONE_STATUSES or r["status"] in FAILED_STATUSES
             if prev_term and not cur_term:
@@ -444,6 +519,7 @@ def build_snapshot(
 
     return {
         "schema_version": SCHEMA_VERSION,
+        "scope": sanitize_id(scope),
         "generation": int(generation),
         "seq": int(seq),
         "source": sanitize_text(source, 24) or "poll",
@@ -528,7 +604,7 @@ def load_snapshot(cache_dir: Path | None = None) -> dict[str, Any] | None:
 
 
 def demo_snapshot(now: float | None = None) -> dict[str, Any]:
-    """Synthetic offline demo snapshot exercising multi-job + 4-shot storyboard + private + failure."""
+    """Synthetic offline demo snapshot exercising multi-job + 4-shot storyboard + private."""
     ts = time.time() if now is None else float(now)
     rows = [
         project_job_row(
@@ -593,4 +669,4 @@ def demo_snapshot(now: float | None = None) -> dict[str, Any]:
             progress_unit="fraction",
         ),
     ]
-    return build_snapshot([r for r in rows if r is not None], source="demo", now=ts)
+    return build_snapshot([r for r in rows if r is not None], source="demo", scope="demo", now=ts)

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Ultra-fast POSIX statusLine reader for vagaa-media HUD (<10 ms warm, zero network, zero Python).
+# Ultra-fast POSIX statusLine reader for vagaa-media HUD (<15 ms warm, zero network, zero Python).
 # Reads only regular non-symlink pre-rendered files in ~/.cache/vagaa-media.
 # Preserves an existing user statusLine command when VAGAA_HUD_WRAP_CMD is set.
 set -eu
@@ -38,16 +38,27 @@ if [ -d "$CACHE_DIR" ] && [ ! -L "$CACHE_DIR" ]; then
     STALE_TARGET="$CACHE_DIR/statusline-stale.ansi"
 
     if [ -f "$TARGET" ] && [ ! -L "$TARGET" ]; then
-      MTIME="$(stat -f %m "$TARGET" 2>/dev/null || stat -c %Y "$TARGET" 2>/dev/null || echo 0)"
-      NOW="$(date +%s 2>/dev/null || echo 0)"
-      AGE=$((NOW - MTIME))
-      if [ "$AGE" -lt 0 ]; then
-        AGE=0
+      # Probe GNU stat (-c %Y) first, then BSD/macOS stat (-f %m); never concatenate failed stdout.
+      MTIME=""
+      if _m="$(stat -c %Y "$TARGET" 2>/dev/null)"; then
+        MTIME="$_m"
+      elif _m="$(stat -f %m "$TARGET" 2>/dev/null)"; then
+        MTIME="$_m"
       fi
-      if [ "$AGE" -le 15 ]; then
-        IFS= read -r HUD_OUT < "$TARGET" 2>/dev/null || true
-      elif [ "$AGE" -le 60 ] && [ -f "$STALE_TARGET" ] && [ ! -L "$STALE_TARGET" ]; then
-        IFS= read -r HUD_OUT < "$STALE_TARGET" 2>/dev/null || true
+      NOW="$(date +%s 2>/dev/null || true)"
+      case "$MTIME:$NOW" in
+        *[!0-9:]*|:|*:|*:) MTIME="" ;;
+      esac
+      if [ -n "$MTIME" ]; then
+        AGE=$((NOW - MTIME))
+        if [ "$AGE" -lt 0 ]; then
+          AGE=0
+        fi
+        if [ "$AGE" -le 15 ]; then
+          IFS= read -r HUD_OUT < "$TARGET" 2>/dev/null || true
+        elif [ "$AGE" -le 60 ] && [ -f "$STALE_TARGET" ] && [ ! -L "$STALE_TARGET" ]; then
+          IFS= read -r HUD_OUT < "$STALE_TARGET" 2>/dev/null || true
+        fi
       fi
     fi
   fi

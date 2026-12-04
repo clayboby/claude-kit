@@ -31,8 +31,24 @@ class HudModelAndRenderTests(unittest.TestCase):
         self.assertEqual(model.normalize_progress(68, unit="percent"), 68)
         self.assertEqual(model.normalize_progress(2, unit="ratio", total=4), 50)
         self.assertIsNone(model.normalize_progress(2, unit="ratio", total=0))
+        self.assertIsNone(model.normalize_progress(2, unit="ratio", total="nan"))
+        self.assertIsNone(model.normalize_progress(2, unit="ratio", total="inf"))
+        self.assertIsNone(model.normalize_progress("nan", unit="fraction"))
         self.assertIsNone(model.normalize_progress(0.5, unit="unknown"))
         self.assertIsNone(model.normalize_progress(True, unit="fraction"))
+        # Malformed job row with NaN progress never breaks sibling rows
+        rows = syncd._extract_rows_from_doc(
+            {
+                "jobs": [
+                    {"job_id": "sb-bad", "service": "storyboard", "status": "running", "progress": {"done": 1, "total": "nan"}},
+                    {"job_id": "vid-good", "service": "video", "status": "running", "progress": 0.5},
+                ]
+            }
+        )
+        self.assertEqual(len(rows), 2)
+        by_id = {r["id"]: r for r in rows}
+        self.assertIsNone(by_id["sb-bad"]["progress"])
+        self.assertEqual(by_id["vid-good"]["progress"], 50)
 
     def test_privacy_allowlist_and_redacted_stripping(self):
         secret_job = {
@@ -351,11 +367,36 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 403)
                 ctx.exception.close()
 
-                # Valid token -> 200 and persists mode
+                # Wrong port Origin -> 403 even with valid token
+                wrong_origin = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/mode",
+                    data=b'{"mode":"drawer"}',
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-HUD-Token": tok,
+                        "Origin": f"http://127.0.0.1:{port + 1}",
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    urllib.request.urlopen(wrong_origin, timeout=3)
+                self.assertEqual(ctx2.exception.code, 403)
+                ctx2.exception.close()
+
+                # HTML sets X-Frame-Options: DENY and frame-ancestors 'none'
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as r_html:
+                    self.assertEqual(r_html.headers.get("X-Frame-Options"), "DENY")
+                    self.assertIn("frame-ancestors 'none'", r_html.headers.get("Content-Security-Policy") or "")
+
+                # Valid token + exact Origin -> 200 and persists mode
                 good_req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/mode",
                     data=b'{"mode":"drawer","theme":"light"}',
-                    headers={"Content-Type": "application/json", "X-HUD-Token": tok},
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-HUD-Token": tok,
+                        "Origin": f"http://127.0.0.1:{port}",
+                    },
                     method="POST",
                 )
                 with urllib.request.urlopen(good_req, timeout=3) as r:
@@ -368,32 +409,93 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
-    def test_install_uninstall_preserves_existing_statusline(self):
+    def test_install_uninstall_idempotent_and_preserves_extra_fields(self):
         with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp) / "cache"
             cc_cfg = Path(tmp) / "claude-settings.json"
             sema_cfg = Path(tmp) / "sema-settings.json"
-            cc_cfg.write_text(json.dumps({"statusLine": {"type": "command", "command": "my-prompt-status"}, "keep": 1}), encoding="utf-8")
+            orig_cc_sl = {"type": "command", "command": "my-prompt-status", "padding": 3}
+            cc_cfg.write_text(json.dumps({"statusLine": orig_cc_sl, "keep": 1}), encoding="utf-8")
             sema_cfg.write_text(json.dumps({"keep": 2}), encoding="utf-8")
 
             # Dry-run makes zero changes
-            rep_dry = cli.install_statusline(clients=["claude", "sema"], apply=False, settings_override={"claude": cc_cfg, "sema": sema_cfg})
+            rep_dry = cli.install_statusline(
+                clients=["claude", "sema"], apply=False, settings_override={"claude": cc_cfg, "sema": sema_cfg}, cache_dir=cdir
+            )
             self.assertFalse(rep_dry[0]["applied"])
-            self.assertEqual(json.loads(cc_cfg.read_text())["statusLine"]["command"], "my-prompt-status")
+            self.assertEqual(json.loads(cc_cfg.read_text())["statusLine"], orig_cc_sl)
 
-            # Apply wraps existing CC statusLine and creates backup
-            rep_app = cli.install_statusline(clients=["claude", "sema"], apply=True, settings_override={"claude": cc_cfg, "sema": sema_cfg})
-            self.assertTrue(rep_app[0]["applied"])
+            # First apply wraps existing CC statusLine and preserves padding=3
+            cli.install_statusline(
+                clients=["claude", "sema"], apply=True, settings_override={"claude": cc_cfg, "sema": sema_cfg}, cache_dir=cdir
+            )
             self.assertTrue((Path(tmp) / "claude-settings.json.vagaa-hud.bak").exists())
-            cc_after = json.loads(cc_cfg.read_text())
-            self.assertIn("VAGAA_HUD_WRAP_CMD=my-prompt-status", cc_after["statusLine"]["command"])
-            self.assertEqual(cc_after["keep"], 1)
-            sema_after = json.loads(sema_cfg.read_text())
-            self.assertIn("vagaa-hud-line", sema_after["statusLine"]["command"])
+            cc_after1 = json.loads(cc_cfg.read_text())
+            self.assertIn("VAGAA_HUD_WRAP_CMD=my-prompt-status", cc_after1["statusLine"]["command"])
+            self.assertEqual(cc_after1["statusLine"]["padding"], 3)
 
-            # Uninstall restores CC original command and removes Sema statusLine cleanly
-            cli.uninstall_statusline(clients=["claude", "sema"], apply=True, settings_override={"claude": cc_cfg, "sema": sema_cfg})
-            self.assertEqual(json.loads(cc_cfg.read_text())["statusLine"]["command"], "my-prompt-status")
+            # Repeated install MUST keep VAGAA_HUD_WRAP_CMD intact (never drop original command)
+            cli.install_statusline(
+                clients=["claude", "sema"], apply=True, settings_override={"claude": cc_cfg, "sema": sema_cfg}, cache_dir=cdir
+            )
+            cc_after2 = json.loads(cc_cfg.read_text())
+            self.assertIn("VAGAA_HUD_WRAP_CMD=my-prompt-status", cc_after2["statusLine"]["command"])
+            self.assertEqual(cc_after2["statusLine"]["padding"], 3)
+
+            # Uninstall restores exact original CC statusLine object (including padding=3) and removes Sema statusLine
+            cli.uninstall_statusline(
+                clients=["claude", "sema"], apply=True, settings_override={"claude": cc_cfg, "sema": sema_cfg}, cache_dir=cdir
+            )
+            self.assertEqual(json.loads(cc_cfg.read_text())["statusLine"], orig_cc_sl)
             self.assertNotIn("statusLine", json.loads(sema_cfg.read_text()))
+
+    def test_scope_isolation_clears_previous_account_rows_and_permanent_403_stops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp) / "cache"
+            model.save_mode(mode="mini", cache_dir=cdir)
+            scope_a = model.compute_scope_id("https://gw-a.example.com/mcp", "tok-a")
+            scope_b = model.compute_scope_id("https://gw-b.example.com/mcp", "tok-b")
+            self.assertNotEqual(scope_a, scope_b)
+
+            # Event from scope A writes vid-a
+            syncd.ingest_tool_event(
+                {"tool_name": "mcp__media__video_submit", "tool_response": {"job_id": "vid-a", "status": "running", "progress": 0.2}},
+                cache_dir=cdir,
+                scope=scope_a,
+            )
+            self.assertEqual([it["id"] for it in model.load_snapshot(cdir)["items"]], ["vid-a"])
+
+            # Event from scope B MUST NOT retain scope A's rows
+            syncd.ingest_tool_event(
+                {"tool_name": "mcp__media__video_submit", "tool_response": {"job_id": "vid-b", "status": "running", "progress": 0.3}},
+                cache_dir=cdir,
+                scope=scope_b,
+            )
+            snap_b = model.load_snapshot(cdir)
+            self.assertEqual([it["id"] for it in snap_b["items"]], ["vid-b"])
+            self.assertEqual(snap_b["scope"], scope_b)
+
+            # Permanent 403 exits run_syncd immediately without looping
+            class DenyHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    return
+
+                def do_POST(self):
+                    self.send_response(403)
+                    self.end_headers()
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), DenyHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                t0 = time.monotonic()
+                rc = syncd.run_syncd(url=f"http://127.0.0.1:{port}/mcp", token="tok-denied", cache_dir=cdir, once=False)
+                self.assertEqual(rc, 1)
+                self.assertLess(time.monotonic() - t0, 3.0)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":
