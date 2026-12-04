@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# Silent, fail-open HUD event projector & on-demand syncd waker (macOS /bin/bash 3.2 safe).
+# Silent, fail-open HUD event projector & per-scope syncd waker (macOS /bin/bash 3.2 safe).
 #
-# Security & hygiene invariants:
+# Security & isolation invariants:
 #   - Scrubs exported Bash functions and ALL *_PLUGIN_OPTION_* env vars via pure
 #     Bash built-ins before spawning any child process.
-#   - Checks HUD enabled state BEFORE spawning any Python process or handling creds.
+#   - Checks HUD enabled state BEFORE spawning Python or launching syncd.
 #   - Invokes EVERY Python process in isolated mode (`python3 -I`) loading ONLY
-#     from the resolved trusted PLUGIN_ROOT (immune to untrusted CWD/PYTHONPATH).
+#     from the resolved trusted PLUGIN_ROOT.
 #   - Passes credentials strictly over an anonymous kernel pipe (`builtin printf ... |`),
 #     NEVER via Bash heredocs, NEVER in argv, NEVER on disk.
-#   - Emits nothing to stdout (0 extra tokens injected into the conversation).
+#   - Strictly separates PostToolUse (writes ONLY into its own `scopes/<scope>/`,
+#     NEVER changes `active-scope` and NEVER launches/claims another account's HUD)
+#     from SessionStart / PreToolUse (explicitly activates `SCOPE_ID` and wakes its own syncd).
 set +a
 set -euo pipefail
 
@@ -17,7 +19,7 @@ export -n \
   _fn_list _fn _fn_rem _scrub_list _scrub_rem _scrub_n _scrub_sentinel \
   _has_claude _has_sema _has_agy _active_count \
   _c_url _c_tok _s_url _s_tok _a_url _a_tok \
-  URL token SCRIPT_DIR PLUGIN_ROOT CACHE_DIR MODE_FILE HUD_MODE SCOPE_ID 2>/dev/null || true
+  URL token SCRIPT_DIR PLUGIN_ROOT CACHE_DIR MODE_FILE HUD_MODE SCOPE_ID EVENT_KIND 2>/dev/null || true
 unset -v PLUGIN_HOST 2>/dev/null || true
 
 _probe_fn() { :; }
@@ -82,7 +84,6 @@ if ! plugin_scrub_all_opts; then
   exit 0
 fi
 
-# Scrub non-allowlisted exported variables BEFORE touching cache or credentials
 export _scrub_sentinel=1
 _scrub_list="$(builtin compgen -e)" || exit 0
 case "$_scrub_list" in *"_scrub_sentinel"*) ;; *) exit 0 ;; esac
@@ -96,7 +97,7 @@ $_scrub_list
 EOF
 unset -v _scrub_sentinel _scrub_list _scrub_n
 
-# Check opt-in HUD state FIRST (zero Python spawned when disabled/uninitialized!)
+# Opt-in check FIRST: exit silently with zero Python spawned when disabled/uninitialized
 CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/vagaa-media}"
 MODE_FILE="$CACHE_DIR/hud-mode.env"
 HUD_MODE=""
@@ -130,7 +131,7 @@ SCRIPT_DIR="$(cd "$_script_dir_raw" && pwd -P)"
 PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 unset -v _script_src _script_dir_raw
 
-# Compute non-secret scope id in memory via isolated python3 -I + pure pipe
+# Require a valid configured gateway URL to compute a strict non-secret scope id
 SCOPE_ID=""
 if [ -n "$URL" ]; then
   SCOPE_ID="$(
@@ -145,27 +146,41 @@ print(model.compute_scope_id(u, t))
 ' "$PLUGIN_ROOT" 2>/dev/null || true
   )"
 fi
+if [ -z "$SCOPE_ID" ]; then
+  unset -v URL token SCOPE_ID
+  exit 0
+fi
 
-# 1. If stdin has a PostToolUse JSON payload, project it immediately via python3 -I (<30ms)
+# 1. Inspect stdin payload (if any): PostToolUse ONLY projects into its own scope dir and
+# NEVER switches `active-scope` or spawns/claims another account's HUD!
+EVENT_KIND="foreground"
 if [ ! -t 0 ]; then
-  python3 -I -B -c '
+  EVENT_KIND="$(
+    python3 -I -B -c '
 import json, sys
 sys.path.insert(0, sys.argv[1])
 from hud import syncd
 raw = sys.stdin.buffer.read(2 * 1024 * 1024 + 1)
 if not raw or len(raw) > 2 * 1024 * 1024:
+    print("foreground")
     sys.exit(0)
 try:
     doc = json.loads(raw.decode("utf-8"))
 except (UnicodeDecodeError, ValueError):
+    print("foreground")
     sys.exit(0)
-if isinstance(doc, dict) and doc.get("tool_name") and "tool_response" in doc:
+if isinstance(doc, dict) and (doc.get("hook_event_name") == "PostToolUse" or "tool_response" in doc):
     syncd.ingest_tool_event(doc, scope=sys.argv[2])
-' "$PLUGIN_ROOT" "$SCOPE_ID" 2>/dev/null || true
+    print("post")
+else:
+    print("foreground")
+' "$PLUGIN_ROOT" "$SCOPE_ID" 2>/dev/null || printf 'post'
+  )"
 fi
 
-# 2. Launch/wake detached syncd using python3 -I and pure-memory pipe (zero temp files)
-if [ -n "$URL" ] && [ -n "$token" ]; then
+# 2. Only foreground lifecycle events (SessionStart / PreToolUse) activate SCOPE_ID and
+# launch/wake its own per-scope syncd (zero interference with other scopes!).
+if [ "$EVENT_KIND" = "foreground" ] && [ -n "$URL" ] && [ -n "$token" ]; then
   case "$URL" in
     http://*|https://*)
       case "$URL" in
@@ -179,7 +194,7 @@ url = sys.stdin.readline().rstrip("\n")
 tok = sys.stdin.readline().rstrip("\n")
 if not url or not tok:
     sys.exit(0)
-payload = json.dumps({"url": url, "token": tok}).encode("utf-8")
+payload = json.dumps({"url": url, "token": tok, "activate": True}).encode("utf-8")
 runner = "import sys; sys.path.insert(0, sys.argv[1]); from hud import syncd; raise SystemExit(syncd.main_from_stdin())"
 proc = subprocess.Popen(
     [sys.executable, "-I", "-B", "-c", runner, plugin_root],
@@ -201,5 +216,5 @@ except OSError:
   esac
 fi
 
-unset -v URL token SCOPE_ID
+unset -v URL token SCOPE_ID EVENT_KIND
 exit 0

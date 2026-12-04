@@ -505,16 +505,21 @@ def write_rendered_artifacts(
     snapshot: dict[str, Any] | None,
     *,
     cache_dir: Path | None = None,
+    scope: str | None = None,
     mode_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Atomically write hud-snapshot.json, pre-rendered ANSI statusLines, and MOD_UI trees."""
+    """Atomically write hud-snapshot.json, pre-rendered ANSI statusLines, and MOD_UI trees inside scopes/<scope>/."""
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
     mcfg = mode_cfg if mode_cfg is not None else model.load_mode(cdir)
     auto_reveal = bool(mcfg.get("auto_reveal", True))
+    sc = model.validate_scope_id(scope or (snapshot or {}).get("scope") or model.load_active_scope_id(cdir))
+    if not sc:
+        return {"mini": "", "ribbon": "", "stale": "", "modui_bundle": {"schema_version": model.SCHEMA_VERSION, "terminal": [], "desktop": []}}
+    sdir = model.scope_dir(cdir, sc, create=True)
 
     if snapshot is not None:
         model.atomic_write_text(
-            cdir / "hud-snapshot.json",
+            sdir / "hud-snapshot.json",
             json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")) + "\n",
             mode=0o600,
         )
@@ -523,9 +528,9 @@ def write_rendered_artifacts(
     ribbon_ansi = render_statusline(snapshot, mode="ribbon", auto_reveal=auto_reveal, max_cols=72, stale=False, color=True)
     stale_ansi = render_statusline(snapshot, mode="mini", auto_reveal=auto_reveal, max_cols=72, stale=True, color=True)
 
-    model.atomic_write_text(cdir / "statusline-mini.ansi", (mini_ansi + "\n") if mini_ansi else "", mode=0o600)
-    model.atomic_write_text(cdir / "statusline-ribbon.ansi", (ribbon_ansi + "\n") if ribbon_ansi else "", mode=0o600)
-    model.atomic_write_text(cdir / "statusline-stale.ansi", (stale_ansi + "\n") if stale_ansi else "", mode=0o600)
+    model.atomic_write_text(sdir / "statusline-mini.ansi", (mini_ansi + "\n") if mini_ansi else "", mode=0o600)
+    model.atomic_write_text(sdir / "statusline-ribbon.ansi", (ribbon_ansi + "\n") if ribbon_ansi else "", mode=0o600)
+    model.atomic_write_text(sdir / "statusline-stale.ansi", (stale_ansi + "\n") if stale_ansi else "", mode=0o600)
 
     bundle = {
         "schema_version": model.SCHEMA_VERSION,
@@ -533,7 +538,7 @@ def write_rendered_artifacts(
         "desktop": render_modui_bundle(snapshot, surface="desktop", mode=mcfg.get("mode", "mini"), auto_reveal=auto_reveal),
     }
     model.atomic_write_text(
-        cdir / "modui-bundle.json",
+        sdir / "modui-bundle.json",
         json.dumps(bundle, ensure_ascii=False, separators=(",", ":")) + "\n",
         mode=0o600,
     )

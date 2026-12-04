@@ -269,7 +269,9 @@ html, body {
 </div>
 
 <script>
-const HUD_TOKEN = "__HUD_TOKEN__";
+const HUD_TOKEN = (function () {
+  try { return sessionStorage.getItem("vagaa_hud_tok") || ""; } catch (_) { return ""; }
+})();
 const MODES = ["off", "mini", "ribbon", "drawer"];
 let state = { mode: "mini", auto_reveal: true, theme: "dark", snapshot: null, modui: { terminal: [], desktop: [] } };
 let showModui = false;
@@ -453,11 +455,19 @@ document.addEventListener("keydown", (e) => {
 });
 
 async function bootstrap() {
+  if (!HUD_TOKEN) {
+    document.getElementById("conn").textContent = "未认证会话 · 请执行 vagaa-hud desktop --open 启动";
+    return;
+  }
   try {
     const r = await fetch("/api/state", { headers: { "X-HUD-Token": HUD_TOKEN } });
+    if (r.status === 401) {
+      document.getElementById("conn").textContent = "会话已过期 · 请执行 vagaa-hud desktop --open 重开";
+      return;
+    }
     if (r.ok) applyPayload(await r.json());
   } catch (_) {}
-  // Stream SSE via authenticated fetch() ReadableStream (zero cookies, port-isolated!)
+  // Stream SSE via authenticated fetch() ReadableStream (zero cookies, port-isolated via sessionStorage!)
   (async function streamEvents() {
     while (true) {
       try {
@@ -516,14 +526,22 @@ def create_server(
     token: str | None = None,
     launch_ttl_s: float = LAUNCH_TOKEN_TTL_S,
 ) -> tuple[_ThreadingHTTPServer, str]:
-    """Create loopback HUD server with one-time launch token & port-isolated JS session token (ZERO cookies)."""
+    """Create loopback HUD server: POST-only launch token + sessionStorage JS token + /api/relaunch."""
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
-    launch_token = token or secrets.token_urlsafe(24)
-    launch_deadline = time.monotonic() + float(launch_ttl_s)
-    launch_state = {"used": False}
-    launch_lock = threading.Lock()
+    control_secret = secrets.token_urlsafe(24)
     session_token = secrets.token_urlsafe(24)
-    html_bytes = COMPANION_HTML.replace("__HUD_TOKEN__", session_token).encode("utf-8")
+    launch_lock = threading.Lock()
+    launch_box: dict[str, Any] = {
+        "token": token or secrets.token_urlsafe(24),
+        "deadline": time.monotonic() + float(launch_ttl_s),
+        "used": False,
+    }
+    shell_html_bytes = COMPANION_HTML.encode("utf-8")
+    bootstrap_html_bytes = (
+        "<!DOCTYPE html><html><head><meta charset='utf-8'><title>vagaa-media HUD</title></head><body>"
+        f"<script>try{{sessionStorage.setItem('vagaa_hud_tok',{json.dumps(session_token)});}}catch(_){{}}location.replace('/');</script>"
+        "</body></html>\n"
+    ).encode("utf-8")
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -549,16 +567,28 @@ def create_server(
             hdr_tok = (self.headers.get("X-HUD-Token") or "").strip()
             return bool(hdr_tok and hmac.compare_digest(hdr_tok, session_token))
 
+        def _has_valid_control_header(self) -> bool:
+            hdr = (self.headers.get("X-HUD-Control") or "").strip()
+            return bool(hdr and hmac.compare_digest(hdr, control_secret))
+
         def _redeem_launch_token(self, cand: str) -> bool:
             if not cand:
                 return False
             with launch_lock:
-                if launch_state["used"] or time.monotonic() > launch_deadline:
+                if launch_box["used"] or time.monotonic() > float(launch_box["deadline"]):
                     return False
-                if not hmac.compare_digest(cand, launch_token):
+                if not hmac.compare_digest(cand, str(launch_box["token"])):
                     return False
-                launch_state["used"] = True
+                launch_box["used"] = True
                 return True
+
+        def _mint_launch_token(self) -> str:
+            fresh = secrets.token_urlsafe(24)
+            with launch_lock:
+                launch_box["token"] = fresh
+                launch_box["deadline"] = time.monotonic() + float(launch_ttl_s)
+                launch_box["used"] = False
+            return fresh
 
         def _send_security_headers(self) -> None:
             self.send_header("X-Frame-Options", "DENY")
@@ -575,7 +605,7 @@ def create_server(
             self.end_headers()
             self.wfile.write(raw)
 
-        def _serve_hud_html(self) -> None:
+        def _serve_html(self, body: bytes) -> None:
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -584,9 +614,9 @@ def create_server(
                 "Content-Security-Policy",
                 "default-src 'none'; frame-ancestors 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self';",
             )
-            self.send_header("Content-Length", str(len(html_bytes)))
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(html_bytes)
+            self.wfile.write(body)
 
         def do_GET(self) -> None:
             if not self._valid_loopback_host():
@@ -594,16 +624,13 @@ def create_server(
                 return
             parsed = urlparse(self.path)
             path = parsed.path
+            # GET / serves ONLY the static secret-free shell (supports F5 refresh via sessionStorage;
+            # rejects any ?token= query exchange — launch tokens are POST /launch ONLY!).
             if path in ("/", "/index.html"):
-                if self._has_valid_session_header():
-                    self._serve_hud_html()
+                if parsed.query:
+                    self.send_error(400, "Query token exchange is disabled; use POST /launch")
                     return
-                qs = parse_qs(parsed.query)
-                qtok = (qs.get("token") or [""])[0]
-                if self._redeem_launch_token(qtok):
-                    self._serve_hud_html()
-                    return
-                self.send_error(401, "One-time launch token required (start via vagaa-hud desktop)")
+                self._serve_html(shell_html_bytes)
                 return
             if path == "/api/state":
                 if not self._has_valid_session_header():
@@ -644,8 +671,7 @@ def create_server(
                 return
             parsed = urlparse(self.path)
             path = parsed.path
-            # Single-use POST /launch lets a 0600 local HTML redirector exchange launch_token
-            # without EVER putting any token in browser CLI argv or URL query string!
+            # 1. Single-use POST /launch stores session_token into port-isolated sessionStorage & redirects to /
             if path == "/launch":
                 try:
                     length = int(self.headers.get("Content-Length") or "0")
@@ -660,7 +686,17 @@ def create_server(
                 if not self._redeem_launch_token(cand):
                     self.send_error(401, "Launch token invalid, expired, or already used")
                     return
-                self._serve_hud_html()
+                self._serve_html(bootstrap_html_bytes)
+                return
+            # 2. Local-user-only POST /api/relaunch (authenticated by 0600 companion.json control_secret)
+            # mints a fresh 60s single-use launch token so `vagaa-hud desktop --open` can reopen an existing window!
+            if path == "/api/relaunch":
+                if not self._has_valid_control_header():
+                    self.send_error(403, "Control secret required")
+                    return
+                fresh = self._mint_launch_token()
+                launcher = write_launcher_html(cdir, self._server_port(), fresh)
+                self._send_json(200, {"launcher": str(launcher), "file_url": launcher.resolve().as_uri()})
                 return
             if not self._valid_origin():
                 self.send_error(403, "Cross-origin refused")
@@ -698,11 +734,16 @@ def create_server(
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
                     return
-                render.write_rendered_artifacts(model.load_snapshot(cdir), cache_dir=cdir, mode_cfg=new_cfg)
+                sc = model.load_active_scope_id(cdir)
+                if sc:
+                    sdir = model.scope_dir(cdir, sc, create=True)
+                    with model.publish_lock(sdir):
+                        render.write_rendered_artifacts(model.load_snapshot(cdir, scope=sc), cache_dir=cdir, scope=sc, mode_cfg=new_cfg)
             self._send_json(200, build_state_payload(cdir))
 
     srv = _ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    return (srv, launch_token)
+    srv.control_secret = control_secret  # type: ignore[attr-defined]
+    return (srv, str(launch_box["token"]))
 
 
 def write_launcher_html(cache_dir: Path, port: int, launch_token: str) -> Path:
@@ -718,6 +759,37 @@ def write_launcher_html(cache_dir: Path, port: int, launch_token: str) -> Path:
     return launcher
 
 
+def try_relaunch_existing(cache_dir: Path | None = None) -> str | None:
+    """If a companion server is already running for this user, mint a fresh launch page and return its file:// URI."""
+    import urllib.error
+    import urllib.request
+
+    cdir = cache_dir or model.default_cache_dir()
+    raw = model.read_regular_file(cdir / "companion.json", max_bytes=4096)
+    if not raw:
+        return None
+    try:
+        doc = json.loads(raw)
+        port = int(doc["port"])
+        secret = str(doc["control_secret"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/relaunch",
+        data=b"{}",
+        headers={"X-HUD-Control": secret, "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            if resp.status == 200:
+                out = json.loads(resp.read(4096).decode("utf-8"))
+                return str(out.get("file_url") or "") or None
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    return None
+
+
 def serve_forever(
     *,
     cache_dir: Path | None = None,
@@ -726,12 +798,13 @@ def serve_forever(
 ) -> int:
     srv, launch_token = create_server(cache_dir=cache_dir, port=port)
     actual_port = srv.server_address[1]
+    control_secret = str(getattr(srv, "control_secret", ""))
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
     launcher = write_launcher_html(cdir, actual_port, launch_token)
     file_url = launcher.resolve().as_uri()
     model.atomic_write_text(
         cdir / "companion.json",
-        json.dumps({"pid": os.getpid(), "port": actual_port, "launcher": str(launcher)}) + "\n",
+        json.dumps({"pid": os.getpid(), "port": actual_port, "launcher": str(launcher), "control_secret": control_secret}) + "\n",
         mode=0o600,
     )
     print(f"vagaa-media 伴生暗房浮窗已就绪：127.0.0.1:{actual_port}（一次性启动页 {launcher}，0600 仅本用户可读）", flush=True)

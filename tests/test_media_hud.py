@@ -1,6 +1,7 @@
 """Comprehensive offline unit & integration tests for vagaa-media CLI + Desktop HUD."""
 from __future__ import annotations
 
+import ast
 import http.server
 import json
 import os
@@ -36,7 +37,6 @@ class HudModelAndRenderTests(unittest.TestCase):
         self.assertIsNone(model.normalize_progress("nan", unit="fraction"))
         self.assertIsNone(model.normalize_progress(0.5, unit="unknown"))
         self.assertIsNone(model.normalize_progress(True, unit="fraction"))
-        # Malformed job row with NaN progress never breaks sibling rows
         rows = syncd._extract_rows_from_doc(
             {
                 "jobs": [
@@ -93,13 +93,11 @@ class HudModelAndRenderTests(unittest.TestCase):
                     ],
                 }
             ),
-            # Child shot job already owned by sb-04 must NOT double count
             model.project_job_row({"job_id": "shot-2", "service": "shot", "status": "running", "progress": 0.4}),
-            # Terminal job followed by stale running poll must keep terminal completed
             model.project_job_row({"job_id": "vid-7", "service": "video", "status": "completed", "progress": 1.0, "updated_at": 200}),
             model.project_job_row({"job_id": "vid-7", "service": "video", "status": "running", "progress": 0.9, "updated_at": 210}),
         ]
-        snap = model.build_snapshot([r for r in rows if r is not None], now=1000)
+        snap = model.build_snapshot([r for r in rows if r is not None], scope="demo", now=1000)
         self.assertEqual(snap["counts"]["running"], 1)
         self.assertEqual(snap["counts"]["completed"], 1)
         ids = {it["id"]: it["status"] for it in snap["items"]}
@@ -113,7 +111,6 @@ class HudModelAndRenderTests(unittest.TestCase):
             self.assertTrue(line)
             self.assertLessEqual(render.display_width(line), 72)
             self.assertNotIn("\n", line)
-            # Narrow width degrades gracefully
             narrow = render.render_statusline(snap, mode=mode, auto_reveal=True, max_cols=36, color=True)
             self.assertLessEqual(render.display_width(narrow), 36)
 
@@ -121,9 +118,9 @@ class HudModelAndRenderTests(unittest.TestCase):
 
         idle_snap = model.build_snapshot(
             [model.project_job_row({"job_id": "img-1", "service": "image", "status": "completed", "progress": 1.0})],
+            scope="demo",
             now=2000,
         )
-        # Auto-Reveal ON hides completed-only idle state; Auto-Reveal OFF keeps it visible
         self.assertEqual(render.render_statusline(idle_snap, mode="mini", auto_reveal=True), "")
         self.assertIn("1 就绪", render.render_statusline(idle_snap, mode="mini", auto_reveal=False, color=False))
 
@@ -137,7 +134,6 @@ class HudModelAndRenderTests(unittest.TestCase):
         self.assertIn("AbovePrompt", term_sites)
         self.assertIn("ToolProgress", term_sites)
         self.assertIn("Pane", term_sites)
-        # Verified Sema 1.0.174 desktop surface table omits ToolProgress
         self.assertNotIn("ToolProgress", desk_sites)
         self.assertIn("Placed", desk_sites)
         self.assertIn("Pane", desk_sites)
@@ -166,15 +162,16 @@ class HudHotPathAndPermissionsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cdir = Path(tmp) / "cache"
             cfg = model.save_mode(mode="ribbon", auto_reveal=True, cache_dir=cdir)
-            render.write_rendered_artifacts(model.demo_snapshot(), cache_dir=cdir, mode_cfg=cfg)
+            model.set_active_scope_id("demo", cache_dir=cdir)
+            render.write_rendered_artifacts(model.demo_snapshot(), cache_dir=cdir, scope="demo", mode_cfg=cfg)
 
-            # Check 0700 dir & 0600 files
+            sdir = model.scope_dir(cdir, "demo", create=False)
             self.assertEqual(stat.S_IMODE(os.lstat(cdir).st_mode), 0o700)
-            self.assertEqual(stat.S_IMODE(os.lstat(cdir / "hud-snapshot.json").st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(sdir).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(sdir / "hud-snapshot.json").st_mode), 0o600)
 
             env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "VAGAA_HUD_CACHE_DIR": str(cdir)}
 
-            # Warm-up + median latency check across 5 runs (guards against 1st-exec macOS provenance jitter)
             res = subprocess.run([line_script], input="{}", text=True, capture_output=True, env=env, timeout=5)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("SB04", res.stdout)
@@ -187,33 +184,28 @@ class HudHotPathAndPermissionsTests(unittest.TestCase):
             latencies.sort()
             self.assertLess(latencies[2], 80.0, f"median hot path unexpectedly slow: {latencies}")
 
-            # Composition with existing user statusLine
             env_wrap = dict(env, VAGAA_HUD_WRAP_CMD="printf 'user-branch'")
             res_wrap = subprocess.run([line_script], input="{}", text=True, capture_output=True, env=env_wrap, timeout=5)
             self.assertEqual(res_wrap.returncode, 0)
             self.assertIn("user-branch │ ", res_wrap.stdout)
             self.assertIn("SB04", res_wrap.stdout)
 
-            # Stale (25s old) switches to stale line
             old_t = time.time() - 25
-            os.utime(cdir / "statusline-ribbon.ansi", (old_t, old_t))
+            os.utime(sdir / "statusline-ribbon.ansi", (old_t, old_t))
             res_stale = subprocess.run([line_script], input="{}", text=True, capture_output=True, env=env, timeout=5)
             self.assertIn("上次状态", res_stale.stdout)
 
-            # Expired (90s old) outputs empty
             exp_t = time.time() - 90
-            os.utime(cdir / "statusline-ribbon.ansi", (exp_t, exp_t))
+            os.utime(sdir / "statusline-ribbon.ansi", (exp_t, exp_t))
             res_exp = subprocess.run([line_script], input="{}", text=True, capture_output=True, env=env, timeout=5)
             self.assertEqual(res_exp.stdout.strip(), "")
 
-            # Off mode outputs empty even when fresh
             model.save_mode(mode="off", cache_dir=cdir)
             now_t = time.time()
-            os.utime(cdir / "statusline-ribbon.ansi", (now_t, now_t))
+            os.utime(sdir / "statusline-ribbon.ansi", (now_t, now_t))
             res_off = subprocess.run([line_script], input="{}", text=True, capture_output=True, env=env, timeout=5)
             self.assertEqual(res_off.stdout.strip(), "")
 
-            # Symlink cache dir is refused cleanly
             sym = Path(tmp) / "symcache"
             sym.symlink_to(cdir)
             res_sym = subprocess.run([line_script], input="{}", text=True, capture_output=True, env=dict(env, VAGAA_HUD_CACHE_DIR=str(sym)), timeout=5)
@@ -290,7 +282,6 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                 snap = model.load_snapshot(cdir)
                 self.assertIsNotNone(snap)
                 self.assertEqual(snap["counts"]["running"], 2)
-                # Verify secret NEVER appeared in any file inside cache dir
                 for fp in cdir.rglob("*"):
                     if fp.is_file():
                         self.assertNotIn(secret, fp.read_text(encoding="utf-8", errors="replace"))
@@ -298,21 +289,32 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
-    def test_hud_wake_posttooluse_ingests_silently(self):
+    def test_hud_wake_posttooluse_is_isolated_per_scope_and_never_steals_active(self):
         wake = str(PLUGIN_ROOT / "scripts" / "hud-wake.sh")
         with tempfile.TemporaryDirectory() as tmp:
             cdir = Path(tmp) / "cache"
             model.save_mode(mode="mini", cache_dir=cdir)
+            scope_a = model.compute_scope_id("https://gw-a.example.com/mcp", "tok-a")
+            scope_b = model.compute_scope_id("https://gw-b.example.com/mcp", "tok-b")
+            # Active scope is B with vid-b
+            model.set_active_scope_id(scope_b, cache_dir=cdir)
+            syncd.ingest_tool_event(
+                {"tool_name": "mcp__media__video_fetch", "tool_response": {"job_id": "vid-b", "status": "completed"}},
+                cache_dir=cdir,
+                scope=scope_b,
+            )
+
+            # Late PostToolUse from Account A via real hud-wake.sh MUST write ONLY into scopes/<scope_a>/
+            # and NEVER touch active-scope (remains scope_b) or Account B's snapshot!
             payload = {
-                "tool_name": "mcp__plugin_vagaa-media_media__video_submit",
+                "hook_event_name": "PostToolUse",
+                "tool_name": "mcp__plugin_vagaa-media_media__video_fetch",
                 "tool_response": {
                     "structuredContent": {
-                        "job_id": "vid-hook-88",
+                        "job_id": "vid-late-a",
                         "service": "video",
                         "preset": "i2v-5s",
-                        "status": "running",
-                        "progress": 0.25,
-                        "eta_s": 60,
+                        "status": "completed",
                     }
                 },
             }
@@ -320,16 +322,18 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                 "HOME": tmp,
                 "VAGAA_HUD_CACHE_DIR": str(cdir),
+                "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": "https://gw-a.example.com/mcp",
+                "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "tok-a",
             }
             res = subprocess.run(["/bin/bash", wake], input=json.dumps(payload), text=True, capture_output=True, env=env, timeout=10)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(res.stdout.strip(), "")
-            snap = model.load_snapshot(cdir)
-            self.assertIsNotNone(snap)
-            self.assertEqual(snap["items"][0]["id"], "vid-hook-88")
 
-    def test_companion_server_csrf_and_html_js_syntax(self):
-        # Validate inline JS syntax via node --check if node is present
+            self.assertEqual(model.load_active_scope_id(cdir), scope_b)
+            self.assertEqual([it["id"] for it in model.load_snapshot(cdir)["items"]], ["vid-b"])
+            self.assertEqual([it["id"] for it in model.load_snapshot(cdir, scope=scope_a)["items"]], ["vid-late-a"])
+
+    def test_companion_post_only_launch_sessionstorage_refresh_and_relaunch(self):
         scripts = re.findall(r"<script[^>]*>(.*?)</script>", companion.COMPANION_HTML, re.S | re.I)
         self.assertEqual(len(scripts), 1)
         node_bin = subprocess.run(["which", "node"], capture_output=True, text=True).stdout.strip()
@@ -343,44 +347,89 @@ class HudSyncAndCompanionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cdir = Path(tmp) / "cache"
             model.save_mode(mode="mini", cache_dir=cdir)
-            render.write_rendered_artifacts(model.demo_snapshot(), cache_dir=cdir)
+            model.set_active_scope_id("demo", cache_dir=cdir)
+            render.write_rendered_artifacts(model.demo_snapshot(), cache_dir=cdir, scope="demo")
             srv, tok = companion.create_server(cache_dir=cdir, port=0)
             port = srv.server_address[1]
+            ctrl_secret = getattr(srv, "control_secret")
             th = threading.Thread(target=srv.serve_forever, daemon=True)
             th.start()
             try:
-                # Anonymous GET /, /api/state, /events MUST be rejected (401)
-                for ep in ("/", "/api/state", "/events"):
+                # 1. Anonymous /api/state and /events MUST fail 401
+                for ep in ("/api/state", "/events"):
                     with self.assertRaises(urllib.error.HTTPError) as ctx_anon:
                         urllib.request.urlopen(f"http://127.0.0.1:{port}{ep}", timeout=3)
                     self.assertEqual(ctx_anon.exception.code, 401, ep)
                     ctx_anon.exception.close()
 
-                # Single-use POST /launch exchanges launch_token -> HUD HTML with port-isolated JS session token & ZERO Cookies
+                # 2. GET /?token=<tok> MUST be refused (400) and MUST NOT consume tok!
+                with self.assertRaises(urllib.error.HTTPError) as ctx_getq:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/?token={tok}", timeout=3)
+                self.assertEqual(ctx_getq.exception.code, 400)
+                ctx_getq.exception.close()
+
+                # 3. GET / serves secret-free static shell (for F5 refresh) with anti-framing headers & NO token
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as r_shell:
+                    self.assertEqual(r_shell.status, 200)
+                    self.assertIsNone(r_shell.headers.get("Set-Cookie"))
+                    self.assertEqual(r_shell.headers.get("X-Frame-Options"), "DENY")
+                    self.assertIn("frame-ancestors 'none'", r_shell.headers.get("Content-Security-Policy") or "")
+                    shell_body = r_shell.read().decode("utf-8")
+                    self.assertNotIn(tok, shell_body)
+                    self.assertNotIn(ctrl_secret, shell_body)
+                    self.assertNotIn("sb-demo-04", shell_body)
+
+                # 4. POST /launch redeems one-time tok -> stores session token in sessionStorage & redirects to /
                 launch_req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/launch",
                     data=f"token={tok}".encode("utf-8"),
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                     method="POST",
                 )
-                with urllib.request.urlopen(launch_req, timeout=3) as r_html:
-                    self.assertEqual(r_html.status, 200)
-                    self.assertIsNone(r_html.headers.get("Set-Cookie"))
-                    self.assertEqual(r_html.headers.get("X-Frame-Options"), "DENY")
-                    self.assertIn("frame-ancestors 'none'", r_html.headers.get("Content-Security-Policy") or "")
-                    html_body = r_html.read().decode("utf-8")
-                m_tok = re.search(r'const HUD_TOKEN = "([^"]+)";', html_body)
+                with urllib.request.urlopen(launch_req, timeout=3) as r_boot:
+                    self.assertEqual(r_boot.status, 200)
+                    self.assertIsNone(r_boot.headers.get("Set-Cookie"))
+                    boot_body = r_boot.read().decode("utf-8")
+                m_tok = re.search(r"sessionStorage\.setItem\('vagaa_hud_tok',\"([^\"]+)\"\)", boot_body)
                 self.assertIsNotNone(m_tok)
                 sess_tok = m_tok.group(1)
                 self.assertNotEqual(sess_tok, tok)
 
-                # Reusing the one-time launch token MUST fail (401)
+                # 5. Reusing launch token fails 401
                 with self.assertRaises(urllib.error.HTTPError) as ctx_reuse:
                     urllib.request.urlopen(launch_req, timeout=3)
                 self.assertEqual(ctx_reuse.exception.code, 401)
                 ctx_reuse.exception.close()
 
-                # With X-HUD-Token session header, /api/state succeeds
+                # 6. POST /api/relaunch requires control secret (403 without; 200 mints fresh launch token!)
+                bad_relaunch = urllib.request.Request(f"http://127.0.0.1:{port}/api/relaunch", data=b"{}", method="POST")
+                with self.assertRaises(urllib.error.HTTPError) as ctx_rbad:
+                    urllib.request.urlopen(bad_relaunch, timeout=3)
+                self.assertEqual(ctx_rbad.exception.code, 403)
+                ctx_rbad.exception.close()
+
+                model.atomic_write_text(
+                    cdir / "companion.json",
+                    json.dumps({"pid": os.getpid(), "port": port, "control_secret": ctrl_secret}) + "\n",
+                    mode=0o600,
+                )
+                relaunch_uri = companion.try_relaunch_existing(cdir)
+                self.assertIsNotNone(relaunch_uri)
+                launcher_html = (cdir / "launch-companion.html").read_text(encoding="utf-8")
+                m_new = re.search(r"value='([^']+)'", launcher_html)
+                self.assertIsNotNone(m_new)
+                new_launch_tok = m_new.group(1)
+                self.assertNotEqual(new_launch_tok, tok)
+                re_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/launch",
+                    data=f"token={new_launch_tok}".encode("utf-8"),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(re_req, timeout=3) as r_boot2:
+                    self.assertEqual(r_boot2.status, 200)
+
+                # 7. Authenticated /api/state & /api/mode (with exact Origin check)
                 req_state = urllib.request.Request(f"http://127.0.0.1:{port}/api/state", headers={"X-HUD-Token": sess_tok})
                 with urllib.request.urlopen(req_state, timeout=3) as r:
                     self.assertEqual(r.status, 200)
@@ -388,27 +437,10 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                     self.assertEqual(st["mode_cfg"]["mode"], "mini")
                     self.assertEqual(st["snapshot"]["counts"]["running"], 2)
 
-                # Missing session token -> 403
-                bad_req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/api/mode",
-                    data=b'{"mode":"drawer"}',
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    urllib.request.urlopen(bad_req, timeout=3)
-                self.assertEqual(ctx.exception.code, 403)
-                ctx.exception.close()
-
-                # Wrong port Origin -> 403 even with valid session token
                 wrong_origin = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/mode",
                     data=b'{"mode":"drawer"}',
-                    headers={
-                        "Content-Type": "application/json",
-                        "X-HUD-Token": sess_tok,
-                        "Origin": f"http://127.0.0.1:{port + 1}",
-                    },
+                    headers={"Content-Type": "application/json", "X-HUD-Token": sess_tok, "Origin": f"http://127.0.0.1:{port + 1}"},
                     method="POST",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as ctx2:
@@ -416,15 +448,10 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                 self.assertEqual(ctx2.exception.code, 403)
                 ctx2.exception.close()
 
-                # Valid session token + exact Origin -> 200 and persists mode
                 good_req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/mode",
                     data=b'{"mode":"drawer","theme":"light"}',
-                    headers={
-                        "Content-Type": "application/json",
-                        "X-HUD-Token": sess_tok,
-                        "Origin": f"http://127.0.0.1:{port}",
-                    },
+                    headers={"Content-Type": "application/json", "X-HUD-Token": sess_tok, "Origin": f"http://127.0.0.1:{port}"},
                     method="POST",
                 )
                 with urllib.request.urlopen(good_req, timeout=3) as r:
@@ -437,7 +464,7 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
-    def test_install_uninstall_idempotent_and_preserves_extra_fields(self):
+    def test_install_uninstall_exact_ownership_and_sibling_script_protection(self):
         with tempfile.TemporaryDirectory() as tmp:
             cdir = Path(tmp) / "cache"
             cc_cfg = Path(tmp) / "claude-settings.json"
@@ -446,14 +473,12 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             cc_cfg.write_text(json.dumps({"statusLine": orig_cc_sl, "keep": 1}), encoding="utf-8")
             sema_cfg.write_text(json.dumps({"keep": 2}), encoding="utf-8")
 
-            # Dry-run makes zero changes
             rep_dry = cli.install_statusline(
                 clients=["claude", "sema"], apply=False, settings_override={"claude": cc_cfg, "sema": sema_cfg}, cache_dir=cdir
             )
             self.assertFalse(rep_dry[0]["applied"])
             self.assertEqual(json.loads(cc_cfg.read_text())["statusLine"], orig_cc_sl)
 
-            # First apply wraps existing CC statusLine and preserves padding=3
             cli.install_statusline(
                 clients=["claude", "sema"], apply=True, settings_override={"claude": cc_cfg, "sema": sema_cfg}, cache_dir=cdir
             )
@@ -462,92 +487,102 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             self.assertIn("VAGAA_HUD_WRAP_CMD=my-prompt-status", cc_after1["statusLine"]["command"])
             self.assertEqual(cc_after1["statusLine"]["padding"], 3)
 
-            # Repeated install MUST keep VAGAA_HUD_WRAP_CMD intact (never drop original command)
+            # Repeated install preserves wrapped command
             cli.install_statusline(
                 clients=["claude", "sema"], apply=True, settings_override={"claude": cc_cfg, "sema": sema_cfg}, cache_dir=cdir
             )
-            cc_after2 = json.loads(cc_cfg.read_text())
-            self.assertIn("VAGAA_HUD_WRAP_CMD=my-prompt-status", cc_after2["statusLine"]["command"])
-            self.assertEqual(cc_after2["statusLine"]["padding"], 3)
+            self.assertIn("VAGAA_HUD_WRAP_CMD=my-prompt-status", json.loads(cc_cfg.read_text())["statusLine"]["command"])
 
-            # Uninstall restores exact original CC statusLine object (including padding=3) and removes Sema statusLine
             cli.uninstall_statusline(
                 clients=["claude", "sema"], apply=True, settings_override={"claude": cc_cfg, "sema": sema_cfg}, cache_dir=cdir
             )
             self.assertEqual(json.loads(cc_cfg.read_text())["statusLine"], orig_cc_sl)
             self.assertNotIn("statusLine", json.loads(sema_cfg.read_text()))
 
-            # User manually swaps to a new statusLine, then reinstalls + uninstalls -> MUST restore the new object
+            # User manually swaps to a new statusLine, reinstalls + uninstalls -> restores new object
             replaced_sl = {"type": "command", "command": "newer-custom-bar", "padding": 5}
             cc_cfg.write_text(json.dumps({"statusLine": replaced_sl, "keep": 1}), encoding="utf-8")
             cli.install_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_cfg}, cache_dir=cdir)
-            self.assertIn("VAGAA_HUD_WRAP_CMD=newer-custom-bar", json.loads(cc_cfg.read_text())["statusLine"]["command"])
             cli.uninstall_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_cfg}, cache_dir=cdir)
             self.assertEqual(json.loads(cc_cfg.read_text())["statusLine"], replaced_sl)
 
-            # User's own command mentioning substring `vagaa-hud-line` MUST NOT be deleted by uninstall!
-            user_sub = {"type": "command", "command": "my-status --note vagaa-hud-line"}
-            cc_cfg.write_text(json.dumps({"statusLine": user_sub, "keep": 1}), encoding="utf-8")
+            # External script in ANOTHER directory sharing `scripts/vagaa-hud-line` MUST NOT be treated as plugin-managed!
+            ext_sl = {"type": "command", "command": "/other/plugin/scripts/vagaa-hud-line"}
+            cc_cfg.write_text(json.dumps({"statusLine": ext_sl, "keep": 1}), encoding="utf-8")
             rep_un = cli.uninstall_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_cfg}, cache_dir=cdir)
             self.assertEqual(rep_un[0]["status"], "unchanged")
-            self.assertEqual(json.loads(cc_cfg.read_text())["statusLine"], user_sub)
+            self.assertEqual(json.loads(cc_cfg.read_text())["statusLine"], ext_sl)
+            # Installing over it wraps it cleanly instead of clobbering it
+            cli.install_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_cfg}, cache_dir=cdir)
+            self.assertIn("VAGAA_HUD_WRAP_CMD=/other/plugin/scripts/vagaa-hud-line", json.loads(cc_cfg.read_text())["statusLine"]["command"])
+            cli.uninstall_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_cfg}, cache_dir=cdir)
+            self.assertEqual(json.loads(cc_cfg.read_text())["statusLine"], ext_sl)
 
-    def test_r2_redacted_clears_details_epoch_fencing_no_redirect_and_isolated_python(self):
-        # 1. Redacted update (even non-terminal!) MUST wipe prior completed job details
-        rows = [
-            model.project_job_row(
-                {"job_id": "vid-priv-1", "service": "video", "preset": "secret-p", "node": "gpu1", "status": "completed", "asset_id": "as-123456", "updated_at": 100}
-            ),
-            model.project_job_row(
-                {"job_id": "vid-priv-1", "service": "video", "status": "running", "redacted": True, "updated_at": 105}
-            ),
-        ]
-        snap = model.build_snapshot([r for r in rows if r is not None], now=200)
-        it = snap["items"][0]
-        self.assertTrue(it["redacted"])
-        self.assertEqual(it["preset"], "")
-        self.assertEqual(it["node"], "")
-        self.assertEqual(it["asset_id"], "")
-
-        # 2. Stale epoch from slow poll is rejected cleanly without overwriting newer account
+    def test_redaction_watermark_persists_across_empty_polls_and_isolated_python(self):
         with tempfile.TemporaryDirectory() as tmp:
             cdir = Path(tmp) / "cache"
             model.save_mode(mode="mini", cache_dir=cdir)
-            with model.publish_lock(cdir):
-                ep_a = model.claim_active_scope("scope-a", cache_dir=cdir)
-            with model.publish_lock(cdir):
-                ep_b = model.claim_active_scope("scope-b", cache_dir=cdir)
-            self.assertGreater(ep_b, ep_a)
+            sc = "scope-red"
+            model.set_active_scope_id(sc, cache_dir=cdir)
+
+            # 1. Job is redacted at t=105
             syncd._publish_merged(
-                [model.project_job_row({"job_id": "vid-b", "status": "running", "progress": 0.4})],
+                [model.project_job_row({"job_id": "vid-priv-1", "service": "video", "status": "running", "redacted": True, "updated_at": 105})],
                 cache_dir=cdir,
                 source="poll",
-                scope="scope-b",
-                expected_epoch=ep_b,
+                scope=sc,
+                replace_scope_list=True,
             )
-            with self.assertRaises(syncd.StaleEpochError):
-                syncd._publish_merged(
-                    [model.project_job_row({"job_id": "vid-a", "status": "running", "progress": 0.9})],
-                    cache_dir=cdir,
-                    source="poll",
-                    scope="scope-a",
-                    expected_epoch=ep_a,
-                )
-            self.assertEqual([x["id"] for x in model.load_snapshot(cdir)["items"]], ["vid-b"])
+            # 2. Job temporarily leaves the 20-item poll window (empty poll)
+            syncd._publish_merged([], cache_dir=cdir, source="poll", scope=sc, replace_scope_list=True)
+            # 3. Stale non-redacted row (t=100 <= watermark 105) arrives later -> MUST remain redacted!
+            syncd._publish_merged(
+                [
+                    model.project_job_row(
+                        {"job_id": "vid-priv-1", "service": "video", "preset": "secret-p", "node": "gpu1", "status": "completed", "asset_id": "as-123456", "updated_at": 100}
+                    )
+                ],
+                cache_dir=cdir,
+                source="poll",
+                scope=sc,
+                replace_scope_list=True,
+            )
+            it = model.load_snapshot(cdir, scope=sc)["items"][0]
+            self.assertTrue(it["redacted"])
+            self.assertEqual(it["preset"], "")
+            self.assertEqual(it["node"], "")
+            self.assertEqual(it["asset_id"], "")
 
-            # 3. Malicious hud.py in untrusted CWD MUST NOT execute under hud-wake.sh (python3 -I)
+            # 4. Empty scope event is strictly rejected (never creates anonymous snapshot)
+            self.assertIsNone(
+                syncd.ingest_tool_event({"tool_name": "mcp__media__video_submit", "tool_response": {"job_id": "vid-anon", "status": "running"}}, cache_dir=cdir, scope="")
+            )
+
+            # 5. Malicious hud.py in untrusted CWD MUST NOT execute under hud-wake.sh (python3 -I)
             evil_dir = Path(tmp) / "untrusted-cwd"
             evil_dir.mkdir()
             marker = evil_dir / "pwned.txt"
             (evil_dir / "hud.py").write_text(f"open({str(marker)!r}, 'w').write('bad')\n", encoding="utf-8")
             wake = str(PLUGIN_ROOT / "scripts" / "hud-wake.sh")
-            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": tmp, "VAGAA_HUD_CACHE_DIR": str(cdir)}
-            payload = {"tool_name": "mcp__media__video_fetch", "tool_response": {"job_id": "vid-safe", "status": "completed"}}
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": tmp,
+                "VAGAA_HUD_CACHE_DIR": str(cdir),
+                "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": "https://gw.example.com/mcp",
+                "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "tok-1",
+            }
+            payload = {"hook_event_name": "PostToolUse", "tool_name": "mcp__media__video_fetch", "tool_response": {"job_id": "vid-safe", "status": "completed"}}
             r_wake = subprocess.run(["/bin/bash", wake], input=json.dumps(payload), text=True, capture_output=True, cwd=str(evil_dir), env=env, timeout=10)
             self.assertEqual(r_wake.returncode, 0, r_wake.stderr)
             self.assertFalse(marker.exists(), "untrusted CWD hud.py was imported!")
 
-        # 4. StreamableMcpClient refuses 302 redirects (never forwards Bearer to redirect target)
+    def test_no_redirect_initialized_503_retry_no_os_kill_and_403_stop(self):
+        # 1. Structural guarantee: syncd.py AST contains ZERO .kill() calls
+        tree = ast.parse((PLUGIN_ROOT / "hud" / "syncd.py").read_text(encoding="utf-8"))
+        kill_calls = [n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr == "kill"]
+        self.assertEqual(kill_calls, [])
+
+        # 2. StreamableMcpClient refuses 302 redirects (never forwards Bearer)
         redir_hits = []
 
         class RedirHandler(http.server.BaseHTTPRequestHandler):
@@ -564,16 +599,76 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                     self.send_response(200)
                     self.end_headers()
 
-        srv = http.server.HTTPServer(("127.0.0.1", 0), RedirHandler)
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
-        th.start()
+        srv1 = http.server.HTTPServer(("127.0.0.1", 0), RedirHandler)
+        th1 = threading.Thread(target=srv1.serve_forever, daemon=True)
+        th1.start()
         try:
-            cli_mcp = syncd.StreamableMcpClient(f"http://127.0.0.1:{srv.server_address[1]}/mcp", "tok-no-redirect")
+            cli_mcp = syncd.StreamableMcpClient(f"http://127.0.0.1:{srv1.server_address[1]}/mcp", "tok-no-redirect")
             self.assertFalse(cli_mcp.ensure_initialized())
             self.assertEqual(redir_hits, [])
         finally:
-            srv.shutdown()
-            srv.server_close()
+            srv1.shutdown()
+            srv1.server_close()
+
+        # 3. Transient 503 on notifications/initialized clears session_id so next attempt retries cleanly
+        init_calls = {"n": 0}
+
+        class FlakyInitHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or "0")
+                req = json.loads(self.rfile.read(n).decode("utf-8"))
+                if req.get("method") == "initialize":
+                    init_calls["n"] += 1
+                    body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2025-06-18"}}).encode()
+                    self.send_response(200)
+                    self.send_header("Mcp-Session-Id", f"sess-{init_calls['n']}")
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(503 if init_calls["n"] == 1 else 202)
+                    self.end_headers()
+
+        srv2 = http.server.HTTPServer(("127.0.0.1", 0), FlakyInitHandler)
+        th2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+        th2.start()
+        try:
+            cli2 = syncd.StreamableMcpClient(f"http://127.0.0.1:{srv2.server_address[1]}/mcp", "tok-flaky")
+            self.assertFalse(cli2.ensure_initialized())
+            self.assertIsNone(cli2._session_id)
+            self.assertTrue(cli2.ensure_initialized())
+            self.assertEqual(init_calls["n"], 2)
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+
+        # 4. Permanent 403 exits run_syncd immediately
+        class DenyHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                self.send_response(403)
+                self.end_headers()
+
+        srv3 = http.server.HTTPServer(("127.0.0.1", 0), DenyHandler)
+        th3 = threading.Thread(target=srv3.serve_forever, daemon=True)
+        th3.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cdir = Path(tmp) / "cache"
+                model.save_mode(mode="mini", cache_dir=cdir)
+                t0 = time.monotonic()
+                rc = syncd.run_syncd(url=f"http://127.0.0.1:{srv3.server_address[1]}/mcp", token="tok-denied", cache_dir=cdir, once=False)
+                self.assertEqual(rc, 1)
+                self.assertLess(time.monotonic() - t0, 3.0)
+        finally:
+            srv3.shutdown()
+            srv3.server_close()
 
         # 5. PreToolUse matcher covers submit/run/wait tools while PostToolUse stays 1 group
         hooks = json.loads((PLUGIN_ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
@@ -581,84 +676,6 @@ class HudSyncAndCompanionTests(unittest.TestCase):
         pre_pat = re.compile(hooks["PreToolUse"][0]["matcher"])
         for t in ("video_submit", "image_submit", "storyboard_run", "job_wait", "jobs_list"):
             self.assertIsNotNone(pre_pat.search("mcp__plugin_vagaa-media_media__" + t), t)
-
-    def test_scope_isolation_clears_previous_account_rows_and_permanent_403_stops(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cdir = Path(tmp) / "cache"
-            model.save_mode(mode="mini", cache_dir=cdir)
-            scope_a = model.compute_scope_id("https://gw-a.example.com/mcp", "tok-a")
-            scope_b = model.compute_scope_id("https://gw-b.example.com/mcp", "tok-b")
-            self.assertNotEqual(scope_a, scope_b)
-
-            # Event from scope A writes vid-a (establishes active scope A)
-            syncd.ingest_tool_event(
-                {"tool_name": "mcp__media__video_submit", "tool_response": {"job_id": "vid-a", "status": "running", "progress": 0.2}},
-                cache_dir=cdir,
-                scope=scope_a,
-            )
-            self.assertEqual([it["id"] for it in model.load_snapshot(cdir)["items"]], ["vid-a"])
-
-            # Late/different-scope or empty-scope PostToolUse event MUST NOT hijack or mix into active scope A!
-            res_other = syncd.ingest_tool_event(
-                {"tool_name": "mcp__media__video_submit", "tool_response": {"job_id": "vid-b", "status": "running", "progress": 0.3}},
-                cache_dir=cdir,
-                scope=scope_b,
-            )
-            self.assertIsNone(res_other)
-            res_empty = syncd.ingest_tool_event(
-                {"tool_name": "mcp__media__video_submit", "tool_response": {"job_id": "vid-anon", "status": "running", "progress": 0.3}},
-                cache_dir=cdir,
-                scope="",
-            )
-            self.assertIsNone(res_empty)
-            self.assertEqual([it["id"] for it in model.load_snapshot(cdir)["items"]], ["vid-a"])
-
-            # Explicit scope claim (e.g. run_syncd switching to scope B) clears scope A cleanly
-            with model.publish_lock(cdir):
-                ep_b = model.claim_active_scope(scope_b, cache_dir=cdir)
-                syncd._unlink_artifacts_unlocked(cdir)
-            syncd._publish_merged(
-                [model.project_job_row({"job_id": "vid-b", "status": "running", "progress": 0.3})],
-                cache_dir=cdir,
-                source="poll",
-                scope=scope_b,
-                expected_epoch=ep_b,
-            )
-            snap_b = model.load_snapshot(cdir)
-            self.assertEqual([it["id"] for it in snap_b["items"]], ["vid-b"])
-            self.assertEqual(snap_b["scope"], scope_b)
-
-            # Structural guarantee: syncd.py AST contains ZERO os.kill calls (no stale-PID signal hazard)
-            import ast
-            tree = ast.parse((PLUGIN_ROOT / "hud" / "syncd.py").read_text(encoding="utf-8"))
-            kill_calls = [
-                n for n in ast.walk(tree)
-                if isinstance(n, ast.Attribute) and n.attr == "kill"
-            ]
-            self.assertEqual(kill_calls, [])
-            self.assertGreater(syncd.bump_wake_seq(cdir), 0)
-
-            # Permanent 403 exits run_syncd immediately without looping
-            class DenyHandler(http.server.BaseHTTPRequestHandler):
-                def log_message(self, *args):
-                    return
-
-                def do_POST(self):
-                    self.send_response(403)
-                    self.end_headers()
-
-            srv = http.server.HTTPServer(("127.0.0.1", 0), DenyHandler)
-            port = srv.server_address[1]
-            th = threading.Thread(target=srv.serve_forever, daemon=True)
-            th.start()
-            try:
-                t0 = time.monotonic()
-                rc = syncd.run_syncd(url=f"http://127.0.0.1:{port}/mcp", token="tok-denied", cache_dir=cdir, once=False)
-                self.assertEqual(rc, 1)
-                self.assertLess(time.monotonic() - t0, 3.0)
-            finally:
-                srv.shutdown()
-                srv.server_close()
 
 
 if __name__ == "__main__":

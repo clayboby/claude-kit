@@ -1,8 +1,12 @@
-"""Pure state projection, strict allowlist, explicit progress math, and atomic cache I/O.
+"""Pure state projection, strict allowlist, explicit progress math, and per-scope atomic cache I/O.
 
-Zero external dependencies (Python 3 stdlib only). Never persists prompts, tokens,
-or signed presigned URLs. Cache directory is enforced 0700 and files 0600 with
-O_NOFOLLOW + fstat uid/type verification.
+Structural invariants:
+- Per-scope directory isolation (`<cache>/scopes/<scope_id>/`): each gateway/account
+  owns its own lock, snapshot, redaction watermark, and pre-rendered ANSI files.
+- Redaction watermark (`redacted-floor.json`) persists max redacted timestamp per
+  job_id independently of display/pagination caps.
+- O_NOFOLLOW + fstat uid/type verification on every lock and file read.
+- Zero external dependencies (Python 3 stdlib only); zero prompts/tokens on disk.
 """
 from __future__ import annotations
 
@@ -47,6 +51,7 @@ FAILED_STATUSES = frozenset({"failed", "lost", "cancelled", "canceled", "error"}
 MAX_ITEMS = 12
 MAX_SHOTS = 8
 MAX_SNAPSHOT_BYTES = 64 * 1024
+MAX_FLOOR_ENTRIES = 512
 STALE_AFTER_S = 15.0
 EXPIRE_AFTER_S = 60.0
 
@@ -54,6 +59,7 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _SPACE_RE = re.compile(r"\s+")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,80}\Z")
+_SAFE_SCOPE_RE = re.compile(r"^[a-z0-9_-]{1,24}\Z")
 _SENSITIVE_URL_RE = re.compile(r"https?://\S+", re.I)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
@@ -68,6 +74,13 @@ def default_cache_dir() -> Path:
     return Path.home() / ".cache" / "vagaa-media"
 
 
+def validate_scope_id(scope: Any) -> str:
+    if not isinstance(scope, str):
+        return ""
+    s = scope.strip().lower()
+    return s if _SAFE_SCOPE_RE.match(s) else ""
+
+
 def compute_scope_id(url: str, token: str = "") -> str:
     """Compute a non-secret 12-hex scope identifier isolating gateways and accounts."""
     origin = ""
@@ -78,6 +91,8 @@ def compute_scope_id(url: str, token: str = "") -> str:
             origin = f"{p.scheme.lower()}://{p.hostname.lower()}:{port}"
     except ValueError:
         origin = ""
+    if not origin:
+        return ""
     tok_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16] if token else "anon"
     return hashlib.sha256(f"{origin}|{tok_digest}".encode("utf-8")).hexdigest()[:12]
 
@@ -87,7 +102,6 @@ def ensure_secure_dir(path: Path) -> Path:
     resolved = path.expanduser()
     if resolved.is_symlink():
         raise ValueError(f"Refusing symlink cache path: {resolved}")
-    # Also refuse if immediate parent is a symlink owned by another user
     if resolved.parent.exists() and resolved.parent.is_symlink():
         pst = os.lstat(resolved.parent)
         if pst.st_uid != os.getuid():
@@ -100,6 +114,19 @@ def ensure_secure_dir(path: Path) -> Path:
         raise ValueError(f"Cache directory not owned by current user: {resolved}")
     os.chmod(resolved, 0o700)
     return resolved
+
+
+def scope_dir(cache_dir: Path | None, scope: str, *, create: bool = True) -> Path:
+    """Return isolated `<cache>/scopes/<scope>` directory (strictly validated scope name)."""
+    sc = validate_scope_id(scope)
+    if not sc:
+        raise ValueError(f"Invalid scope id: {scope!r}")
+    root = ensure_secure_dir(cache_dir or default_cache_dir()) if create else (cache_dir or default_cache_dir())
+    scopes_root = root / "scopes"
+    if create:
+        ensure_secure_dir(scopes_root)
+        return ensure_secure_dir(scopes_root / sc)
+    return scopes_root / sc
 
 
 def open_lock_fd(path: Path) -> int:
@@ -118,9 +145,9 @@ def open_lock_fd(path: Path) -> int:
 
 
 @contextmanager
-def publish_lock(cache_dir: Path | None = None) -> Iterator[Path]:
-    """Serialize snapshot/artifact read-merge-write across events, syncd, cli, and companion."""
-    cdir = ensure_secure_dir(cache_dir or default_cache_dir())
+def publish_lock(target_dir: Path | None = None) -> Iterator[Path]:
+    """Serialize snapshot/artifact read-merge-write within `target_dir`."""
+    cdir = ensure_secure_dir(target_dir or default_cache_dir())
     fd = open_lock_fd(cdir / "publish.lock")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -188,7 +215,6 @@ def read_regular_file(path: Path, max_bytes: int = MAX_SNAPSHOT_BYTES) -> str | 
 
 
 def sanitize_text(val: Any, max_len: int = 48) -> str:
-    """Strip ANSI escapes, control characters, and collapse whitespace."""
     if not isinstance(val, str):
         return ""
     s = _ANSI_RE.sub("", val)
@@ -200,7 +226,6 @@ def sanitize_text(val: Any, max_len: int = 48) -> str:
 
 
 def sanitize_error(val: Any, max_len: int = 60) -> str:
-    """Sanitize a short error hint without leaking URLs or raw secrets."""
     s = sanitize_text(val, max_len=max_len * 2)
     if not s:
         return ""
@@ -220,7 +245,6 @@ def sanitize_id(val: Any) -> str:
 
 
 def short_id(raw_id: str, service: str = "") -> str:
-    """Compact human-readable tag like V12 / SB04 / IMG8f."""
     s = sanitize_id(raw_id)
     if not s:
         return "—"
@@ -249,12 +273,7 @@ def normalize_progress(
     unit: str = "fraction",
     total: Any = None,
 ) -> int | None:
-    """Explicitly convert progress to integer [0..100] or None (indeterminate).
-
-    Validates finiteness of numerator, denominator, and computed percentage.
-    NEVER guesses unit from `value <= 1`: callers MUST specify `unit` in
-    {"fraction", "percent", "ratio", "unknown"}.
-    """
+    """Explicitly convert progress to integer [0..100] or None (indeterminate)."""
     if value is None or isinstance(value, bool):
         return None
     try:
@@ -329,8 +348,27 @@ def normalize_private(raw: Any) -> bool:
     return False
 
 
+def redacted_row(jid: str, service: str, status: str, updated_ts: float) -> dict[str, Any]:
+    return {
+        "id": jid,
+        "short_id": short_id(jid, service),
+        "service": service,
+        "preset": "",
+        "status": status,
+        "progress": None,
+        "eta_s": None,
+        "private": True,
+        "redacted": True,
+        "node": "",
+        "asset_id": "",
+        "has_artifact": False,
+        "error_short": "",
+        "updated_at": updated_ts,
+        "shots": [],
+    }
+
+
 def project_job_row(raw: dict[str, Any], *, progress_unit: str = "fraction") -> dict[str, Any] | None:
-    """Project a media-mcp job dict into a safe allowlisted HUD row."""
     if not isinstance(raw, dict):
         return None
     jid = sanitize_id(raw.get("job_id") or raw.get("run_id") or raw.get("id"))
@@ -349,27 +387,9 @@ def project_job_row(raw: dict[str, Any], *, progress_unit: str = "fraction") -> 
     except (TypeError, ValueError):
         updated_ts = 0.0
 
-    # Conservative privacy boundary: redacted rows never carry preset/node/asset/error detail.
     if redacted:
-        return {
-            "id": jid,
-            "short_id": short_id(jid, service),
-            "service": service,
-            "preset": "",
-            "status": status,
-            "progress": None,
-            "eta_s": None,
-            "private": True,
-            "redacted": True,
-            "node": "",
-            "asset_id": "",
-            "has_artifact": False,
-            "error_short": "",
-            "updated_at": updated_ts,
-            "shots": [],
-        }
+        return redacted_row(jid, service, status, updated_ts)
 
-    # Progress handling: storyboard dict vs scalar fraction/percent
     raw_prog = raw.get("progress")
     shots_done = None
     shots_total = None
@@ -444,6 +464,62 @@ def project_job_row(raw: dict[str, Any], *, progress_unit: str = "fraction") -> 
     return item
 
 
+def load_redacted_floor(sdir: Path) -> dict[str, float]:
+    """Read per-scope monotonic redaction timestamp watermarks `{job_id: max_ts}`."""
+    raw = read_regular_file(sdir / "redacted-floor.json", max_bytes=MAX_SNAPSHOT_BYTES)
+    if not raw:
+        return {}
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    out: dict[str, float] = {}
+    for k, v in doc.items():
+        sk = sanitize_id(k)
+        if sk and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+            out[sk] = float(v)
+    return out
+
+
+def save_redacted_floor(sdir: Path, floor: dict[str, float]) -> None:
+    if len(floor) > MAX_FLOOR_ENTRIES:
+        # Keep the newest MAX_FLOOR_ENTRIES watermarks
+        ordered = sorted(floor.items(), key=lambda kv: kv[1], reverse=True)[:MAX_FLOOR_ENTRIES]
+        floor = dict(ordered)
+    atomic_write_text(
+        sdir / "redacted-floor.json",
+        json.dumps(floor, ensure_ascii=False, separators=(",", ":")) + "\n",
+        mode=0o600,
+    )
+
+
+def apply_redacted_floor(rows: list[dict[str, Any]], floor: dict[str, float]) -> tuple[list[dict[str, Any]], dict[str, float]]:
+    """Update monotonic redaction watermarks and strip any non-redacted row <= watermark."""
+    updated_floor = dict(floor)
+    for r in rows:
+        rid = r.get("id")
+        if rid and r.get("redacted") is True:
+            ts = float(r.get("updated_at") or 0.0)
+            prev_ts = updated_floor.get(rid, -1.0)
+            updated_floor[rid] = max(prev_ts, ts)
+
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        rid = r.get("id")
+        if not rid:
+            continue
+        if rid in updated_floor:
+            ts = float(r.get("updated_at") or 0.0)
+            wm = updated_floor[rid]
+            if r.get("redacted") is True or ts <= wm:
+                out.append(redacted_row(rid, r.get("service", "media"), r.get("status", "unknown"), max(ts, wm)))
+                continue
+        out.append(r)
+    return (out, updated_floor)
+
+
 def build_snapshot(
     rows: list[dict[str, Any]],
     *,
@@ -455,19 +531,21 @@ def build_snapshot(
     stale_after_s: float = STALE_AFTER_S,
     expire_after_s: float = EXPIRE_AFTER_S,
     gateway_ok: bool = True,
+    redacted_floor: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-    """Deduplicate, preserve terminal states against stale polls, sort by urgency, cap & count."""
+    """Deduplicate, enforce monotonic redaction watermarks & terminal stickiness, sort & count."""
     ts = time.time() if now is None else float(now)
+    enforced_rows, _ = apply_redacted_floor(rows, redacted_floor or {})
 
     owned_shot_jobs: set[str] = set()
-    for r in rows:
+    for r in enforced_rows:
         for sh in r.get("shots") or []:
             sj = sh.get("job_id")
             if sj:
                 owned_shot_jobs.add(sj)
 
     by_id: dict[str, dict[str, Any]] = {}
-    for r in rows:
+    for r in enforced_rows:
         rid = r.get("id")
         if not rid:
             continue
@@ -477,20 +555,23 @@ def build_snapshot(
         if prev is None:
             by_id[rid] = r
         else:
-            # 1. Redaction ALWAYS takes precedence over terminal stickiness & detail merge
             if r.get("redacted") is True:
-                by_id[rid] = r
+                by_id[rid] = redacted_row(
+                    rid,
+                    r.get("service", prev.get("service", "media")),
+                    r.get("status", prev.get("status", "unknown")),
+                    max(float(prev.get("updated_at") or 0.0), float(r.get("updated_at") or 0.0)),
+                )
                 continue
             if prev.get("redacted") is True:
-                if r.get("updated_at", 0) > prev.get("updated_at", 0) and r.get("redacted") is False:
+                if float(r.get("updated_at") or 0.0) > float(prev.get("updated_at") or 0.0):
                     by_id[rid] = r
                 continue
-            # 2. Terminal states cannot be regressed by older non-terminal polls
             prev_term = prev["status"] in DONE_STATUSES or prev["status"] in FAILED_STATUSES
             cur_term = r["status"] in DONE_STATUSES or r["status"] in FAILED_STATUSES
             if prev_term and not cur_term:
                 continue
-            if cur_term or r.get("updated_at", 0) >= prev.get("updated_at", 0):
+            if cur_term or float(r.get("updated_at") or 0.0) >= float(prev.get("updated_at") or 0.0):
                 merged = dict(prev)
                 merged.update({k: v for k, v in r.items() if v not in ("", None, []) or k in ("status", "private", "redacted")})
                 if r.get("shots"):
@@ -528,7 +609,7 @@ def build_snapshot(
 
     return {
         "schema_version": SCHEMA_VERSION,
-        "scope": sanitize_id(scope),
+        "scope": validate_scope_id(scope),
         "generation": int(generation),
         "seq": int(seq),
         "source": sanitize_text(source, 24) or "poll",
@@ -543,7 +624,6 @@ def build_snapshot(
 
 
 def load_mode(cache_dir: Path | None = None) -> dict[str, Any]:
-    """Read persisted HUD mode & Auto-Reveal setting (defaults: mini + auto_reveal=True)."""
     cdir = cache_dir or default_cache_dir()
     raw = read_regular_file(cdir / "hud-mode.env", max_bytes=1024)
     mode = "mini"
@@ -573,7 +653,6 @@ def save_mode(
     theme: str | None = None,
     cache_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Atomically save POSIX-sourceable hud-mode.env (0600)."""
     cdir = cache_dir or default_cache_dir()
     cur = load_mode(cdir)
     if mode is not None:
@@ -598,40 +677,29 @@ def save_mode(
     return cur
 
 
-def load_active_scope(cache_dir: Path | None = None) -> tuple[str, int]:
-    """Read `(scope, epoch)` fencing state inside cache_dir."""
+def load_active_scope_id(cache_dir: Path | None = None) -> str:
     cdir = cache_dir or default_cache_dir()
-    raw = read_regular_file(cdir / "active-scope.json", max_bytes=2048)
-    if not raw:
-        return ("", 0)
-    try:
-        doc = json.loads(raw)
-    except ValueError:
-        return ("", 0)
-    if not isinstance(doc, dict):
-        return ("", 0)
-    sc = sanitize_id(doc.get("scope"))
-    ep = doc.get("epoch")
-    return (sc, int(ep) if isinstance(ep, int) and not isinstance(ep, bool) and ep >= 0 else 0)
+    raw = read_regular_file(cdir / "active-scope", max_bytes=64)
+    return validate_scope_id(raw) if raw else ""
 
 
-def claim_active_scope(scope: str, *, cache_dir: Path) -> int:
-    """Register or advance active scope epoch (caller MUST hold publish_lock)."""
-    cur_scope, cur_epoch = load_active_scope(cache_dir)
-    if cur_scope == scope and cur_epoch > 0:
-        return cur_epoch
-    new_epoch = cur_epoch + 1
-    atomic_write_text(
-        cache_dir / "active-scope.json",
-        json.dumps({"scope": sanitize_id(scope), "epoch": new_epoch}, separators=(",", ":")) + "\n",
-        mode=0o600,
-    )
-    return new_epoch
+def set_active_scope_id(scope: str, *, cache_dir: Path | None = None) -> str:
+    sc = validate_scope_id(scope)
+    if not sc:
+        raise ValueError(f"Invalid scope id: {scope!r}")
+    cdir = ensure_secure_dir(cache_dir or default_cache_dir())
+    scope_dir(cdir, sc, create=True)
+    atomic_write_text(cdir / "active-scope", f"{sc}\n", mode=0o600)
+    return sc
 
 
-def load_snapshot(cache_dir: Path | None = None) -> dict[str, Any] | None:
+def load_snapshot(cache_dir: Path | None = None, *, scope: str | None = None) -> dict[str, Any] | None:
     cdir = cache_dir or default_cache_dir()
-    raw = read_regular_file(cdir / "hud-snapshot.json", max_bytes=MAX_SNAPSHOT_BYTES)
+    sc = validate_scope_id(scope) if scope is not None else load_active_scope_id(cdir)
+    if not sc:
+        return None
+    sdir = scope_dir(cdir, sc, create=False)
+    raw = read_regular_file(sdir / "hud-snapshot.json", max_bytes=MAX_SNAPSHOT_BYTES)
     if not raw:
         return None
     try:
@@ -644,7 +712,6 @@ def load_snapshot(cache_dir: Path | None = None) -> dict[str, Any] | None:
 
 
 def demo_snapshot(now: float | None = None) -> dict[str, Any]:
-    """Synthetic offline demo snapshot exercising multi-job + 4-shot storyboard + private."""
     ts = time.time() if now is None else float(now)
     rows = [
         project_job_row(

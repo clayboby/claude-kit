@@ -1,17 +1,15 @@
-"""Single-writer flock MCP session syncer & PostToolUse instant event ingester.
+"""Per-scope flock MCP session syncer & PostToolUse instant event ingester.
 
-Structural security & correctness invariants:
-- ZERO `os.kill` on cached PIDs: wakeups use a monotonic `wake.seq` file and
-  scope handovers use `active-scope.json` epoch bumping (checked every 0.4s),
-  making stale-PID signal accidents structurally impossible.
-- Credentials (`url`, `token`) are read ONCE from stdin JSON into memory and
-  NEVER persisted to disk, NEVER passed in argv, NEVER re-exported.
-- Credentialed MCP HTTP requests disable automatic 3xx redirects so Bearer and
-  Mcp-Session-Id headers can NEVER be forwarded to another origin.
-- `notifications/initialized` HTTP 401/403 is handled identically to `initialize`.
-- Late or unscoped PostToolUse events can NEVER overwrite or steal ownership from
-  a different active scope (`active-scope.json`).
-- Redacted rows are preserved across full polls until a strictly newer non-redacted row arrives.
+Structural guarantees (zero cross-scope contention or races):
+- Each gateway/account lives in its own isolated directory `<cache>/scopes/<scope_id>/`
+  with its own `syncd.lock`, `publish.lock`, `wake.seq`, `redacted-floor.json`, and
+  rendered artifacts. Scope A can NEVER block, overwrite, or mix with Scope B!
+- ZERO `os.kill` on cached PIDs: wakeups use `scopes/<scope>/wake.seq`.
+- PostToolUse events write ONLY inside their own `scopes/<scope>/` (never change
+  `active-scope`, and empty/unscoped events are strictly rejected).
+- Only explicit session start / foreground tool start / manual sync sets `active-scope`.
+- Credentialed HTTP requests disable 3xx redirects; `notifications/initialized` MUST
+  return 2xx (401/403 raise `PermanentAuthError`; transient non-2xx clears session ID).
 """
 from __future__ import annotations
 
@@ -44,10 +42,6 @@ class PermanentAuthError(RuntimeError):
         super().__init__(message)
         self.status_code = status_code
         self.is_token_invalid = is_token_invalid
-
-
-class StaleEpochError(RuntimeError):
-    """Raised when another scope/session took ownership while a poll was in flight."""
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -215,10 +209,13 @@ class StreamableMcpClient:
             }
         )
         if code == 401:
+            self._session_id = None
             raise PermanentAuthError("MCP initialize unauthorized (HTTP 401)", status_code=401, is_token_invalid=True)
         if code == 403:
+            self._session_id = None
             raise PermanentAuthError("MCP initialize forbidden (HTTP 403)", status_code=403, is_token_invalid=False)
         if code < 200 or code >= 300 or not isinstance(doc, dict) or "error" in doc:
+            self._session_id = None
             return False
         ncode, _ = self._post({"jsonrpc": "2.0", "method": "notifications/initialized"}, expect_response=False)
         if ncode == 401:
@@ -227,6 +224,9 @@ class StreamableMcpClient:
         if ncode == 403:
             self._session_id = None
             raise PermanentAuthError("MCP notifications/initialized forbidden (HTTP 403)", status_code=403, is_token_invalid=False)
+        if ncode < 200 or ncode >= 300:
+            self._session_id = None
+            return False
         return True
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
@@ -286,16 +286,8 @@ def _extract_rows_from_doc(doc: dict[str, Any], *, default_service: str = "", pr
     return rows
 
 
-def _unlink_artifacts_unlocked(cdir: Path) -> None:
-    for fname in ("hud-snapshot.json", "statusline-mini.ansi", "statusline-ribbon.ansi", "statusline-stale.ansi", "modui-bundle.json"):
-        try:
-            os.unlink(cdir / fname)
-        except OSError:
-            pass
-
-
-def _read_wake_seq(cdir: Path) -> int:
-    raw = model.read_regular_file(cdir / "wake.seq", max_bytes=64)
+def _read_wake_seq(sdir: Path) -> int:
+    raw = model.read_regular_file(sdir / "wake.seq", max_bytes=64)
     if not raw:
         return 0
     try:
@@ -304,11 +296,15 @@ def _read_wake_seq(cdir: Path) -> int:
         return 0
 
 
-def bump_wake_seq(cache_dir: Path) -> int:
-    """Signal running syncd safely via atomic counter file (ZERO os.kill / stale PID risk)."""
-    with model.publish_lock(cache_dir) as cdir:
-        nxt = _read_wake_seq(cdir) + 1
-        model.atomic_write_text(cdir / "wake.seq", f"{nxt}\n", mode=0o600)
+def bump_wake_seq(cache_dir: Path, scope: str) -> int:
+    """Signal running syncd for `scope` via its own atomic counter file (ZERO os.kill)."""
+    sc = model.validate_scope_id(scope)
+    if not sc:
+        return 0
+    sdir = model.scope_dir(cache_dir, sc, create=True)
+    with model.publish_lock(sdir):
+        nxt = _read_wake_seq(sdir) + 1
+        model.atomic_write_text(sdir / "wake.seq", f"{nxt}\n", mode=0o600)
         return nxt
 
 
@@ -318,38 +314,21 @@ def _publish_merged(
     cache_dir: Path,
     source: str,
     scope: str,
-    expected_epoch: int | None = None,
-    allow_claim_scope: bool = False,
     replace_scope_list: bool = False,
     gateway_ok: bool = True,
 ) -> dict[str, Any] | None:
-    """Single transactional read-merge-render-publish fenced by (scope, epoch) inside publish_lock."""
-    with model.publish_lock(cache_dir) as cdir:
-        cur_scope, cur_epoch = model.load_active_scope(cdir)
-        if expected_epoch is not None:
-            if cur_epoch != expected_epoch or (scope and cur_scope != scope):
-                raise StaleEpochError(f"stale epoch {expected_epoch} vs active ({cur_scope}, {cur_epoch})")
-        else:
-            # Event path: NEVER steal ownership from a different active scope, and NEVER
-            # merge an unscoped event when an active scope is already established.
-            if cur_scope:
-                if not scope or scope != cur_scope:
-                    if not allow_claim_scope or not scope:
-                        return None
-                    cur_epoch = model.claim_active_scope(scope, cache_dir=cdir)
-                    _unlink_artifacts_unlocked(cdir)
-                    cur_scope = scope
-            elif scope:
-                cur_epoch = model.claim_active_scope(scope, cache_dir=cdir)
-                cur_scope = scope
-
-        prev = model.load_snapshot(cdir)
-        same_scope = bool(prev) and (not cur_scope or not prev.get("scope") or prev.get("scope") == cur_scope)
+    """Transactional read-merge-render-publish isolated strictly inside `scopes/<scope>/`."""
+    sc = model.validate_scope_id(scope)
+    if not sc:
+        return None
+    sdir = model.scope_dir(cache_dir, sc, create=True)
+    with model.publish_lock(sdir):
+        floor = model.load_redacted_floor(sdir)
+        prev = model.load_snapshot(cache_dir, scope=sc)
         combined: list[dict[str, Any]] = []
-        if same_scope and prev:
+        if prev and prev.get("scope") == sc:
             prev_items = [it for it in (prev.get("items") or []) if isinstance(it, dict)]
             if replace_scope_list:
-                # Preserve sticky terminal records AND redacted constraints for IDs present in new_rows
                 new_ids = {r.get("id") for r in new_rows if r.get("id")}
                 for it in prev_items:
                     if it.get("id") in new_ids and (
@@ -361,17 +340,20 @@ def _publish_merged(
             else:
                 combined.extend(prev_items)
         combined.extend(new_rows)
-        gen = max(1, cur_epoch) if cur_epoch > 0 else int((prev or {}).get("generation", 1))
-        seq = int((prev or {}).get("seq", 0)) + 1 if same_scope else 1
+        enforced_rows, new_floor = model.apply_redacted_floor(combined, floor)
+        if new_floor != floor:
+            model.save_redacted_floor(sdir, new_floor)
+        seq = int((prev or {}).get("seq", 0)) + 1
         snap = model.build_snapshot(
-            combined,
+            enforced_rows,
             source=source,
-            scope=cur_scope or scope,
-            generation=gen,
+            scope=sc,
+            generation=1,
             seq=seq,
             gateway_ok=gateway_ok,
+            redacted_floor=new_floor,
         )
-        render.write_rendered_artifacts(snap, cache_dir=cdir)
+        render.write_rendered_artifacts(snap, cache_dir=cache_dir, scope=sc)
         return snap
 
 
@@ -381,8 +363,9 @@ def ingest_tool_event(
     cache_dir: Path | None = None,
     scope: str = "",
 ) -> dict[str, Any] | None:
-    """Merge a PostToolUse event into the active scope snapshot (<30 ms, zero network, zero os.kill)."""
-    if not isinstance(payload, dict):
+    """Merge a PostToolUse event ONLY into its own scope directory (never switches active-scope, rejects empty scope)."""
+    sc = model.validate_scope_id(scope)
+    if not sc or not isinstance(payload, dict):
         return None
     tool_name = str(payload.get("tool_name") or "")
     short = tool_name.split("__")[-1] if "__" in tool_name else tool_name
@@ -410,12 +393,11 @@ def ingest_tool_event(
         new_rows,
         cache_dir=cdir,
         source=f"event:{short[:18]}",
-        scope=scope,
-        allow_claim_scope=False,
+        scope=sc,
         replace_scope_list=is_full_list,
     )
     if snap is not None:
-        bump_wake_seq(cdir)
+        bump_wake_seq(cdir, sc)
     return snap
 
 
@@ -424,11 +406,10 @@ def poll_once(
     *,
     cache_dir: Path,
     scope: str,
-    expected_epoch: int,
     allow_storyboard: bool = True,
     tracked_storyboards: set[str] | None = None,
 ) -> tuple[bool, dict[str, Any] | None, bool]:
-    """Run one read-only jobs_list (+ active storyboard_status) poll; returns `(ok, snap, allow_storyboard)`."""
+    """Run one read-only jobs_list (+ active storyboard_status) poll for `scope`."""
     res = client.call_tool("jobs_list", {"limit": 20})
     if res is None:
         return (False, None, allow_storyboard)
@@ -437,8 +418,8 @@ def poll_once(
     sb_allowed = allow_storyboard
     if sb_allowed:
         sb_ids: set[str] = set(tracked_storyboards or ())
-        prev = model.load_snapshot(cache_dir)
-        if prev and (not scope or prev.get("scope") == scope):
+        prev = model.load_snapshot(cache_dir, scope=scope)
+        if prev and prev.get("scope") == scope:
             for it in prev.get("items") or []:
                 if it.get("service") == "storyboard" and it.get("status") in model.ACTIVE_STATUSES:
                     sb_ids.add(it["id"])
@@ -462,7 +443,6 @@ def poll_once(
         cache_dir=cache_dir,
         source="poll",
         scope=scope,
-        expected_epoch=expected_epoch,
         replace_scope_list=True,
         gateway_ok=True,
     )
@@ -476,40 +456,24 @@ def run_syncd(
     cache_dir: Path | None = None,
     idle_exit_s: float = DEFAULT_IDLE_EXIT_S,
     once: bool = False,
+    activate: bool = True,
 ) -> int:
-    """Acquire per-cache flock with epoch-fenced scope isolation (ZERO os.kill)."""
+    """Acquire THIS scope's own flock (zero cross-scope lock contention!) and poll cleanly."""
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
     scope = model.compute_scope_id(url, token)
+    if not scope:
+        return 2
+    sdir = model.scope_dir(cdir, scope, create=True)
+    if activate:
+        model.set_active_scope_id(scope, cache_dir=cdir)
 
-    # Atomically claim active scope & advance epoch immediately; any running old-scope
-    # syncd observes the epoch bump within <=0.4s and releases the lock on its own!
-    with model.publish_lock(cdir):
-        prev_scope, _ = model.load_active_scope(cdir)
-        my_epoch = model.claim_active_scope(scope, cache_dir=cdir)
-        if prev_scope and prev_scope != scope:
-            _unlink_artifacts_unlocked(cdir)
-
-    lock_fd = model.open_lock_fd(cdir / "syncd.lock")
+    lock_fd = model.open_lock_fd(sdir / "syncd.lock")
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        if prev_scope == scope:
-            os.close(lock_fd)
-            bump_wake_seq(cdir)
-            return 0
-        # Different scope claimed epoch above: wait politely for previous syncd to observe epoch and exit
-        acquired = False
-        for _ in range(40):
-            time.sleep(0.15)
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-                break
-            except BlockingIOError:
-                continue
-        if not acquired:
-            os.close(lock_fd)
-            return 0
+        os.close(lock_fd)
+        bump_wake_seq(cdir, scope)
+        return 0
 
     stop_flag = {"stop": False}
 
@@ -526,27 +490,24 @@ def run_syncd(
 
     try:
         while not stop_flag["stop"]:
-            cur_scope, cur_epoch = model.load_active_scope(cdir)
-            if cur_epoch != my_epoch or cur_scope != scope:
+            # If user explicitly switched to another scope, gracefully retire this background syncer
+            active_sc = model.load_active_scope_id(cdir)
+            if not once and active_sc and active_sc != scope:
                 break
             mcfg = model.load_mode(cdir)
             if mcfg.get("mode") == "off" and not once:
                 break
 
-            # Capture wake_seq BEFORE polling so a wake arriving DURING poll_once is NEVER lost!
-            wake_before = _read_wake_seq(cdir)
+            wake_before = _read_wake_seq(sdir)
             try:
                 ok, snap, allow_storyboard = poll_once(
                     client,
                     cache_dir=cdir,
                     scope=scope,
-                    expected_epoch=my_epoch,
                     allow_storyboard=allow_storyboard,
                 )
             except PermanentAuthError:
                 return 1
-            except StaleEpochError:
-                return 0
 
             if once:
                 return 0 if ok else 1
@@ -568,10 +529,10 @@ def run_syncd(
 
             deadline = time.monotonic() + sleep_s
             while time.monotonic() < deadline and not stop_flag["stop"]:
-                if _read_wake_seq(cdir) != wake_before:
+                if _read_wake_seq(sdir) != wake_before:
                     break
-                cur_scope, cur_epoch = model.load_active_scope(cdir)
-                if cur_epoch != my_epoch or cur_scope != scope:
+                cur_active = model.load_active_scope_id(cdir)
+                if cur_active and cur_active != scope:
                     stop_flag["stop"] = True
                     break
                 time.sleep(min(0.4, max(0.05, deadline - time.monotonic())))
@@ -585,7 +546,7 @@ def run_syncd(
 
 
 def main_from_stdin() -> int:
-    """Entry point reading JSON config `{url, token, idle_exit_s?, once?}` from stdin."""
+    """Entry point reading JSON config `{url, token, idle_exit_s?, once?, activate?}` from stdin."""
     raw = sys.stdin.read(65536)
     try:
         cfg = json.loads(raw) if raw.strip() else {}
@@ -608,6 +569,7 @@ def main_from_stdin() -> int:
         cache_dir=cache_dir,
         idle_exit_s=idle_exit_s,
         once=bool(cfg.get("once", False)),
+        activate=bool(cfg.get("activate", True)),
     )
 
 
