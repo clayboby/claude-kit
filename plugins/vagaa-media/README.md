@@ -12,7 +12,7 @@ include facts from their verified deployment; the token is `sensitive`, so Claud
 
 | | |
 |---|---|
-| Plugin version | **0.5.0** |
+| Plugin version | **0.5.1** |
 | Verified with Claude Code | **2.1.212** (`userConfig`, exec-form hooks, skill loading and production MCP calls with hyphen-preserving tool names; minimum supported version not established) |
 | Verified against | 以 [`skills/EXPORTED-FROM`](skills/EXPORTED-FROM) 为准（各技能 front matter 的 `verified_against` 随导出同步） |
 | Platforms | **macOS, Linux.** Windows only through WSL or Git Bash — the hooks are bash scripts |
@@ -92,6 +92,13 @@ reach it. The transcript keeps the **stable** library record URL, which still re
 ## Connection troubleshooting
 
 The session-start probe uses `curl`; MCP connections use Claude Code's runtime. A successful probe does not prove that the runtime can use the same network route. Check `/mcp` and make a real `presets_list` call. If your network uses an HTTP proxy, configure `HTTPS_PROXY` and `HTTP_PROXY` in the launch environment or `settings.json` → `env`, as described in [Claude Code network configuration](https://code.claude.com/docs/en/corporate-proxy). Keep TLS verification enabled and use the original gateway URL.
+
+### Using custom or local LLM models
+
+When pointing Claude Code or `sema` at a custom / self-hosted model ID (whose context window is not in the built-in Anthropic table), the default skill-listing budget may silently trim plugin skill descriptions down to bare names. Add the host's budget setting in `settings.json` → `env` so all five `vagaa-media` skill descriptions and triggers reach the model:
+
+- **Claude Code**: `"SLASH_COMMAND_TOOL_CHAR_BUDGET": "64000"`
+- **sema**: `"MODEL_CONTEXT_WINDOW": "262144"` (or match your deployed model's context window)
 
 ## Update
 
