@@ -349,46 +349,50 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             th = threading.Thread(target=srv.serve_forever, daemon=True)
             th.start()
             try:
-                # Anonymous GET /api/state and GET / MUST be rejected (401) to protect local multi-user isolation
+                # Anonymous GET /, /api/state, /events MUST be rejected (401)
                 for ep in ("/", "/api/state", "/events"):
                     with self.assertRaises(urllib.error.HTTPError) as ctx_anon:
                         urllib.request.urlopen(f"http://127.0.0.1:{port}{ep}", timeout=3)
                     self.assertEqual(ctx_anon.exception.code, 401, ep)
                     ctx_anon.exception.close()
 
-                # Authenticated launch URL /?token=<tok> sets HttpOnly SameSite=Strict cookie & 302 redirects to /
-                class _NoRedir(urllib.request.HTTPRedirectHandler):
-                    def redirect_request(self, req, fp, code, msg, headers, newurl):
-                        return None
+                # Single-use POST /launch exchanges launch_token -> HUD HTML with port-isolated JS session token & ZERO Cookies
+                launch_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/launch",
+                    data=f"token={tok}".encode("utf-8"),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(launch_req, timeout=3) as r_html:
+                    self.assertEqual(r_html.status, 200)
+                    self.assertIsNone(r_html.headers.get("Set-Cookie"))
+                    self.assertEqual(r_html.headers.get("X-Frame-Options"), "DENY")
+                    self.assertIn("frame-ancestors 'none'", r_html.headers.get("Content-Security-Policy") or "")
+                    html_body = r_html.read().decode("utf-8")
+                m_tok = re.search(r'const HUD_TOKEN = "([^"]+)";', html_body)
+                self.assertIsNotNone(m_tok)
+                sess_tok = m_tok.group(1)
+                self.assertNotEqual(sess_tok, tok)
 
-                opener = urllib.request.build_opener(_NoRedir())
-                with self.assertRaises(urllib.error.HTTPError) as ctx_redir:
-                    opener.open(f"http://127.0.0.1:{port}/?token={tok}", timeout=3)
-                self.assertEqual(ctx_redir.exception.code, 302)
-                set_cookie = ctx_redir.exception.headers.get("Set-Cookie") or ""
-                self.assertIn("HttpOnly", set_cookie)
-                self.assertIn("SameSite=Strict", set_cookie)
-                cookie_pair = set_cookie.split(";", 1)[0]
-                ctx_redir.exception.close()
+                # Reusing the one-time launch token MUST fail (401)
+                with self.assertRaises(urllib.error.HTTPError) as ctx_reuse:
+                    urllib.request.urlopen(launch_req, timeout=3)
+                self.assertEqual(ctx_reuse.exception.code, 401)
+                ctx_reuse.exception.close()
 
-                # With session cookie, /api/state and / succeed and include anti-framing headers
-                req_state = urllib.request.Request(f"http://127.0.0.1:{port}/api/state", headers={"Cookie": cookie_pair})
+                # With X-HUD-Token session header, /api/state succeeds
+                req_state = urllib.request.Request(f"http://127.0.0.1:{port}/api/state", headers={"X-HUD-Token": sess_tok})
                 with urllib.request.urlopen(req_state, timeout=3) as r:
                     self.assertEqual(r.status, 200)
                     st = json.loads(r.read().decode("utf-8"))
                     self.assertEqual(st["mode_cfg"]["mode"], "mini")
                     self.assertEqual(st["snapshot"]["counts"]["running"], 2)
 
-                req_html = urllib.request.Request(f"http://127.0.0.1:{port}/", headers={"Cookie": cookie_pair})
-                with urllib.request.urlopen(req_html, timeout=3) as r_html:
-                    self.assertEqual(r_html.headers.get("X-Frame-Options"), "DENY")
-                    self.assertIn("frame-ancestors 'none'", r_html.headers.get("Content-Security-Policy") or "")
-
-                # Missing CSRF token -> 403
+                # Missing session token -> 403
                 bad_req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/mode",
                     data=b'{"mode":"drawer"}',
-                    headers={"Content-Type": "application/json", "Cookie": cookie_pair},
+                    headers={"Content-Type": "application/json"},
                     method="POST",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -396,13 +400,13 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 403)
                 ctx.exception.close()
 
-                # Wrong port Origin -> 403 even with valid token
+                # Wrong port Origin -> 403 even with valid session token
                 wrong_origin = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/mode",
                     data=b'{"mode":"drawer"}',
                     headers={
                         "Content-Type": "application/json",
-                        "X-HUD-Token": tok,
+                        "X-HUD-Token": sess_tok,
                         "Origin": f"http://127.0.0.1:{port + 1}",
                     },
                     method="POST",
@@ -412,13 +416,13 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                 self.assertEqual(ctx2.exception.code, 403)
                 ctx2.exception.close()
 
-                # Valid token + exact Origin -> 200 and persists mode
+                # Valid session token + exact Origin -> 200 and persists mode
                 good_req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/mode",
                     data=b'{"mode":"drawer","theme":"light"}',
                     headers={
                         "Content-Type": "application/json",
-                        "X-HUD-Token": tok,
+                        "X-HUD-Token": sess_tok,
                         "Origin": f"http://127.0.0.1:{port}",
                     },
                     method="POST",
@@ -481,14 +485,21 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             cli.uninstall_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_cfg}, cache_dir=cdir)
             self.assertEqual(json.loads(cc_cfg.read_text())["statusLine"], replaced_sl)
 
+            # User's own command mentioning substring `vagaa-hud-line` MUST NOT be deleted by uninstall!
+            user_sub = {"type": "command", "command": "my-status --note vagaa-hud-line"}
+            cc_cfg.write_text(json.dumps({"statusLine": user_sub, "keep": 1}), encoding="utf-8")
+            rep_un = cli.uninstall_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_cfg}, cache_dir=cdir)
+            self.assertEqual(rep_un[0]["status"], "unchanged")
+            self.assertEqual(json.loads(cc_cfg.read_text())["statusLine"], user_sub)
+
     def test_r2_redacted_clears_details_epoch_fencing_no_redirect_and_isolated_python(self):
-        # 1. Redacted update MUST wipe prior non-redacted details on same job id
+        # 1. Redacted update (even non-terminal!) MUST wipe prior completed job details
         rows = [
             model.project_job_row(
                 {"job_id": "vid-priv-1", "service": "video", "preset": "secret-p", "node": "gpu1", "status": "completed", "asset_id": "as-123456", "updated_at": 100}
             ),
             model.project_job_row(
-                {"job_id": "vid-priv-1", "service": "video", "status": "completed", "redacted": True, "updated_at": 105}
+                {"job_id": "vid-priv-1", "service": "video", "status": "running", "redacted": True, "updated_at": 105}
             ),
         ]
         snap = model.build_snapshot([r for r in rows if r is not None], now=200)
@@ -579,7 +590,7 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             scope_b = model.compute_scope_id("https://gw-b.example.com/mcp", "tok-b")
             self.assertNotEqual(scope_a, scope_b)
 
-            # Event from scope A writes vid-a
+            # Event from scope A writes vid-a (establishes active scope A)
             syncd.ingest_tool_event(
                 {"tool_name": "mcp__media__video_submit", "tool_response": {"job_id": "vid-a", "status": "running", "progress": 0.2}},
                 cache_dir=cdir,
@@ -587,15 +598,45 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             )
             self.assertEqual([it["id"] for it in model.load_snapshot(cdir)["items"]], ["vid-a"])
 
-            # Event from scope B MUST NOT retain scope A's rows
-            syncd.ingest_tool_event(
+            # Late/different-scope or empty-scope PostToolUse event MUST NOT hijack or mix into active scope A!
+            res_other = syncd.ingest_tool_event(
                 {"tool_name": "mcp__media__video_submit", "tool_response": {"job_id": "vid-b", "status": "running", "progress": 0.3}},
                 cache_dir=cdir,
                 scope=scope_b,
             )
+            self.assertIsNone(res_other)
+            res_empty = syncd.ingest_tool_event(
+                {"tool_name": "mcp__media__video_submit", "tool_response": {"job_id": "vid-anon", "status": "running", "progress": 0.3}},
+                cache_dir=cdir,
+                scope="",
+            )
+            self.assertIsNone(res_empty)
+            self.assertEqual([it["id"] for it in model.load_snapshot(cdir)["items"]], ["vid-a"])
+
+            # Explicit scope claim (e.g. run_syncd switching to scope B) clears scope A cleanly
+            with model.publish_lock(cdir):
+                ep_b = model.claim_active_scope(scope_b, cache_dir=cdir)
+                syncd._unlink_artifacts_unlocked(cdir)
+            syncd._publish_merged(
+                [model.project_job_row({"job_id": "vid-b", "status": "running", "progress": 0.3})],
+                cache_dir=cdir,
+                source="poll",
+                scope=scope_b,
+                expected_epoch=ep_b,
+            )
             snap_b = model.load_snapshot(cdir)
             self.assertEqual([it["id"] for it in snap_b["items"]], ["vid-b"])
             self.assertEqual(snap_b["scope"], scope_b)
+
+            # Structural guarantee: syncd.py AST contains ZERO os.kill calls (no stale-PID signal hazard)
+            import ast
+            tree = ast.parse((PLUGIN_ROOT / "hud" / "syncd.py").read_text(encoding="utf-8"))
+            kill_calls = [
+                n for n in ast.walk(tree)
+                if isinstance(n, ast.Attribute) and n.attr == "kill"
+            ]
+            self.assertEqual(kill_calls, [])
+            self.assertGreater(syncd.bump_wake_seq(cdir), 0)
 
             # Permanent 403 exits run_syncd immediately without looping
             class DenyHandler(http.server.BaseHTTPRequestHandler):

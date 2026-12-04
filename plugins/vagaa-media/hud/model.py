@@ -477,19 +477,18 @@ def build_snapshot(
         if prev is None:
             by_id[rid] = r
         else:
-            prev_term = prev["status"] in DONE_STATUSES or prev["status"] in FAILED_STATUSES
-            cur_term = r["status"] in DONE_STATUSES or r["status"] in FAILED_STATUSES
-            if prev_term and not cur_term:
-                continue
-            # Redaction precedence: a redacted row always clears prior non-redacted details
-            # and blocks older non-redacted rows from repopulating them.
+            # 1. Redaction ALWAYS takes precedence over terminal stickiness & detail merge
             if r.get("redacted") is True:
                 by_id[rid] = r
                 continue
             if prev.get("redacted") is True:
                 if r.get("updated_at", 0) > prev.get("updated_at", 0) and r.get("redacted") is False:
-                    # Only accept a strictly newer non-redacted row (never older stale details)
                     by_id[rid] = r
+                continue
+            # 2. Terminal states cannot be regressed by older non-terminal polls
+            prev_term = prev["status"] in DONE_STATUSES or prev["status"] in FAILED_STATUSES
+            cur_term = r["status"] in DONE_STATUSES or r["status"] in FAILED_STATUSES
+            if prev_term and not cur_term:
                 continue
             if cur_term or r.get("updated_at", 0) >= prev.get("updated_at", 0):
                 merged = dict(prev)
