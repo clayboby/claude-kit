@@ -82,19 +82,20 @@ def validate_scope_id(scope: Any) -> str:
 
 
 def compute_scope_id(url: str, token: str = "") -> str:
-    """Compute a non-secret 12-hex scope identifier isolating gateways and accounts."""
-    origin = ""
+    """Compute a non-secret 12-hex scope identifier isolating scheme+host+port+path and token."""
+    endpoint = ""
     try:
         p = urlsplit(url.strip())
         if p.scheme and p.hostname:
             port = p.port or (443 if p.scheme.lower() == "https" else 80)
-            origin = f"{p.scheme.lower()}://{p.hostname.lower()}:{port}"
+            norm_path = p.path.rstrip("/") or "/"
+            endpoint = f"{p.scheme.lower()}://{p.hostname.lower()}:{port}{norm_path}"
     except ValueError:
-        origin = ""
-    if not origin:
+        endpoint = ""
+    if not endpoint:
         return ""
     tok_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16] if token else "anon"
-    return hashlib.sha256(f"{origin}|{tok_digest}".encode("utf-8")).hexdigest()[:12]
+    return hashlib.sha256(f"{endpoint}|{tok_digest}".encode("utf-8")).hexdigest()[:12]
 
 
 def ensure_secure_dir(path: Path) -> Path:
@@ -466,7 +467,7 @@ def project_job_row(raw: dict[str, Any], *, progress_unit: str = "fraction") -> 
 
 def load_redacted_floor(sdir: Path) -> dict[str, float]:
     """Read per-scope monotonic redaction timestamp watermarks `{job_id: max_ts}`."""
-    raw = read_regular_file(sdir / "redacted-floor.json", max_bytes=MAX_SNAPSHOT_BYTES)
+    raw = read_regular_file(sdir / "redacted-floor.json", max_bytes=1024 * 1024)
     if not raw:
         return {}
     try:
@@ -484,10 +485,7 @@ def load_redacted_floor(sdir: Path) -> dict[str, float]:
 
 
 def save_redacted_floor(sdir: Path, floor: dict[str, float]) -> None:
-    if len(floor) > MAX_FLOOR_ENTRIES:
-        # Keep the newest MAX_FLOOR_ENTRIES watermarks
-        ordered = sorted(floor.items(), key=lambda kv: kv[1], reverse=True)[:MAX_FLOOR_ENTRIES]
-        floor = dict(ordered)
+    """Persist redaction watermarks without silently evicting active protections."""
     atomic_write_text(
         sdir / "redacted-floor.json",
         json.dumps(floor, ensure_ascii=False, separators=(",", ":")) + "\n",

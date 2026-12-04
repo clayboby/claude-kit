@@ -531,11 +531,9 @@ def create_server(
     control_secret = secrets.token_urlsafe(24)
     session_token = secrets.token_urlsafe(24)
     launch_lock = threading.Lock()
-    launch_box: dict[str, Any] = {
-        "token": token or secrets.token_urlsafe(24),
-        "deadline": time.monotonic() + float(launch_ttl_s),
-        "used": False,
-    }
+    initial_tok = token or secrets.token_urlsafe(24)
+    # Track up to 8 concurrent short-lived single-use launch tokens so concurrent relaunches never clobber each other
+    launch_tokens: dict[str, float] = {initial_tok: time.monotonic() + float(launch_ttl_s)}
     shell_html_bytes = COMPANION_HTML.encode("utf-8")
     bootstrap_html_bytes = (
         "<!DOCTYPE html><html><head><meta charset='utf-8'><title>vagaa-media HUD</title></head><body>"
@@ -574,20 +572,27 @@ def create_server(
         def _redeem_launch_token(self, cand: str) -> bool:
             if not cand:
                 return False
+            now = time.monotonic()
             with launch_lock:
-                if launch_box["used"] or time.monotonic() > float(launch_box["deadline"]):
+                # Prune expired tokens
+                for k in [tk for tk, exp in launch_tokens.items() if now > exp]:
+                    launch_tokens.pop(k, None)
+                matched = next((tk for tk in launch_tokens if hmac.compare_digest(cand, tk)), None)
+                if matched is None:
                     return False
-                if not hmac.compare_digest(cand, str(launch_box["token"])):
-                    return False
-                launch_box["used"] = True
+                launch_tokens.pop(matched, None)
                 return True
 
         def _mint_launch_token(self) -> str:
             fresh = secrets.token_urlsafe(24)
+            now = time.monotonic()
             with launch_lock:
-                launch_box["token"] = fresh
-                launch_box["deadline"] = time.monotonic() + float(launch_ttl_s)
-                launch_box["used"] = False
+                for k in [tk for tk, exp in launch_tokens.items() if now > exp]:
+                    launch_tokens.pop(k, None)
+                while len(launch_tokens) >= 8:
+                    oldest = min(launch_tokens.items(), key=lambda kv: kv[1])[0]
+                    launch_tokens.pop(oldest, None)
+                launch_tokens[fresh] = now + float(launch_ttl_s)
             return fresh
 
         def _send_security_headers(self) -> None:
@@ -743,12 +748,20 @@ def create_server(
 
     srv = _ThreadingHTTPServer(("127.0.0.1", port), Handler)
     srv.control_secret = control_secret  # type: ignore[attr-defined]
-    return (srv, str(launch_box["token"]))
+    return (srv, initial_tok)
 
 
 def write_launcher_html(cache_dir: Path, port: int, launch_token: str) -> Path:
-    """Write a 0600 local auto-POST HTML file so the one-time token NEVER enters browser argv."""
-    launcher = cache_dir / "launch-companion.html"
+    """Write a unique 0600 local auto-POST HTML file so tokens NEVER enter argv or clobber concurrent launches."""
+    # Prune old launcher files > 120s
+    now = time.time()
+    for old in cache_dir.glob("launch-companion-*.html"):
+        try:
+            if now - old.stat().st_mtime > 120:
+                old.unlink()
+        except OSError:
+            pass
+    launcher = cache_dir / f"launch-companion-{secrets.token_hex(6)}.html"
     doc = (
         "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Opening vagaa-media HUD…</title></head>"
         f"<body><form id='f' method='POST' action='http://127.0.0.1:{port}/launch'>"
@@ -760,11 +773,15 @@ def write_launcher_html(cache_dir: Path, port: int, launch_token: str) -> Path:
 
 
 def try_relaunch_existing(cache_dir: Path | None = None) -> str | None:
-    """If a companion server is already running for this user, mint a fresh launch page and return its file:// URI."""
+    """Relaunch existing loopback companion using direct no-proxy, no-redirect opener & verified local launcher path."""
     import urllib.error
     import urllib.request
 
-    cdir = cache_dir or model.default_cache_dir()
+    class _NoRedir(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+            return None
+
+    cdir = (cache_dir or model.default_cache_dir()).resolve()
     raw = model.read_regular_file(cdir / "companion.json", max_bytes=4096)
     if not raw:
         return None
@@ -774,6 +791,7 @@ def try_relaunch_existing(cache_dir: Path | None = None) -> str | None:
         secret = str(doc["control_secret"])
     except (ValueError, KeyError, TypeError):
         return None
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedir())
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}/api/relaunch",
         data=b"{}",
@@ -781,10 +799,16 @@ def try_relaunch_existing(cache_dir: Path | None = None) -> str | None:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=2.0) as resp:
+        with opener.open(req, timeout=2.0) as resp:
             if resp.status == 200:
                 out = json.loads(resp.read(4096).decode("utf-8"))
-                return str(out.get("file_url") or "") or None
+                raw_lp = Path(str(out.get("launcher") or ""))
+                if raw_lp.is_symlink():
+                    return None
+                lp = raw_lp.resolve()
+                # Ensure returned launcher file truly resides inside our local cache directory!
+                if lp.parent == cdir and lp.name.startswith("launch-companion-") and lp.is_file():
+                    return lp.as_uri()
     except (urllib.error.URLError, OSError, ValueError):
         return None
     return None
@@ -816,9 +840,13 @@ def serve_forever(
         pass
     finally:
         srv.server_close()
-        for fname in ("companion.json", "launch-companion.html"):
+        try:
+            os.unlink(cdir / "companion.json")
+        except OSError:
+            pass
+        for lf in cdir.glob("launch-companion*.html"):
             try:
-                os.unlink(cdir / fname)
+                lf.unlink()
             except OSError:
                 pass
     return 0

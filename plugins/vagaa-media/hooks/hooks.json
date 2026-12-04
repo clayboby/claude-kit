@@ -11,7 +11,7 @@
           },
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/hud-wake.sh\"",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/hud-wake.sh\" wake",
             "timeout": 5
           }
         ]
@@ -23,7 +23,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/hud-wake.sh\"",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/hud-wake.sh\" wake",
             "timeout": 5
           }
         ]
@@ -40,7 +40,7 @@
           },
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/hud-wake.sh\"",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/hud-wake.sh\" post",
             "timeout": 5
           }
         ]

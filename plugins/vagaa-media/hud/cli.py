@@ -139,6 +139,9 @@ def install_statusline(
                 bak = sp.with_name(f"{sp.name}.vagaa-hud.bak")
                 shutil.copy2(sp, bak)
                 entry["backup"] = str(bak)
+            data["statusLine"] = new_sl
+            model.atomic_write_text(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+            # Commit install metadata ONLY AFTER settings.json write succeeds so interrupted upgrades never break rollback
             meta_p = _install_meta_path(cdir, cl)
             if not already_managed:
                 model.atomic_write_text(
@@ -160,8 +163,6 @@ def install_statusline(
                 meta_doc["installed_command"] = new_cmd
                 meta_doc["settings_path"] = str(sp.resolve())
                 model.atomic_write_text(meta_p, json.dumps(meta_doc, ensure_ascii=False) + "\n", mode=0o600)
-            data["statusLine"] = new_sl
-            model.atomic_write_text(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=0o600)
             entry["applied"] = True
         report.append(entry)
     return report
@@ -217,7 +218,7 @@ def uninstall_statusline(
 
 
 def _open_browser_app(url: str) -> None:
-    """Open companion HUD in minimal browser window if on macOS/Linux (best effort)."""
+    """Open companion HUD in minimal browser window on macOS or Linux (best effort)."""
     if sys.platform == "darwin":
         chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
         if chrome.exists():
@@ -229,6 +230,12 @@ def _open_browser_app(url: str) -> None:
             )
             return
         subprocess.Popen(["open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return
+    opener = shutil.which("xdg-open")
+    if opener:
+        subprocess.Popen([opener, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    else:
+        print(f"[vagaa-hud] 未检测到默认浏览器启动器，请手动打开：{url}")
 
 
 def main(argv: list[str] | None = None) -> int:

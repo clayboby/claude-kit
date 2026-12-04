@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -325,13 +326,24 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                 "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": "https://gw-a.example.com/mcp",
                 "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "tok-a",
             }
-            res = subprocess.run(["/bin/bash", wake], input=json.dumps(payload), text=True, capture_output=True, env=env, timeout=10)
+            res = subprocess.run(["/bin/bash", wake, "post"], input=json.dumps(payload), text=True, capture_output=True, env=env, timeout=10)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(res.stdout.strip(), "")
 
             self.assertEqual(model.load_active_scope_id(cdir), scope_b)
             self.assertEqual([it["id"] for it in model.load_snapshot(cdir)["items"]], ["vid-b"])
             self.assertEqual([it["id"] for it in model.load_snapshot(cdir, scope=scope_a)["items"]], ["vid-late-a"])
+
+            # Malformed/empty stdin on explicit `post` mode MUST STILL NEVER steal active-scope!
+            res_bad = subprocess.run(["/bin/bash", wake, "post"], input="{not-json", text=True, capture_output=True, env=env, timeout=10)
+            self.assertEqual(res_bad.returncode, 0, res_bad.stderr)
+            self.assertEqual(model.load_active_scope_id(cdir), scope_b)
+
+            # Same origin with different paths MUST produce distinct scopes
+            self.assertNotEqual(
+                model.compute_scope_id("https://gw.example.com/mcp-a", "same-tok"),
+                model.compute_scope_id("https://gw.example.com/mcp-b", "same-tok"),
+            )
 
     def test_companion_post_only_launch_sessionstorage_refresh_and_relaunch(self):
         scripts = re.findall(r"<script[^>]*>(.*?)</script>", companion.COMPANION_HTML, re.S | re.I)
@@ -413,21 +425,36 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                     json.dumps({"pid": os.getpid(), "port": port, "control_secret": ctrl_secret}) + "\n",
                     mode=0o600,
                 )
-                relaunch_uri = companion.try_relaunch_existing(cdir)
-                self.assertIsNotNone(relaunch_uri)
-                launcher_html = (cdir / "launch-companion.html").read_text(encoding="utf-8")
-                m_new = re.search(r"value='([^']+)'", launcher_html)
-                self.assertIsNotNone(m_new)
-                new_launch_tok = m_new.group(1)
-                self.assertNotEqual(new_launch_tok, tok)
-                re_req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/launch",
-                    data=f"token={new_launch_tok}".encode("utf-8"),
-                    headers={"Content-Type": "application/x-www-form-urlencoded"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(re_req, timeout=3) as r_boot2:
-                    self.assertEqual(r_boot2.status, 200)
+                # Concurrent relaunches even with bogus HTTP_PROXY env MUST BOTH succeed with distinct launchers & tokens!
+                old_proxy = os.environ.get("HTTP_PROXY")
+                os.environ["HTTP_PROXY"] = "http://127.0.0.1:1"
+                try:
+                    relaunch_uri_1 = companion.try_relaunch_existing(cdir)
+                    relaunch_uri_2 = companion.try_relaunch_existing(cdir)
+                finally:
+                    if old_proxy is None:
+                        os.environ.pop("HTTP_PROXY", None)
+                    else:
+                        os.environ["HTTP_PROXY"] = old_proxy
+                self.assertIsNotNone(relaunch_uri_1)
+                self.assertIsNotNone(relaunch_uri_2)
+                self.assertNotEqual(relaunch_uri_1, relaunch_uri_2)
+                for uri in (relaunch_uri_1, relaunch_uri_2):
+                    lp = Path(urllib.parse.unquote(urllib.parse.urlparse(uri).path))
+                    self.assertTrue(lp.is_file(), f"missing launcher {lp}")
+                    launcher_html = lp.read_text(encoding="utf-8")
+                    m_new = re.search(r"value='([^']+)'", launcher_html)
+                    self.assertIsNotNone(m_new)
+                    new_launch_tok = m_new.group(1)
+                    self.assertNotEqual(new_launch_tok, tok)
+                    re_req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/launch",
+                        data=f"token={new_launch_tok}".encode("utf-8"),
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(re_req, timeout=3) as r_boot2:
+                        self.assertEqual(r_boot2.status, 200)
 
                 # 7. Authenticated /api/state & /api/mode (with exact Origin check)
                 req_state = urllib.request.Request(f"http://127.0.0.1:{port}/api/state", headers={"X-HUD-Token": sess_tok})
@@ -552,6 +579,14 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             self.assertEqual(it["preset"], "")
             self.assertEqual(it["node"], "")
             self.assertEqual(it["asset_id"], "")
+
+            # 3b. >512 redacted IDs never evict entry #1
+            sdir_red = model.scope_dir(cdir, sc, create=False)
+            big_floor = {f"vid-hist-{i}": float(i + 1) for i in range(600)}
+            model.save_redacted_floor(sdir_red, big_floor)
+            loaded_floor = model.load_redacted_floor(sdir_red)
+            self.assertEqual(len(loaded_floor), 600)
+            self.assertEqual(loaded_floor["vid-hist-0"], 1.0)
 
             # 4. Empty scope event is strictly rejected (never creates anonymous snapshot)
             self.assertIsNone(

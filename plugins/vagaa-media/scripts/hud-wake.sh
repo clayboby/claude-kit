@@ -151,10 +151,33 @@ if [ -z "$SCOPE_ID" ]; then
   exit 0
 fi
 
-# 1. Inspect stdin payload (if any): PostToolUse ONLY projects into its own scope dir and
-# NEVER switches `active-scope` or spawns/claims another account's HUD!
-EVENT_KIND="foreground"
-if [ ! -t 0 ]; then
+# Explicit CLI mode arg: `post` (PostToolUse — NEVER activates or steals active-scope,
+# even on empty/oversized/malformed stdin!) vs `wake` (SessionStart / PreToolUse).
+EXPLICIT_EVENT="${1:-}"
+
+# 1. PostToolUse ONLY projects into its own scope dir and NEVER switches active-scope!
+EVENT_KIND="post"
+if [ "$EXPLICIT_EVENT" = "post" ]; then
+  if [ ! -t 0 ]; then
+    python3 -I -B -c '
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from hud import syncd
+raw = sys.stdin.buffer.read(2 * 1024 * 1024 + 1)
+if not raw or len(raw) > 2 * 1024 * 1024:
+    sys.exit(0)
+try:
+    doc = json.loads(raw.decode("utf-8"))
+except (UnicodeDecodeError, ValueError):
+    sys.exit(0)
+if isinstance(doc, dict) and "tool_response" in doc:
+    syncd.ingest_tool_event(doc, scope=sys.argv[2])
+' "$PLUGIN_ROOT" "$SCOPE_ID" 2>/dev/null || true
+  fi
+elif [ "$EXPLICIT_EVENT" = "wake" ]; then
+  EVENT_KIND="foreground"
+elif [ ! -t 0 ]; then
+  # Legacy fallback when called directly without arg: fail-safe to `post` on parse failure
   EVENT_KIND="$(
     python3 -I -B -c '
 import json, sys
@@ -162,18 +185,20 @@ sys.path.insert(0, sys.argv[1])
 from hud import syncd
 raw = sys.stdin.buffer.read(2 * 1024 * 1024 + 1)
 if not raw or len(raw) > 2 * 1024 * 1024:
-    print("foreground")
+    print("post")
     sys.exit(0)
 try:
     doc = json.loads(raw.decode("utf-8"))
 except (UnicodeDecodeError, ValueError):
-    print("foreground")
+    print("post")
     sys.exit(0)
 if isinstance(doc, dict) and (doc.get("hook_event_name") == "PostToolUse" or "tool_response" in doc):
     syncd.ingest_tool_event(doc, scope=sys.argv[2])
     print("post")
-else:
+elif isinstance(doc, dict) and doc.get("hook_event_name") in ("SessionStart", "PreToolUse"):
     print("foreground")
+else:
+    print("post")
 ' "$PLUGIN_ROOT" "$SCOPE_ID" 2>/dev/null || printf 'post'
   )"
 fi

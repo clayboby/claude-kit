@@ -520,6 +520,10 @@ def run_syncd(
                     last_active = time.monotonic()
                     sleep_s = ACTIVE_POLL_S
                 else:
+                    # Re-check wake.seq before idle exit so a PreToolUse wake during poll_once is NEVER lost!
+                    if _read_wake_seq(sdir) != wake_before:
+                        last_active = time.monotonic()
+                        continue
                     if time.monotonic() - last_active >= idle_exit_s:
                         break
                     sleep_s = IDLE_POLL_S
