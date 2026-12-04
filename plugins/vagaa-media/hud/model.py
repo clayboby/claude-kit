@@ -481,6 +481,16 @@ def build_snapshot(
             cur_term = r["status"] in DONE_STATUSES or r["status"] in FAILED_STATUSES
             if prev_term and not cur_term:
                 continue
+            # Redaction precedence: a redacted row always clears prior non-redacted details
+            # and blocks older non-redacted rows from repopulating them.
+            if r.get("redacted") is True:
+                by_id[rid] = r
+                continue
+            if prev.get("redacted") is True:
+                if r.get("updated_at", 0) > prev.get("updated_at", 0) and r.get("redacted") is False:
+                    # Only accept a strictly newer non-redacted row (never older stale details)
+                    by_id[rid] = r
+                continue
             if cur_term or r.get("updated_at", 0) >= prev.get("updated_at", 0):
                 merged = dict(prev)
                 merged.update({k: v for k, v in r.items() if v not in ("", None, []) or k in ("status", "private", "redacted")})
@@ -587,6 +597,37 @@ def save_mode(
     )
     atomic_write_text(cdir / "hud-mode.env", content, mode=0o600)
     return cur
+
+
+def load_active_scope(cache_dir: Path | None = None) -> tuple[str, int]:
+    """Read `(scope, epoch)` fencing state inside cache_dir."""
+    cdir = cache_dir or default_cache_dir()
+    raw = read_regular_file(cdir / "active-scope.json", max_bytes=2048)
+    if not raw:
+        return ("", 0)
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        return ("", 0)
+    if not isinstance(doc, dict):
+        return ("", 0)
+    sc = sanitize_id(doc.get("scope"))
+    ep = doc.get("epoch")
+    return (sc, int(ep) if isinstance(ep, int) and not isinstance(ep, bool) and ep >= 0 else 0)
+
+
+def claim_active_scope(scope: str, *, cache_dir: Path) -> int:
+    """Register or advance active scope epoch (caller MUST hold publish_lock)."""
+    cur_scope, cur_epoch = load_active_scope(cache_dir)
+    if cur_scope == scope and cur_epoch > 0:
+        return cur_epoch
+    new_epoch = cur_epoch + 1
+    atomic_write_text(
+        cache_dir / "active-scope.json",
+        json.dumps({"scope": sanitize_id(scope), "epoch": new_epoch}, separators=(",", ":")) + "\n",
+        mode=0o600,
+    )
+    return new_epoch
 
 
 def load_snapshot(cache_dir: Path | None = None) -> dict[str, Any] | None:

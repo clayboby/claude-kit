@@ -3,13 +3,13 @@
 Security & correctness invariants:
 - Credentials (`url`, `token`) are read ONCE from stdin JSON into memory and
   NEVER persisted to disk, NEVER passed in process argv, and NEVER re-exported.
-- Non-secret scope isolation (`compute_scope_id(url, token)`): switching gateway
-  or account hands over cleanly and clears previous account's snapshot so rows
-  from different accounts/gateways NEVER mix.
-- All snapshot writes (events, polls, mode changes) serialize through `publish_lock`
-  and preserve monotonic `seq` + sticky terminal states against stale polls.
-- Permanent auth/scope refusals (`401`/`403`/`forbidden: scope`) stop polling
-  cleanly instead of hammering the gateway.
+- Credentialed MCP HTTP requests disable automatic HTTP redirects so Authorization
+  and Mcp-Session-Id headers can NEVER be forwarded to another origin.
+- Non-secret scope + monotonic epoch fencing inside `publish_lock`: switching
+  gateway or account immediately advances the epoch and clears old snapshots,
+  so any slow in-flight poll from the previous account is dropped on commit.
+- Permanent auth/scope errors: HTTP 401 stops the syncer immediately; storyboard-only
+  403/forbidden disables storyboard enrichment for that scope without stopping jobs_list.
 - Zero resident daemon: auto-exits after `idle_exit_s` with zero active jobs,
   when HUD mode switches to `off`, or when an explicit long-lived `parent_pid` exits.
 """
@@ -39,6 +39,25 @@ MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 class PermanentAuthError(RuntimeError):
     """Raised when the gateway permanently refuses credentials or required scope."""
+
+    def __init__(self, message: str, *, status_code: int = 403, is_token_invalid: bool = False) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.is_token_invalid = is_token_invalid
+
+
+class StaleEpochError(RuntimeError):
+    """Raised when another scope/session took ownership while a poll was in flight."""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all 3xx redirects so Bearer & Mcp-Session-Id are never forwarded."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 def _parse_sse_json_messages(text: str) -> list[dict[str, Any]]:
@@ -85,7 +104,7 @@ def _is_scope_forbidden(raw_result: Any) -> bool:
         for blk in content:
             if isinstance(blk, dict) and isinstance(blk.get("text"), str):
                 low = blk["text"].lower()
-                if "forbidden:" in low or "unauthorized" in low or "scope " in low and "required" in low:
+                if "forbidden:" in low or "unauthorized" in low or ("scope " in low and "required" in low):
                     return True
     return False
 
@@ -142,7 +161,7 @@ class StreamableMcpClient:
             headers["Mcp-Session-Id"] = self._session_id
         req = urllib.request.Request(self._url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout_s) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=self._timeout_s) as resp:
                 status = getattr(resp, "status", 200)
                 sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
                 if sid:
@@ -195,8 +214,10 @@ class StreamableMcpClient:
                 },
             }
         )
-        if code in (401, 403):
-            raise PermanentAuthError(f"MCP initialize refused (HTTP {code})")
+        if code == 401:
+            raise PermanentAuthError("MCP initialize unauthorized (HTTP 401)", status_code=401, is_token_invalid=True)
+        if code == 403:
+            raise PermanentAuthError("MCP initialize forbidden (HTTP 403)", status_code=403, is_token_invalid=False)
         if code < 200 or code >= 300 or not isinstance(doc, dict) or "error" in doc:
             return False
         self._post({"jsonrpc": "2.0", "method": "notifications/initialized"}, expect_response=False)
@@ -215,8 +236,10 @@ class StreamableMcpClient:
                     "params": {"name": name, "arguments": arguments},
                 }
             )
-            if code in (401, 403):
-                raise PermanentAuthError(f"MCP tools/call refused (HTTP {code})")
+            if code == 401:
+                raise PermanentAuthError(f"MCP {name} unauthorized (HTTP 401)", status_code=401, is_token_invalid=True)
+            if code == 403:
+                raise PermanentAuthError(f"MCP {name} forbidden (HTTP 403)", status_code=403, is_token_invalid=False)
             if code in (400, 404) and attempt == 0:
                 self._session_id = None
                 continue
@@ -226,7 +249,7 @@ class StreamableMcpClient:
                 return None
             res = doc.get("result")
             if _is_scope_forbidden(res):
-                raise PermanentAuthError("MCP tool scope forbidden")
+                raise PermanentAuthError(f"MCP {name} scope forbidden", status_code=403, is_token_invalid=False)
             docs = unwrap_mcp_tool_payload(res)
             return docs[0] if docs else None
         return None
@@ -257,24 +280,42 @@ def _extract_rows_from_doc(doc: dict[str, Any], *, default_service: str = "", pr
     return rows
 
 
+def _unlink_artifacts_unlocked(cdir: Path) -> None:
+    for fname in ("hud-snapshot.json", "statusline-mini.ansi", "statusline-ribbon.ansi", "statusline-stale.ansi", "modui-bundle.json"):
+        try:
+            os.unlink(cdir / fname)
+        except OSError:
+            pass
+
+
 def _publish_merged(
     new_rows: list[dict[str, Any]],
     *,
     cache_dir: Path,
     source: str,
     scope: str,
+    expected_epoch: int | None = None,
     replace_scope_list: bool = False,
     gateway_ok: bool = True,
 ) -> dict[str, Any]:
-    """Single transactional read-merge-render-publish guarded by publish_lock."""
+    """Single transactional read-merge-render-publish fenced by (scope, epoch) inside publish_lock."""
     with model.publish_lock(cache_dir) as cdir:
+        cur_scope, cur_epoch = model.load_active_scope(cdir)
+        if expected_epoch is not None:
+            if cur_epoch != expected_epoch or (scope and cur_scope != scope):
+                raise StaleEpochError(f"stale epoch {expected_epoch} vs active ({cur_scope}, {cur_epoch})")
+        elif scope:
+            if cur_scope != scope:
+                cur_epoch = model.claim_active_scope(scope, cache_dir=cdir)
+                _unlink_artifacts_unlocked(cdir)
+                cur_scope = scope
+
         prev = model.load_snapshot(cdir)
         same_scope = bool(prev) and (not scope or not prev.get("scope") or prev.get("scope") == scope)
         combined: list[dict[str, Any]] = []
         if same_scope and prev:
             prev_items = [it for it in (prev.get("items") or []) if isinstance(it, dict)]
             if replace_scope_list:
-                # Preserve sticky terminal records from recent events for IDs present in new_rows
                 new_ids = {r.get("id") for r in new_rows if r.get("id")}
                 for it in prev_items:
                     if it.get("id") in new_ids and (it.get("status") in model.DONE_STATUSES or it.get("status") in model.FAILED_STATUSES):
@@ -282,7 +323,7 @@ def _publish_merged(
             else:
                 combined.extend(prev_items)
         combined.extend(new_rows)
-        gen = int((prev or {}).get("generation", 1)) + (0 if same_scope else 1)
+        gen = max(1, cur_epoch) if cur_epoch > 0 else int((prev or {}).get("generation", 1))
         seq = int((prev or {}).get("seq", 0)) + 1 if same_scope else 1
         snap = model.build_snapshot(
             combined,
@@ -383,43 +424,50 @@ def poll_once(
     *,
     cache_dir: Path,
     scope: str,
+    expected_epoch: int,
+    allow_storyboard: bool = True,
     tracked_storyboards: set[str] | None = None,
-) -> tuple[bool, dict[str, Any] | None]:
-    """Run one read-only jobs_list (+ active storyboard_status) poll and atomically publish."""
+) -> tuple[bool, dict[str, Any] | None, bool]:
+    """Run one read-only jobs_list (+ active storyboard_status) poll; returns `(ok, snap, allow_storyboard)`."""
     res = client.call_tool("jobs_list", {"limit": 20})
     if res is None:
-        return (False, None)
+        return (False, None, allow_storyboard)
     rows = _extract_rows_from_doc(res, progress_unit="fraction")
 
-    sb_ids: set[str] = set(tracked_storyboards or ())
-    prev = model.load_snapshot(cache_dir)
-    if prev and (not scope or prev.get("scope") == scope):
-        for it in prev.get("items") or []:
-            if it.get("service") == "storyboard" and it.get("status") in model.ACTIVE_STATUSES:
-                sb_ids.add(it["id"])
-    for r in rows:
-        if r.get("id", "").startswith("sb-") and r.get("status") in model.ACTIVE_STATUSES:
-            sb_ids.add(r["id"])
+    sb_allowed = allow_storyboard
+    if sb_allowed:
+        sb_ids: set[str] = set(tracked_storyboards or ())
+        prev = model.load_snapshot(cache_dir)
+        if prev and (not scope or prev.get("scope") == scope):
+            for it in prev.get("items") or []:
+                if it.get("service") == "storyboard" and it.get("status") in model.ACTIVE_STATUSES:
+                    sb_ids.add(it["id"])
+        for r in rows:
+            if r.get("id", "").startswith("sb-") and r.get("status") in model.ACTIVE_STATUSES:
+                sb_ids.add(r["id"])
 
-    for run_id in sorted(sb_ids)[:4]:
-        try:
-            sb_doc = client.call_tool("storyboard_status", {"run_id": run_id})
-        except PermanentAuthError:
-            break
-        if isinstance(sb_doc, dict):
-            rows.extend(_extract_rows_from_doc(sb_doc, default_service="storyboard", progress_unit="fraction"))
-
-    snap = _publish_merged(rows, cache_dir=cache_dir, source="poll", scope=scope, replace_scope_list=True, gateway_ok=True)
-    return (True, snap)
-
-
-def _clear_artifacts(cache_dir: Path) -> None:
-    with model.publish_lock(cache_dir) as cdir:
-        for fname in ("hud-snapshot.json", "statusline-mini.ansi", "statusline-ribbon.ansi", "statusline-stale.ansi", "modui-bundle.json"):
+        for run_id in sorted(sb_ids)[:4]:
             try:
-                os.unlink(cdir / fname)
-            except OSError:
-                pass
+                sb_doc = client.call_tool("storyboard_status", {"run_id": run_id})
+            except PermanentAuthError as exc:
+                if exc.is_token_invalid:
+                    raise
+                # Storyboard-only scope refusal: disable storyboard enrichment for this scope
+                sb_allowed = False
+                break
+            if isinstance(sb_doc, dict):
+                rows.extend(_extract_rows_from_doc(sb_doc, default_service="storyboard", progress_unit="fraction"))
+
+    snap = _publish_merged(
+        rows,
+        cache_dir=cache_dir,
+        source="poll",
+        scope=scope,
+        expected_epoch=expected_epoch,
+        replace_scope_list=True,
+        gateway_ok=True,
+    )
+    return (True, snap, sb_allowed)
 
 
 def run_syncd(
@@ -431,9 +479,17 @@ def run_syncd(
     idle_exit_s: float = DEFAULT_IDLE_EXIT_S,
     once: bool = False,
 ) -> int:
-    """Acquire per-cache flock with scope isolation and poll until idle, auth refusal, or HUD off."""
+    """Acquire per-cache flock with epoch-fenced scope isolation and poll cleanly."""
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
     scope = model.compute_scope_id(url, token)
+
+    # Atomically claim active scope & advance epoch immediately so any slow in-flight
+    # poll from a previous account can NEVER overwrite snapshots after this instant!
+    with model.publish_lock(cdir):
+        prev_scope, _ = model.load_active_scope(cdir)
+        my_epoch = model.claim_active_scope(scope, cache_dir=cdir)
+        if prev_scope and prev_scope != scope:
+            _unlink_artifacts_unlocked(cdir)
 
     lock_fd = model.open_lock_fd(cdir / "syncd.lock")
     try:
@@ -444,14 +500,13 @@ def run_syncd(
             os.close(lock_fd)
             _signal_running_syncd(cdir, expected_scope=scope)
             return 0
-        # Different gateway/account: ask previous syncd to hand over cleanly and wait briefly
         if prev_pid is not None and prev_pid != os.getpid():
             try:
                 os.kill(prev_pid, signal.SIGTERM)
             except OSError:
                 pass
         acquired = False
-        for _ in range(15):
+        for _ in range(30):
             time.sleep(0.1)
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -462,8 +517,6 @@ def run_syncd(
         if not acquired:
             os.close(lock_fd)
             return 0
-        # Switched account/gateway -> clear prior account's cached rows before publishing
-        _clear_artifacts(cdir)
 
     woke = {"flag": False, "stop": False}
 
@@ -477,29 +530,36 @@ def run_syncd(
     signal.signal(signal.SIGTERM, _on_stop)
     signal.signal(signal.SIGINT, _on_stop)
 
-    prev_snap = model.load_snapshot(cdir)
-    if prev_snap and prev_snap.get("scope") and prev_snap.get("scope") != scope:
-        _clear_artifacts(cdir)
-
     model.atomic_write_text(cdir / "syncd.pid", f"{os.getpid()}\n", mode=0o600)
     model.atomic_write_text(cdir / "syncd.scope", f"{scope}\n", mode=0o600)
     client = StreamableMcpClient(url, token)
     backoff = ACTIVE_POLL_S
     last_active = time.monotonic()
+    allow_storyboard = True
 
     try:
         while not woke["stop"]:
             if not _pid_alive(parent_pid):
+                break
+            cur_scope, cur_epoch = model.load_active_scope(cdir)
+            if cur_epoch != my_epoch or cur_scope != scope:
                 break
             mcfg = model.load_mode(cdir)
             if mcfg.get("mode") == "off" and not once:
                 break
 
             try:
-                ok, snap = poll_once(client, cache_dir=cdir, scope=scope)
+                ok, snap, allow_storyboard = poll_once(
+                    client,
+                    cache_dir=cdir,
+                    scope=scope,
+                    expected_epoch=my_epoch,
+                    allow_storyboard=allow_storyboard,
+                )
             except PermanentAuthError:
-                # Never hammer gateway on permanent 401/403 or missing jobs.read scope
                 return 1
+            except StaleEpochError:
+                return 0
 
             if once:
                 return 0 if ok else 1
@@ -525,14 +585,21 @@ def run_syncd(
                 if not _pid_alive(parent_pid):
                     woke["stop"] = True
                     break
+                cur_scope, cur_epoch = model.load_active_scope(cdir)
+                if cur_epoch != my_epoch or cur_scope != scope:
+                    woke["stop"] = True
+                    break
                 time.sleep(min(0.4, max(0.05, deadline - time.monotonic())))
         return 0
     finally:
-        for fname in ("syncd.pid", "syncd.scope"):
-            try:
-                os.unlink(cdir / fname)
-            except OSError:
-                pass
+        # Only unlink pid/scope if we still own them
+        cur_pid, _ = _read_running_syncd(cdir)
+        if cur_pid == os.getpid():
+            for fname in ("syncd.pid", "syncd.scope"):
+                try:
+                    os.unlink(cdir / fname)
+                except OSError:
+                    pass
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         except OSError:

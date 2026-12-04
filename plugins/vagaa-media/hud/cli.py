@@ -103,14 +103,36 @@ def install_statusline(
                 if not bak.exists():
                     shutil.copy2(sp, bak)
                 entry["backup"] = str(bak)
-            # Record original pre-HUD statusLine object once so uninstall restores all fields verbatim
+            # Refresh original pre-HUD metadata whenever user replaced statusLine with a non-HUD command
             meta_p = _install_meta_path(cdir, cl)
-            if not meta_p.exists() and (not prev_cmd or "vagaa-hud-line" not in str(prev_cmd)):
+            if not prev_cmd or "vagaa-hud-line" not in str(prev_cmd):
                 model.atomic_write_text(
                     meta_p,
-                    json.dumps({"schema_version": 1, "client": cl, "original_statusLine": prev_sl}, ensure_ascii=False) + "\n",
+                    json.dumps(
+                        {
+                            "schema_version": 2,
+                            "client": cl,
+                            "settings_path": str(sp.resolve()),
+                            "installed_command": new_cmd,
+                            "original_statusLine": prev_sl,
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n",
                     mode=0o600,
                 )
+            else:
+                # Re-installing over an existing HUD wrapper: update installed_command while keeping original_statusLine
+                raw_meta = model.read_regular_file(meta_p, max_bytes=8192)
+                if raw_meta:
+                    try:
+                        mdoc = json.loads(raw_meta)
+                        if isinstance(mdoc, dict):
+                            mdoc["installed_command"] = new_cmd
+                            mdoc["settings_path"] = str(sp.resolve())
+                            model.atomic_write_text(meta_p, json.dumps(mdoc, ensure_ascii=False) + "\n", mode=0o600)
+                    except ValueError:
+                        pass
             data["statusLine"] = new_sl
             model.atomic_write_text(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=0o600)
             entry["applied"] = True
@@ -145,7 +167,12 @@ def uninstall_statusline(
         if meta_raw:
             try:
                 meta_doc = json.loads(meta_raw)
-                if isinstance(meta_doc, dict) and "original_statusLine" in meta_doc:
+                if (
+                    isinstance(meta_doc, dict)
+                    and "original_statusLine" in meta_doc
+                    and meta_doc.get("settings_path") in (None, str(sp.resolve()))
+                    and meta_doc.get("installed_command") in (None, prev_cmd)
+                ):
                     orig_obj = meta_doc["original_statusLine"]
                     if isinstance(orig_obj, dict):
                         restored = orig_obj
@@ -299,13 +326,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "desktop":
         if args.demo:
-            cfg = model.load_mode(cdir)
-            if cfg["mode"] == "off":
-                cfg = model.save_mode(mode="drawer", cache_dir=cdir)
-            render.write_rendered_artifacts(model.demo_snapshot(), cache_dir=cdir, mode_cfg=cfg)
-        if args.open:
-            _open_browser_app(f"http://127.0.0.1:{args.port}/")
-        return companion.serve_forever(cache_dir=cdir, port=args.port)
+            with model.publish_lock(cdir):
+                cfg = model.load_mode(cdir)
+                if cfg["mode"] == "off":
+                    cfg = model.save_mode(mode="drawer", cache_dir=cdir)
+                render.write_rendered_artifacts(model.demo_snapshot(), cache_dir=cdir, mode_cfg=cfg)
+        return companion.serve_forever(
+            cache_dir=cdir,
+            port=args.port,
+            on_ready=(_open_browser_app if args.open else None),
+        )
 
     if args.cmd == "install":
         clients = ["claude", "sema"] if args.client == "both" else [args.client]

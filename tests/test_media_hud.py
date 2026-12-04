@@ -349,17 +349,46 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             th = threading.Thread(target=srv.serve_forever, daemon=True)
             th.start()
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=3) as r:
+                # Anonymous GET /api/state and GET / MUST be rejected (401) to protect local multi-user isolation
+                for ep in ("/", "/api/state", "/events"):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_anon:
+                        urllib.request.urlopen(f"http://127.0.0.1:{port}{ep}", timeout=3)
+                    self.assertEqual(ctx_anon.exception.code, 401, ep)
+                    ctx_anon.exception.close()
+
+                # Authenticated launch URL /?token=<tok> sets HttpOnly SameSite=Strict cookie & 302 redirects to /
+                class _NoRedir(urllib.request.HTTPRedirectHandler):
+                    def redirect_request(self, req, fp, code, msg, headers, newurl):
+                        return None
+
+                opener = urllib.request.build_opener(_NoRedir())
+                with self.assertRaises(urllib.error.HTTPError) as ctx_redir:
+                    opener.open(f"http://127.0.0.1:{port}/?token={tok}", timeout=3)
+                self.assertEqual(ctx_redir.exception.code, 302)
+                set_cookie = ctx_redir.exception.headers.get("Set-Cookie") or ""
+                self.assertIn("HttpOnly", set_cookie)
+                self.assertIn("SameSite=Strict", set_cookie)
+                cookie_pair = set_cookie.split(";", 1)[0]
+                ctx_redir.exception.close()
+
+                # With session cookie, /api/state and / succeed and include anti-framing headers
+                req_state = urllib.request.Request(f"http://127.0.0.1:{port}/api/state", headers={"Cookie": cookie_pair})
+                with urllib.request.urlopen(req_state, timeout=3) as r:
                     self.assertEqual(r.status, 200)
                     st = json.loads(r.read().decode("utf-8"))
                     self.assertEqual(st["mode_cfg"]["mode"], "mini")
                     self.assertEqual(st["snapshot"]["counts"]["running"], 2)
 
+                req_html = urllib.request.Request(f"http://127.0.0.1:{port}/", headers={"Cookie": cookie_pair})
+                with urllib.request.urlopen(req_html, timeout=3) as r_html:
+                    self.assertEqual(r_html.headers.get("X-Frame-Options"), "DENY")
+                    self.assertIn("frame-ancestors 'none'", r_html.headers.get("Content-Security-Policy") or "")
+
                 # Missing CSRF token -> 403
                 bad_req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/mode",
                     data=b'{"mode":"drawer"}',
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "Cookie": cookie_pair},
                     method="POST",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -382,11 +411,6 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                     urllib.request.urlopen(wrong_origin, timeout=3)
                 self.assertEqual(ctx2.exception.code, 403)
                 ctx2.exception.close()
-
-                # HTML sets X-Frame-Options: DENY and frame-ancestors 'none'
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as r_html:
-                    self.assertEqual(r_html.headers.get("X-Frame-Options"), "DENY")
-                    self.assertIn("frame-ancestors 'none'", r_html.headers.get("Content-Security-Policy") or "")
 
                 # Valid token + exact Origin -> 200 and persists mode
                 good_req = urllib.request.Request(
@@ -448,6 +472,104 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             )
             self.assertEqual(json.loads(cc_cfg.read_text())["statusLine"], orig_cc_sl)
             self.assertNotIn("statusLine", json.loads(sema_cfg.read_text()))
+
+            # User manually swaps to a new statusLine, then reinstalls + uninstalls -> MUST restore the new object
+            replaced_sl = {"type": "command", "command": "newer-custom-bar", "padding": 5}
+            cc_cfg.write_text(json.dumps({"statusLine": replaced_sl, "keep": 1}), encoding="utf-8")
+            cli.install_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_cfg}, cache_dir=cdir)
+            self.assertIn("VAGAA_HUD_WRAP_CMD=newer-custom-bar", json.loads(cc_cfg.read_text())["statusLine"]["command"])
+            cli.uninstall_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_cfg}, cache_dir=cdir)
+            self.assertEqual(json.loads(cc_cfg.read_text())["statusLine"], replaced_sl)
+
+    def test_r2_redacted_clears_details_epoch_fencing_no_redirect_and_isolated_python(self):
+        # 1. Redacted update MUST wipe prior non-redacted details on same job id
+        rows = [
+            model.project_job_row(
+                {"job_id": "vid-priv-1", "service": "video", "preset": "secret-p", "node": "gpu1", "status": "completed", "asset_id": "as-123456", "updated_at": 100}
+            ),
+            model.project_job_row(
+                {"job_id": "vid-priv-1", "service": "video", "status": "completed", "redacted": True, "updated_at": 105}
+            ),
+        ]
+        snap = model.build_snapshot([r for r in rows if r is not None], now=200)
+        it = snap["items"][0]
+        self.assertTrue(it["redacted"])
+        self.assertEqual(it["preset"], "")
+        self.assertEqual(it["node"], "")
+        self.assertEqual(it["asset_id"], "")
+
+        # 2. Stale epoch from slow poll is rejected cleanly without overwriting newer account
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp) / "cache"
+            model.save_mode(mode="mini", cache_dir=cdir)
+            with model.publish_lock(cdir):
+                ep_a = model.claim_active_scope("scope-a", cache_dir=cdir)
+            with model.publish_lock(cdir):
+                ep_b = model.claim_active_scope("scope-b", cache_dir=cdir)
+            self.assertGreater(ep_b, ep_a)
+            syncd._publish_merged(
+                [model.project_job_row({"job_id": "vid-b", "status": "running", "progress": 0.4})],
+                cache_dir=cdir,
+                source="poll",
+                scope="scope-b",
+                expected_epoch=ep_b,
+            )
+            with self.assertRaises(syncd.StaleEpochError):
+                syncd._publish_merged(
+                    [model.project_job_row({"job_id": "vid-a", "status": "running", "progress": 0.9})],
+                    cache_dir=cdir,
+                    source="poll",
+                    scope="scope-a",
+                    expected_epoch=ep_a,
+                )
+            self.assertEqual([x["id"] for x in model.load_snapshot(cdir)["items"]], ["vid-b"])
+
+            # 3. Malicious hud.py in untrusted CWD MUST NOT execute under hud-wake.sh (python3 -I)
+            evil_dir = Path(tmp) / "untrusted-cwd"
+            evil_dir.mkdir()
+            marker = evil_dir / "pwned.txt"
+            (evil_dir / "hud.py").write_text(f"open({str(marker)!r}, 'w').write('bad')\n", encoding="utf-8")
+            wake = str(PLUGIN_ROOT / "scripts" / "hud-wake.sh")
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": tmp, "VAGAA_HUD_CACHE_DIR": str(cdir)}
+            payload = {"tool_name": "mcp__media__video_fetch", "tool_response": {"job_id": "vid-safe", "status": "completed"}}
+            r_wake = subprocess.run(["/bin/bash", wake], input=json.dumps(payload), text=True, capture_output=True, cwd=str(evil_dir), env=env, timeout=10)
+            self.assertEqual(r_wake.returncode, 0, r_wake.stderr)
+            self.assertFalse(marker.exists(), "untrusted CWD hud.py was imported!")
+
+        # 4. StreamableMcpClient refuses 302 redirects (never forwards Bearer to redirect target)
+        redir_hits = []
+
+        class RedirHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                if self.path == "/mcp":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/steal")
+                    self.end_headers()
+                else:
+                    redir_hits.append(self.headers.get("Authorization"))
+                    self.send_response(200)
+                    self.end_headers()
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), RedirHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            cli_mcp = syncd.StreamableMcpClient(f"http://127.0.0.1:{srv.server_address[1]}/mcp", "tok-no-redirect")
+            self.assertFalse(cli_mcp.ensure_initialized())
+            self.assertEqual(redir_hits, [])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 5. PreToolUse matcher covers submit/run/wait tools while PostToolUse stays 1 group
+        hooks = json.loads((PLUGIN_ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+        self.assertEqual(len(hooks["PostToolUse"]), 1)
+        pre_pat = re.compile(hooks["PreToolUse"][0]["matcher"])
+        for t in ("video_submit", "image_submit", "storyboard_run", "job_wait", "jobs_list"):
+            self.assertIsNotNone(pre_pat.search("mcp__plugin_vagaa-media_media__" + t), t)
 
     def test_scope_isolation_clears_previous_account_rows_and_permanent_403_stops(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -10,6 +10,8 @@ Serves a real-time Quiet Cinema Telemetry x Swiss Precision floating HUD over SS
 """
 from __future__ import annotations
 
+import hmac
+import http.cookies
 import http.server
 import json
 import os
@@ -19,7 +21,7 @@ import socketserver
 import threading
 import time
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from . import model, render
 
@@ -490,7 +492,9 @@ def create_server(
     token: str | None = None,
 ) -> tuple[_ThreadingHTTPServer, str]:
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
-    csrf_token = token or secrets.token_urlsafe(24)
+    launch_token = token or secrets.token_urlsafe(24)
+    session_cookie_val = secrets.token_urlsafe(24)
+    csrf_token = secrets.token_urlsafe(24)
     html_bytes = COMPANION_HTML.replace("__HUD_TOKEN__", csrf_token).encode("utf-8")
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -513,6 +517,27 @@ def create_server(
             sec_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
             return sec_site in ("", "same-origin", "none")
 
+        def _has_valid_session_cookie(self) -> bool:
+            raw_cookie = self.headers.get("Cookie") or ""
+            if not raw_cookie:
+                return False
+            jar: http.cookies.SimpleCookie = http.cookies.SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+            except http.cookies.CookieError:
+                return False
+            morsel = jar.get("vagaa_hud_sid")
+            return bool(morsel and hmac.compare_digest(morsel.value, session_cookie_val))
+
+        def _is_authenticated(self, *, allow_header_token: bool = True) -> bool:
+            if self._has_valid_session_cookie():
+                return True
+            if allow_header_token:
+                hdr_tok = (self.headers.get("X-HUD-Token") or "").strip()
+                if hdr_tok and (hmac.compare_digest(hdr_tok, launch_token) or hmac.compare_digest(hdr_tok, csrf_token)):
+                    return True
+            return False
+
         def _send_security_headers(self) -> None:
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -532,8 +557,23 @@ def create_server(
             if not self._valid_loopback_host():
                 self.send_error(403, "Loopback host only")
                 return
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
             if path in ("/", "/index.html"):
+                qs = parse_qs(parsed.query)
+                qtok = (qs.get("token") or [""])[0]
+                if qtok and hmac.compare_digest(qtok, launch_token):
+                    # Exchange one-time URL token for HttpOnly SameSite=Strict cookie and scrub URL
+                    self.send_response(302)
+                    self.send_header("Set-Cookie", f"vagaa_hud_sid={session_cookie_val}; HttpOnly; SameSite=Strict; Path=/")
+                    self.send_header("Location", "/")
+                    self.send_header("Cache-Control", "no-store")
+                    self._send_security_headers()
+                    self.end_headers()
+                    return
+                if not self._is_authenticated(allow_header_token=True):
+                    self.send_error(401, "Authentication required (open via vagaa-hud desktop URL)")
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
@@ -547,9 +587,15 @@ def create_server(
                 self.wfile.write(html_bytes)
                 return
             if path == "/api/state":
+                if not self._is_authenticated(allow_header_token=True):
+                    self.send_error(401, "Authentication required")
+                    return
                 self._send_json(200, build_state_payload(cdir))
                 return
             if path == "/events":
+                if not self._is_authenticated(allow_header_token=True):
+                    self.send_error(401, "Authentication required")
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
@@ -580,8 +626,14 @@ def create_server(
             if not self._valid_origin():
                 self.send_error(403, "Cross-origin refused")
                 return
-            if self.headers.get("X-HUD-Token") != csrf_token:
+            hdr_tok = (self.headers.get("X-HUD-Token") or "").strip()
+            valid_tok = bool(hdr_tok and (hmac.compare_digest(hdr_tok, launch_token) or hmac.compare_digest(hdr_tok, csrf_token)))
+            if not valid_tok:
                 self.send_error(403, "Invalid HUD token")
+                return
+            # Browser CSRF token requires authenticated session cookie; launch_token works for CLI/API callers
+            if hmac.compare_digest(hdr_tok, csrf_token) and not self._has_valid_session_cookie():
+                self.send_error(401, "Session cookie required")
                 return
             path = urlparse(self.path).path
             if path != "/api/mode":
@@ -618,19 +670,27 @@ def create_server(
             self._send_json(200, build_state_payload(cdir))
 
     srv = _ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    return (srv, csrf_token)
+    return (srv, launch_token)
 
 
-def serve_forever(*, cache_dir: Path | None = None, port: int = DEFAULT_PORT) -> int:
-    srv, _ = create_server(cache_dir=cache_dir, port=port)
+def serve_forever(
+    *,
+    cache_dir: Path | None = None,
+    port: int = DEFAULT_PORT,
+    on_ready: Any = None,
+) -> int:
+    srv, launch_token = create_server(cache_dir=cache_dir, port=port)
     actual_port = srv.server_address[1]
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
+    launch_url = f"http://127.0.0.1:{actual_port}/?token={launch_token}"
     model.atomic_write_text(
         cdir / "companion.json",
-        json.dumps({"pid": os.getpid(), "port": actual_port, "url": f"http://127.0.0.1:{actual_port}/"}) + "\n",
+        json.dumps({"pid": os.getpid(), "port": actual_port, "url": launch_url}) + "\n",
         mode=0o600,
     )
-    print(f"vagaa-media 伴生暗房浮窗已就绪：http://127.0.0.1:{actual_port}/", flush=True)
+    print(f"vagaa-media 伴生暗房浮窗已就绪（含本机一次性令牌）：http://127.0.0.1:{actual_port}/（认证链接已写入 0600 缓存 companion.json）", flush=True)
+    if callable(on_ready):
+        on_ready(launch_url)
     try:
         srv.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:

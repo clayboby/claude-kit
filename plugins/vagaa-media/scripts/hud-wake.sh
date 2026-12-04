@@ -4,11 +4,12 @@
 # Security & hygiene invariants:
 #   - Scrubs exported Bash functions and ALL *_PLUGIN_OPTION_* env vars via pure
 #     Bash built-ins before spawning any child process.
+#   - Checks HUD enabled state BEFORE spawning any Python process or handling creds.
+#   - Invokes EVERY Python process in isolated mode (`python3 -I`) loading ONLY
+#     from the resolved trusted PLUGIN_ROOT (immune to untrusted CWD/PYTHONPATH).
 #   - Passes credentials strictly over an anonymous kernel pipe (`builtin printf ... |`),
-#     NEVER via Bash heredocs (which can create /tmp files), NEVER in argv, NEVER on disk.
+#     NEVER via Bash heredocs, NEVER in argv, NEVER on disk.
 #   - Emits nothing to stdout (0 extra tokens injected into the conversation).
-#   - When HUD mode is `off` (or hud-mode.env does not exist yet on SessionStart),
-#     exits 0 immediately with zero background processes spawned.
 set +a
 set -euo pipefail
 
@@ -81,16 +82,7 @@ if ! plugin_scrub_all_opts; then
   exit 0
 fi
 
-URL=""; token=""
-_active_count=$((_has_claude + _has_sema + _has_agy))
-if [ "$_active_count" -eq 1 ]; then
-  if [ "$_has_sema" -eq 1 ]; then URL="$_s_url"; token="$_s_tok"
-  elif [ "$_has_agy" -eq 1 ]; then URL="$_a_url"; token="$_a_tok"
-  else URL="$_c_url"; token="$_c_tok"
-  fi
-fi
-unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok _has_claude _has_sema _has_agy _active_count
-
+# Scrub non-allowlisted exported variables BEFORE touching cache or credentials
 export _scrub_sentinel=1
 _scrub_list="$(builtin compgen -e)" || exit 0
 case "$_scrub_list" in *"_scrub_sentinel"*) ;; *) exit 0 ;; esac
@@ -104,15 +96,9 @@ $_scrub_list
 EOF
 unset -v _scrub_sentinel _scrub_list _scrub_n
 
-_script_src="${BASH_SOURCE[0]}"
-case "$_script_src" in */*) _script_dir_raw="${_script_src%/*}" ;; *) _script_dir_raw="." ;; esac
-SCRIPT_DIR="$(cd "$_script_dir_raw" && pwd -P)"
-PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
-unset -v _script_src _script_dir_raw
-
+# Check opt-in HUD state FIRST (zero Python spawned when disabled/uninitialized!)
 CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/vagaa-media}"
 MODE_FILE="$CACHE_DIR/hud-mode.env"
-
 HUD_MODE=""
 if [ -f "$MODE_FILE" ] && [ ! -L "$MODE_FILE" ]; then
   while IFS='=' builtin read -r _mk _mv; do
@@ -123,30 +109,48 @@ if [ -f "$MODE_FILE" ] && [ ! -L "$MODE_FILE" ]; then
   done < "$MODE_FILE" 2>/dev/null || true
 fi
 unset -v _mk _mv
-if [ "$HUD_MODE" = "off" ]; then
-  unset -v URL token
+if [ -z "$HUD_MODE" ] || [ "$HUD_MODE" = "off" ]; then
+  unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok _has_claude _has_sema _has_agy
   exit 0
 fi
 
-# Compute non-secret scope id in memory via pure pipe (zero disk temp files)
+URL=""; token=""
+_active_count=$((_has_claude + _has_sema + _has_agy))
+if [ "$_active_count" -eq 1 ]; then
+  if [ "$_has_sema" -eq 1 ]; then URL="$_s_url"; token="$_s_tok"
+  elif [ "$_has_agy" -eq 1 ]; then URL="$_a_url"; token="$_a_tok"
+  else URL="$_c_url"; token="$_c_tok"
+  fi
+fi
+unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok _has_claude _has_sema _has_agy _active_count
+
+_script_src="${BASH_SOURCE[0]}"
+case "$_script_src" in */*) _script_dir_raw="${_script_src%/*}" ;; *) _script_dir_raw="." ;; esac
+SCRIPT_DIR="$(cd "$_script_dir_raw" && pwd -P)"
+PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+unset -v _script_src _script_dir_raw
+
+# Compute non-secret scope id in memory via isolated python3 -I + pure pipe
 SCOPE_ID=""
 if [ -n "$URL" ]; then
   SCOPE_ID="$(
     builtin printf '%s\n%s\n' "$URL" "$token" \
-    | PYTHONPATH="$PLUGIN_ROOT" python3 -B -c '
+    | python3 -I -B -c '
 import sys
+sys.path.insert(0, sys.argv[1])
 from hud import model
 u = sys.stdin.readline().rstrip("\n")
 t = sys.stdin.readline().rstrip("\n")
 print(model.compute_scope_id(u, t))
-' 2>/dev/null || true
+' "$PLUGIN_ROOT" 2>/dev/null || true
   )"
 fi
 
-# 1. If stdin has a PostToolUse JSON payload, project it into local snapshot immediately (<30ms)
+# 1. If stdin has a PostToolUse JSON payload, project it immediately via python3 -I (<30ms)
 if [ ! -t 0 ]; then
-  VAGAA_HUD_SCOPE="$SCOPE_ID" PYTHONPATH="$PLUGIN_ROOT" python3 -B -c '
-import json, os, sys
+  python3 -I -B -c '
+import json, sys
+sys.path.insert(0, sys.argv[1])
 from hud import syncd
 raw = sys.stdin.buffer.read(2 * 1024 * 1024 + 1)
 if not raw or len(raw) > 2 * 1024 * 1024:
@@ -156,29 +160,29 @@ try:
 except (UnicodeDecodeError, ValueError):
     sys.exit(0)
 if isinstance(doc, dict) and doc.get("tool_name") and "tool_response" in doc:
-    syncd.ingest_tool_event(doc, scope=os.environ.get("VAGAA_HUD_SCOPE", ""))
-' 2>/dev/null || true
+    syncd.ingest_tool_event(doc, scope=sys.argv[2])
+' "$PLUGIN_ROOT" "$SCOPE_ID" 2>/dev/null || true
 fi
 
-# 2. Launch/wake detached syncd when HUD is enabled and credentials are valid http(s).
-# Uses pure-memory kernel pipe (`builtin printf ... |`); never writes temp files and
-# does NOT bind syncd to this short-lived hook PID (syncd uses bounded idle_exit_s).
-if [ -n "$HUD_MODE" ] && [ -n "$URL" ] && [ -n "$token" ]; then
+# 2. Launch/wake detached syncd using python3 -I and pure-memory pipe (zero temp files)
+if [ -n "$URL" ] && [ -n "$token" ]; then
   case "$URL" in
     http://*|https://*)
       case "$URL" in
         *@*|*\?*|*#*) ;;
         *)
           builtin printf '%s\n%s\n' "$URL" "$token" \
-          | PYTHONPATH="$PLUGIN_ROOT" python3 -B -c '
+          | python3 -I -B -c '
 import json, subprocess, sys
+plugin_root = sys.argv[1]
 url = sys.stdin.readline().rstrip("\n")
 tok = sys.stdin.readline().rstrip("\n")
 if not url or not tok:
     sys.exit(0)
 payload = json.dumps({"url": url, "token": tok}).encode("utf-8")
+runner = "import sys; sys.path.insert(0, sys.argv[1]); from hud import syncd; raise SystemExit(syncd.main_from_stdin())"
 proc = subprocess.Popen(
-    [sys.executable, "-B", "-m", "hud.syncd"],
+    [sys.executable, "-I", "-B", "-c", runner, plugin_root],
     stdin=subprocess.PIPE,
     stdout=subprocess.DEVNULL,
     stderr=subprocess.DEVNULL,
@@ -190,7 +194,7 @@ try:
     proc.stdin.close()
 except OSError:
     pass
-' 2>/dev/null || true
+' "$PLUGIN_ROOT" 2>/dev/null || true
           ;;
       esac
       ;;
