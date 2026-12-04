@@ -1,0 +1,623 @@
+"""Option A+B Fusion Local Desktop Companion HUD (127.0.0.1 only, zero external deps).
+
+Serves a real-time Quiet Cinema Telemetry x Swiss Precision floating HUD over SSE:
+- Warm Darkroom (#080807 / #10100E) default + Silver-Halide Light (#F6F5F1) toggle
+- 4 modes (Off / Micro / Ribbon / Drawer) + Auto-Reveal + H / Esc / 1-4 shortcuts
+- Micro-pulse capsule + hover quick-peek + 4-shot storyboard seam_ssim rail
+- Live Sema 1.0.174 MOD_UI 8-element JSON inspector
+- Strict loopback security: binds 127.0.0.1, verifies Host header, requires per-launch
+  random X-HUD-Token for POST mutations, zero external CDN/fonts/scripts.
+"""
+from __future__ import annotations
+
+import http.server
+import json
+import os
+from pathlib import Path
+import secrets
+import socketserver
+import threading
+import time
+from typing import Any
+from urllib.parse import urlparse
+
+from . import model, render
+
+DEFAULT_PORT = 18791
+
+COMPANION_HTML = r"""<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>vagaa-media · 暗房监视器 HUD</title>
+<style>
+:root {
+  --bg: #080807;
+  --surface: #11110f;
+  --surface-2: #181815;
+  --border: rgba(238, 235, 228, 0.11);
+  --border-strong: rgba(238, 235, 228, 0.22);
+  --ink: #eeebe4;
+  --muted: #98948c;
+  --amber: #e5a93c;
+  --emerald: #3dbe8b;
+  --coral: #e25c52;
+  --champagne: #cbb389;
+  --shadow: 0 18px 48px rgba(0, 0, 0, 0.52);
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+}
+html[data-theme="light"] {
+  --bg: #f6f5f1;
+  --surface: #ffffff;
+  --surface-2: #f0eee8;
+  --border: rgba(22, 22, 20, 0.10);
+  --border-strong: rgba(22, 22, 20, 0.20);
+  --ink: #171715;
+  --muted: #66635c;
+  --amber: #b87c14;
+  --emerald: #1c8a5e;
+  --coral: #c43d34;
+  --champagne: #8a6e3e;
+  --shadow: 0 14px 36px rgba(20, 20, 18, 0.12);
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; min-height: 100%;
+  background: var(--bg); color: var(--ink);
+  font-family: var(--font-sans); font-size: 13px; line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+.shell {
+  max-width: 440px; margin: 0 auto; padding: 12px;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.topbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 10px; border-radius: 12px;
+  background: var(--surface); border: 1px solid var(--border);
+}
+.brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.pulse-dot {
+  width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto;
+  background: var(--muted); transition: background 0.2s ease;
+}
+.pulse-dot.running { background: var(--amber); box-shadow: 0 0 10px var(--amber); animation: breath 1.8s ease-in-out infinite; }
+.pulse-dot.done { background: var(--emerald); }
+.pulse-dot.failed { background: var(--coral); box-shadow: 0 0 10px var(--coral); }
+@keyframes breath { 0%,100% { opacity: 0.45; transform: scale(0.92); } 50% { opacity: 1; transform: scale(1.12); } }
+.brand-title { font-weight: 600; letter-spacing: 0.01em; white-space: nowrap; }
+.brand-sub { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.controls { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; }
+.btn {
+  appearance: none; border: 1px solid var(--border); background: var(--surface-2);
+  color: var(--ink); border-radius: 7px; padding: 4px 8px; font-size: 11px;
+  cursor: pointer; font-family: inherit; transition: border-color 0.15s, background 0.15s;
+}
+.btn:hover { border-color: var(--border-strong); }
+.btn.active { border-color: var(--amber); color: var(--amber); background: rgba(229, 169, 60, 0.10); }
+.btn.icon { padding: 4px 7px; }
+.seg {
+  display: flex; gap: 4px; padding: 4px; border-radius: 10px;
+  background: var(--surface); border: 1px solid var(--border);
+}
+.seg .btn { flex: 1; border: 1px solid transparent; background: transparent; text-align: center; }
+.seg .btn.active { background: var(--surface-2); border-color: var(--border-strong); color: var(--ink); }
+
+.capsule-wrap {
+  position: relative; display: flex; align-items: center; justify-content: space-between;
+  padding: 9px 12px; border-radius: 999px;
+  background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow);
+  cursor: pointer;
+}
+.capsule-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.ring {
+  width: 18px; height: 18px; flex: 0 0 auto; transform: rotate(-90deg);
+}
+.ring circle { fill: none; stroke-width: 2.2; }
+.ring .bg { stroke: var(--border-strong); }
+.ring .fg { stroke: var(--amber); stroke-linecap: round; transition: stroke-dashoffset 0.35s ease; }
+.ring.done .fg { stroke: var(--emerald); }
+.ring.failed .fg { stroke: var(--coral); }
+.capsule-text { font-family: var(--font-mono); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.capsule-meta { font-size: 11px; color: var(--muted); white-space: nowrap; }
+
+.ribbon {
+  padding: 9px 12px; border-radius: 10px;
+  background: var(--surface); border: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.ribbon-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-family: var(--font-mono); font-size: 12px; }
+.track { height: 3px; width: 100%; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
+.track > i { display: block; height: 100%; border-radius: 999px; background: var(--amber); transition: width 0.35s ease; }
+.track > i.done { background: var(--emerald); }
+.track > i.failed { background: var(--coral); }
+.track > i.indet { width: 32%; animation: slide 1.4s ease-in-out infinite; }
+@keyframes slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(350%); } }
+
+.stats {
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+}
+.stat {
+  padding: 7px 8px; border-radius: 9px; background: var(--surface); border: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 1px;
+}
+.stat .k { font-size: 10px; color: var(--muted); }
+.stat .v { font-family: var(--font-mono); font-size: 15px; font-weight: 600; }
+.v.amber { color: var(--amber); } .v.champ { color: var(--champagne); } .v.emerald { color: var(--emerald); } .v.coral { color: var(--coral); }
+
+.list { display: flex; flex-direction: column; gap: 8px; }
+.card {
+  padding: 10px 11px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.card-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.card-id { font-family: var(--font-mono); font-weight: 600; display: flex; align-items: center; gap: 6px; }
+.badge {
+  font-size: 10px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border);
+  color: var(--muted); font-family: var(--font-mono);
+}
+.badge.priv { color: var(--champagne); border-color: rgba(203, 179, 137, 0.38); }
+.badge.running { color: var(--amber); border-color: rgba(229, 169, 60, 0.38); }
+.badge.done { color: var(--emerald); border-color: rgba(61, 190, 139, 0.38); }
+.badge.failed { color: var(--coral); border-color: rgba(226, 92, 82, 0.38); }
+.card-sub { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); font-family: var(--font-mono); }
+.shots { display: grid; grid-template-columns: repeat(2, 1fr); gap: 5px; margin-top: 2px; }
+.shot {
+  padding: 5px 7px; border-radius: 7px; background: var(--surface-2); border: 1px solid var(--border);
+  font-family: var(--font-mono); font-size: 11px; display: flex; justify-content: space-between; gap: 6px;
+}
+.card-foot { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 11px; }
+.err-line { color: var(--coral); font-family: var(--font-mono); font-size: 11px; }
+.empty {
+  padding: 18px 12px; border-radius: 10px; text-align: center;
+  background: var(--surface); border: 1px dashed var(--border); color: var(--muted);
+}
+.modui-box {
+  padding: 9px 10px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border);
+}
+.modui-box pre {
+  margin: 6px 0 0; max-height: 220px; overflow: auto;
+  font-family: var(--font-mono); font-size: 11px; color: var(--muted); white-space: pre-wrap; word-break: break-all;
+}
+.foot {
+  display: flex; justify-content: space-between; align-items: center;
+  font-size: 11px; color: var(--muted); padding: 2px 4px;
+}
+.hidden { display: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  .pulse-dot.running, .track > i.indet { animation: none; }
+  .ring .fg, .track > i { transition: none; }
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="topbar">
+    <div class="brand">
+      <span id="dot" class="pulse-dot"></span>
+      <div>
+        <div class="brand-title">vagaa-media 暗房监视器</div>
+        <div id="conn" class="brand-sub">连接本机快照…</div>
+      </div>
+    </div>
+    <div class="controls">
+      <button id="btnAuto" class="btn" title="有在途/异常任务自动现身，空闲自动隐身">自动显隐</button>
+      <button id="btnModui" class="btn" title="查看实时 Sema 1.0.174 MOD_UI 声明式树">MOD_UI</button>
+      <button id="btnTheme" class="btn icon" title="切换暗房 / 银盐浅色">◐</button>
+    </div>
+  </div>
+
+  <div class="seg" role="tablist" aria-label="HUD 档位">
+    <button class="btn" data-mode="off">Off</button>
+    <button class="btn" data-mode="mini">Micro</button>
+    <button class="btn" data-mode="ribbon">Ribbon</button>
+    <button class="btn" data-mode="drawer">Drawer</button>
+  </div>
+
+  <div id="viewOff" class="empty hidden">HUD 已静默（Off）· CLI 底栏占 0 行 · 按 <kbd>H</kbd> 或点上方档位恢复</div>
+
+  <div id="viewAutoHidden" class="empty hidden">当前无在途或异常任务 · 自动显隐已退居幕后（点 <b>Drawer</b> 或关「自动显隐」可常驻查看）</div>
+
+  <div id="viewCapsule" class="capsule-wrap hidden" title="点击展开 Drawer">
+    <div class="capsule-left">
+      <svg id="capRing" class="ring" viewBox="0 0 20 20">
+        <circle class="bg" cx="10" cy="10" r="8"></circle>
+        <circle id="capArc" class="fg" cx="10" cy="10" r="8" stroke-dasharray="50.26" stroke-dashoffset="50.26"></circle>
+      </svg>
+      <span id="capText" class="capsule-text">—</span>
+    </div>
+    <span id="capMeta" class="capsule-meta">点击展开</span>
+  </div>
+
+  <div id="viewRibbon" class="ribbon hidden">
+    <div class="ribbon-head">
+      <span id="ribLeft">—</span>
+      <span id="ribRight" style="color:var(--muted)">—</span>
+    </div>
+    <div class="track"><i id="ribBar" style="width:0%"></i></div>
+  </div>
+
+  <div id="viewDrawer" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+    <div class="stats">
+      <div class="stat"><span class="k">运行</span><span id="stRun" class="v amber">0</span></div>
+      <div class="stat"><span class="k">排队</span><span id="stQue" class="v champ">0</span></div>
+      <div class="stat"><span class="k">就绪</span><span id="stDone" class="v emerald">0</span></div>
+      <div class="stat"><span class="k">异常</span><span id="stFail" class="v coral">0</span></div>
+    </div>
+    <div id="jobList" class="list"></div>
+  </div>
+
+  <div id="viewModui" class="modui-box hidden">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <span style="font-weight:600;font-size:12px;">Sema 1.0.174 MOD_UI 实时树</span>
+      <div style="display:flex;gap:4px;">
+        <button id="mSurfTerm" class="btn active">terminal</button>
+        <button id="mSurfDesk" class="btn">desktop</button>
+      </div>
+    </div>
+    <pre id="moduiPre">[]</pre>
+  </div>
+
+  <div class="foot">
+    <span>快捷键：<kbd>H</kbd> 切档 · <kbd>Esc</kbd> 收起</span>
+    <span id="updatedAt">—</span>
+  </div>
+</div>
+
+<script>
+const HUD_TOKEN = "__HUD_TOKEN__";
+const MODES = ["off", "mini", "ribbon", "drawer"];
+let state = { mode: "mini", auto_reveal: true, theme: "dark", snapshot: null, modui: { terminal: [], desktop: [] } };
+let showModui = false;
+let moduiSurface = "terminal";
+
+function fmtEta(s) {
+  if (s === null || s === undefined) return "待估";
+  if (s <= 0) return "00:00";
+  const m = Math.floor(s / 60), r = Math.floor(s % 60);
+  return String(m).padStart(2, "0") + ":" + String(r).padStart(2, "0");
+}
+
+function escapeHtml(str) {
+  return String(str || "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+}
+
+async function postControl(patch) {
+  try {
+    const r = await fetch("/api/mode", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-HUD-Token": HUD_TOKEN },
+      body: JSON.stringify(patch),
+    });
+    if (r.ok) {
+      const data = await r.json();
+      applyPayload(data);
+    }
+  } catch (_) {}
+}
+
+function pickPrimary(snap) {
+  if (!snap || !Array.isArray(snap.items)) return null;
+  for (const st of ["running", "failed", "lost", "queued", "queued_local", "completed"]) {
+    const hit = snap.items.find(x => x.status === st);
+    if (hit) return hit;
+  }
+  return snap.items[0] || null;
+}
+
+function applyPayload(p) {
+  if (!p) return;
+  if (p.mode_cfg) {
+    state.mode = p.mode_cfg.mode || "mini";
+    state.auto_reveal = Boolean(p.mode_cfg.auto_reveal);
+    state.theme = p.mode_cfg.theme || "dark";
+  }
+  if ("snapshot" in p) state.snapshot = p.snapshot;
+  if (p.modui) state.modui = p.modui;
+  renderAll();
+}
+
+function renderAll() {
+  document.documentElement.setAttribute("data-theme", state.theme);
+  document.querySelectorAll(".seg .btn").forEach(b => b.classList.toggle("active", b.dataset.mode === state.mode));
+  document.getElementById("btnAuto").classList.toggle("active", state.auto_reveal);
+  document.getElementById("btnModui").classList.toggle("active", showModui);
+
+  const snap = state.snapshot;
+  const counts = (snap && snap.counts) || { running: 0, queued: 0, completed: 0, failed: 0 };
+  const inFlight = (counts.running || 0) + (counts.queued || 0);
+  const failed = counts.failed || 0;
+  const dot = document.getElementById("dot");
+  dot.className = "pulse-dot" + (counts.running > 0 ? " running" : (failed > 0 ? " failed" : (counts.completed > 0 ? " done" : "")));
+
+  const ageS = snap && snap.updated_at ? Math.max(0, Math.round(Date.now() / 1000 - snap.updated_at)) : null;
+  document.getElementById("conn").textContent = snap ? ("来源: " + (snap.source || "local") + (ageS > 15 ? " · 上次状态" : " · 实时")) : "等待本机任务快照";
+  document.getElementById("updatedAt").textContent = ageS !== null ? (ageS + "s 前同步") : "未同步";
+
+  const vOff = document.getElementById("viewOff");
+  const vAuto = document.getElementById("viewAutoHidden");
+  const vCap = document.getElementById("viewCapsule");
+  const vRib = document.getElementById("viewRibbon");
+  const vDrw = document.getElementById("viewDrawer");
+  [vOff, vAuto, vCap, vRib, vDrw].forEach(el => el.classList.add("hidden"));
+
+  const autoHidden = state.auto_reveal && state.mode !== "drawer" && inFlight === 0 && failed === 0;
+  if (state.mode === "off") {
+    vOff.classList.remove("hidden");
+  } else if (autoHidden) {
+    vAuto.classList.remove("hidden");
+  } else {
+    const primary = pickPrimary(snap);
+    const pct = primary && typeof primary.progress === "number" ? primary.progress : null;
+    if (state.mode === "mini") {
+      vCap.classList.remove("hidden");
+      const ring = document.getElementById("capRing");
+      ring.className = "ring" + (counts.running === 0 && failed > 0 ? " failed" : (inFlight === 0 && counts.completed > 0 ? " done" : ""));
+      const C = 50.26;
+      const offset = pct !== null ? C * (1 - pct / 100) : (inFlight > 0 ? C * 0.65 : 0);
+      document.getElementById("capArc").setAttribute("stroke-dashoffset", offset.toFixed(2));
+      const label = inFlight > 0
+        ? (counts.running + " 运行 · " + counts.queued + " 排队" + (primary ? " │ " + primary.short_id + (pct !== null ? " " + pct + "%" : "") : ""))
+        : (failed > 0 ? ("▲ " + failed + " 异常") : ("● " + counts.completed + " 就绪"));
+      document.getElementById("capText").textContent = label + (primary && primary.private ? " 🔒" : "");
+      document.getElementById("capMeta").textContent = primary && inFlight > 0 ? fmtEta(primary.eta_s) : "展开";
+    } else if (state.mode === "ribbon") {
+      vRib.classList.remove("hidden");
+      const left = primary ? ((primary.short_id || "JOB") + (primary.preset ? " · " + primary.preset : "") + (primary.private ? " 🔒" : "")) : "media 待命";
+      const right = primary ? ((pct !== null ? pct + "%" : "处理中") + " · " + fmtEta(primary.eta_s)) : "—";
+      document.getElementById("ribLeft").textContent = left;
+      document.getElementById("ribRight").textContent = right;
+      const bar = document.getElementById("ribBar");
+      bar.className = failed > 0 && inFlight === 0 ? "failed" : (inFlight === 0 && counts.completed > 0 ? "done" : (pct === null && inFlight > 0 ? "indet" : ""));
+      bar.style.width = pct !== null ? pct + "%" : (inFlight === 0 && counts.completed > 0 ? "100%" : "32%");
+    } else if (state.mode === "drawer") {
+      vDrw.classList.remove("hidden");
+      document.getElementById("stRun").textContent = counts.running || 0;
+      document.getElementById("stQue").textContent = counts.queued || 0;
+      document.getElementById("stDone").textContent = counts.completed || 0;
+      document.getElementById("stFail").textContent = counts.failed || 0;
+      const list = document.getElementById("jobList");
+      const items = (snap && snap.items) || [];
+      if (!items.length) {
+        list.innerHTML = '<div class="empty">当前无在途或近期媒体任务</div>';
+      } else {
+        list.innerHTML = items.map(it => {
+          const stCls = it.status === "running" ? "running" : (it.status === "completed" ? "done" : (["failed","lost","cancelled"].includes(it.status) ? "failed" : ""));
+          const pVal = typeof it.progress === "number" ? it.progress : null;
+          const metric = it.shots_total ? (it.shots_done + "/" + it.shots_total + " 镜") : (pVal !== null ? pVal + "%" : it.status);
+          const shotsHtml = (it.shots && it.shots.length)
+            ? '<div class="shots">' + it.shots.map(sh => {
+                const g = sh.status === "completed" || sh.status === "done" ? "✓" : (sh.status === "running" ? "▸" : "○");
+                const rv = typeof sh.review_overall === "number" ? (" " + sh.review_overall.toFixed(1)) : "";
+                const ss = typeof sh.seam_ssim === "number" ? (" ssim " + sh.seam_ssim.toFixed(2)) : "";
+                return '<div class="shot"><span>S' + String(sh.idx).padStart(2, "0") + " " + g + '</span><span>' + escapeHtml(rv + ss || sh.status) + '</span></div>';
+              }).join("") + '</div>'
+            : "";
+          const assetBtn = it.asset_id
+            ? '<button class="btn copy-btn" data-copy="' + escapeHtml(it.asset_id) + '">复制 ' + escapeHtml(it.asset_id) + '</button>'
+            : "";
+          const errHtml = it.error_short ? '<div class="err-line">▲ ' + escapeHtml(it.error_short) + '</div>' : "";
+          const barW = pVal !== null ? pVal + "%" : (it.status === "completed" ? "100%" : "28%");
+          const barCls = stCls === "done" ? "done" : (stCls === "failed" ? "failed" : (pVal === null && stCls === "running" ? "indet" : ""));
+          return '<div class="card">'
+            + '<div class="card-top"><div class="card-id">' + escapeHtml(it.short_id) + ' <span class="badge ' + stCls + '">' + escapeHtml(it.status) + '</span>' + (it.private ? ' <span class="badge priv">🔒 本地私密</span>' : '') + '</div><span style="font-family:var(--font-mono);font-size:12px;">' + escapeHtml(metric) + '</span></div>'
+            + '<div class="track"><i class="' + barCls + '" style="width:' + barW + '"></i></div>'
+            + '<div class="card-sub"><span>' + escapeHtml([it.service, it.preset, it.node].filter(Boolean).join(" · ")) + '</span><span>ETA ' + escapeHtml(fmtEta(it.eta_s)) + '</span></div>'
+            + shotsHtml + errHtml
+            + (assetBtn ? '<div class="card-foot"><span>已入资产库</span>' + assetBtn + '</div>' : '')
+            + '</div>';
+        }).join("");
+        list.querySelectorAll(".copy-btn").forEach(btn => {
+          btn.addEventListener("click", () => {
+            if (navigator.clipboard) navigator.clipboard.writeText(btn.dataset.copy).catch(() => {});
+            const prev = btn.textContent;
+            btn.textContent = "已复制";
+            setTimeout(() => { btn.textContent = prev; }, 1000);
+          });
+        });
+      }
+    }
+  }
+
+  const mBox = document.getElementById("viewModui");
+  mBox.classList.toggle("hidden", !showModui);
+  if (showModui) {
+    document.getElementById("mSurfTerm").classList.toggle("active", moduiSurface === "terminal");
+    document.getElementById("mSurfDesk").classList.toggle("active", moduiSurface === "desktop");
+    document.getElementById("moduiPre").textContent = JSON.stringify((state.modui && state.modui[moduiSurface]) || [], null, 2);
+  }
+}
+
+document.querySelectorAll(".seg .btn").forEach(b => b.addEventListener("click", () => postControl({ mode: b.dataset.mode })));
+document.getElementById("viewCapsule").addEventListener("click", () => postControl({ mode: "drawer" }));
+document.getElementById("btnAuto").addEventListener("click", () => postControl({ auto_reveal: !state.auto_reveal }));
+document.getElementById("btnTheme").addEventListener("click", () => postControl({ theme: state.theme === "dark" ? "light" : "dark" }));
+document.getElementById("btnModui").addEventListener("click", () => { showModui = !showModui; renderAll(); });
+document.getElementById("mSurfTerm").addEventListener("click", () => { moduiSurface = "terminal"; renderAll(); });
+document.getElementById("mSurfDesk").addEventListener("click", () => { moduiSurface = "desktop"; renderAll(); });
+
+document.addEventListener("keydown", (e) => {
+  if (e.isComposing || ["INPUT", "TEXTAREA", "SELECT"].includes((e.target && e.target.tagName) || "")) return;
+  if (e.key === "h" || e.key === "H") {
+    const next = MODES[(MODES.indexOf(state.mode) + 1) % MODES.length];
+    postControl({ mode: next });
+  } else if (e.key === "Escape") {
+    postControl({ mode: "mini" });
+  } else if (["1", "2", "3", "4"].includes(e.key)) {
+    postControl({ mode: MODES[Number(e.key) - 1] });
+  }
+});
+
+async function bootstrap() {
+  try {
+    const r = await fetch("/api/state");
+    if (r.ok) applyPayload(await r.json());
+  } catch (_) {}
+  const es = new EventSource("/events");
+  es.onmessage = (ev) => {
+    try { applyPayload(JSON.parse(ev.data)); } catch (_) {}
+  };
+}
+bootstrap();
+</script>
+</body>
+</html>
+"""
+
+
+def build_state_payload(cache_dir: Path) -> dict[str, Any]:
+    mcfg = model.load_mode(cache_dir)
+    snap = model.load_snapshot(cache_dir)
+    modui = {
+        "terminal": render.render_modui_bundle(snap, surface="terminal", mode=mcfg["mode"], auto_reveal=mcfg["auto_reveal"]),
+        "desktop": render.render_modui_bundle(snap, surface="desktop", mode=mcfg["mode"], auto_reveal=mcfg["auto_reveal"]),
+    }
+    return {"mode_cfg": mcfg, "snapshot": snap, "modui": modui}
+
+
+class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def create_server(
+    *,
+    cache_dir: Path | None = None,
+    port: int = DEFAULT_PORT,
+    token: str | None = None,
+) -> tuple[_ThreadingHTTPServer, str]:
+    cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
+    csrf_token = token or secrets.token_urlsafe(24)
+    html_bytes = COMPANION_HTML.replace("__HUD_TOKEN__", csrf_token).encode("utf-8")
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _valid_loopback_host(self) -> bool:
+            host = (self.headers.get("Host") or "").split(":")[0].lower()
+            return host in ("127.0.0.1", "localhost")
+
+        def _send_json(self, code: int, obj: dict[str, Any]) -> None:
+            raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if not self._valid_loopback_host():
+                self.send_error(403, "Loopback host only")
+                return
+            path = urlparse(self.path).path
+            if path in ("/", "/index.html"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self';")
+                self.send_header("Content-Length", str(len(html_bytes)))
+                self.end_headers()
+                self.wfile.write(html_bytes)
+                return
+            if path == "/api/state":
+                self._send_json(200, build_state_payload(cdir))
+                return
+            if path == "/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                last_sig = ""
+                try:
+                    while True:
+                        payload = build_state_payload(cdir)
+                        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                        if raw != last_sig:
+                            self.wfile.write(f"data: {raw}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                            last_sig = raw
+                        else:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                        time.sleep(0.6)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+            self.send_error(404)
+
+        def do_POST(self) -> None:
+            if not self._valid_loopback_host():
+                self.send_error(403, "Loopback host only")
+                return
+            origin = self.headers.get("Origin")
+            if origin:
+                p = urlparse(origin)
+                if p.hostname not in ("127.0.0.1", "localhost"):
+                    self.send_error(403, "Cross-origin refused")
+                    return
+            if self.headers.get("X-HUD-Token") != csrf_token:
+                self.send_error(403, "Invalid HUD token")
+                return
+            path = urlparse(self.path).path
+            if path != "/api/mode":
+                self.send_error(404)
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self.send_error(400)
+                return
+            if length <= 0 or length > 4096:
+                self.send_error(400)
+                return
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                self.send_error(400)
+                return
+            if not isinstance(body, dict):
+                self.send_error(400)
+                return
+            try:
+                new_cfg = model.save_mode(
+                    mode=body.get("mode"),
+                    auto_reveal=body.get("auto_reveal"),
+                    theme=body.get("theme"),
+                    cache_dir=cdir,
+                )
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            render.write_rendered_artifacts(model.load_snapshot(cdir), cache_dir=cdir, mode_cfg=new_cfg)
+            self._send_json(200, build_state_payload(cdir))
+
+    srv = _ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return (srv, csrf_token)
+
+
+def serve_forever(*, cache_dir: Path | None = None, port: int = DEFAULT_PORT) -> int:
+    srv, _ = create_server(cache_dir=cache_dir, port=port)
+    actual_port = srv.server_address[1]
+    cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
+    model.atomic_write_text(
+        cdir / "companion.json",
+        json.dumps({"pid": os.getpid(), "port": actual_port, "url": f"http://127.0.0.1:{actual_port}/"}) + "\n",
+        mode=0o600,
+    )
+    print(f"vagaa-media 伴生暗房浮窗已就绪：http://127.0.0.1:{actual_port}/", flush=True)
+    try:
+        srv.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        try:
+            os.unlink(cdir / "companion.json")
+        except OSError:
+            pass
+    return 0

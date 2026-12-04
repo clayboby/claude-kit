@@ -1,0 +1,63 @@
+#!/bin/sh
+# Ultra-fast POSIX statusLine reader for vagaa-media HUD (<10 ms warm, zero network, zero Python).
+# Reads only regular non-symlink pre-rendered files in ~/.cache/vagaa-media.
+# Preserves an existing user statusLine command when VAGAA_HUD_WRAP_CMD is set.
+set -eu
+
+CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/vagaa-media}"
+WRAP_OUT=""
+
+if [ -n "${VAGAA_HUD_WRAP_CMD:-}" ]; then
+  # Pass host stdin JSON through to the wrapped user statusLine command.
+  WRAP_OUT="$(sh -c "$VAGAA_HUD_WRAP_CMD" 2>/dev/null || true)"
+  WRAP_OUT="${WRAP_OUT%%
+*}"
+fi
+
+HUD_OUT=""
+if [ -d "$CACHE_DIR" ] && [ ! -L "$CACHE_DIR" ]; then
+  MODE_FILE="$CACHE_DIR/hud-mode.env"
+  HUD_MODE="mini"
+  if [ -f "$MODE_FILE" ] && [ ! -L "$MODE_FILE" ]; then
+    # Parse HUD_MODE safely with pure shell read (zero subprocesses, never sourced).
+    while IFS='=' read -r _k _v; do
+      if [ "$_k" = "HUD_MODE" ]; then
+        case "$_v" in
+          off|mini|ribbon|drawer) HUD_MODE="$_v" ;;
+        esac
+        break
+      fi
+    done < "$MODE_FILE" 2>/dev/null || true
+  fi
+
+  if [ "$HUD_MODE" != "off" ]; then
+    case "$HUD_MODE" in
+      ribbon|drawer) TARGET="$CACHE_DIR/statusline-ribbon.ansi" ;;
+      *) TARGET="$CACHE_DIR/statusline-mini.ansi" ;;
+    esac
+    STALE_TARGET="$CACHE_DIR/statusline-stale.ansi"
+
+    if [ -f "$TARGET" ] && [ ! -L "$TARGET" ]; then
+      MTIME="$(stat -f %m "$TARGET" 2>/dev/null || stat -c %Y "$TARGET" 2>/dev/null || echo 0)"
+      NOW="$(date +%s 2>/dev/null || echo 0)"
+      AGE=$((NOW - MTIME))
+      if [ "$AGE" -lt 0 ]; then
+        AGE=0
+      fi
+      if [ "$AGE" -le 15 ]; then
+        IFS= read -r HUD_OUT < "$TARGET" 2>/dev/null || true
+      elif [ "$AGE" -le 60 ] && [ -f "$STALE_TARGET" ] && [ ! -L "$STALE_TARGET" ]; then
+        IFS= read -r HUD_OUT < "$STALE_TARGET" 2>/dev/null || true
+      fi
+    fi
+  fi
+fi
+
+if [ -n "$WRAP_OUT" ] && [ -n "$HUD_OUT" ]; then
+  printf '%s │ %s\n' "$WRAP_OUT" "$HUD_OUT"
+elif [ -n "$WRAP_OUT" ]; then
+  printf '%s\n' "$WRAP_OUT"
+elif [ -n "$HUD_OUT" ]; then
+  printf '%s\n' "$HUD_OUT"
+fi
+exit 0

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Zero-token CLI wrapper for vagaa-media HUD.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+PYTHONPATH="$PLUGIN_ROOT${PYTHONPATH:+:$PYTHONPATH}" exec python3 -B -m hud.cli "$@"

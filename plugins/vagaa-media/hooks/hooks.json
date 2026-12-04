@@ -1,5 +1,5 @@
 {
-  "description": "Checks the media gateway at session start, and relays the stable asset-library URL after every media fetch or tts call.",
+  "description": "Checks the media gateway at session start, relays stable asset-library URLs after fetch/tts, and wakes the opt-in local status HUD without injecting model context.",
   "hooks": {
     "SessionStart": [
       {
@@ -8,6 +8,11 @@
             "type": "command",
             "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/preflight.sh\"",
             "timeout": 15
+          },
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/hud-wake.sh\"",
+            "timeout": 5
           }
         ]
       }
@@ -20,6 +25,11 @@
             "type": "command",
             "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/asset-notify.sh\"",
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/hud-wake.sh\"",
+            "timeout": 5
           }
         ]
       }

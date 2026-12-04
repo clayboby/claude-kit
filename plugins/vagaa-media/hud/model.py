@@ -1,0 +1,596 @@
+"""Pure state projection, strict allowlist, explicit progress math, and atomic cache I/O.
+
+Zero external dependencies (Python 3 stdlib only). Never persists prompts, tokens,
+or signed presigned URLs. Cache directory is enforced 0700 and files 0600.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import time
+from typing import Any
+
+SCHEMA_VERSION = 1
+VALID_MODES = ("off", "mini", "ribbon", "drawer")
+MODE_ALIASES = {
+    "off": "off",
+    "hide": "off",
+    "none": "off",
+    "mini": "mini",
+    "micro": "mini",
+    "pill": "mini",
+    "whisper": "mini",
+    "min": "mini",
+    "ribbon": "ribbon",
+    "bar": "ribbon",
+    "drawer": "drawer",
+    "open": "drawer",
+    "inspector": "drawer",
+    "full": "drawer",
+}
+
+ACTIVE_STATUSES = frozenset({"running", "queued", "queued_local"})
+RUNNING_STATUSES = frozenset({"running"})
+QUEUED_STATUSES = frozenset({"queued", "queued_local"})
+DONE_STATUSES = frozenset({"completed", "done"})
+FAILED_STATUSES = frozenset({"failed", "lost", "cancelled", "canceled", "error"})
+
+MAX_ITEMS = 12
+MAX_SHOTS = 8
+MAX_SNAPSHOT_BYTES = 64 * 1024
+STALE_AFTER_S = 15.0
+EXPIRE_AFTER_S = 60.0
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_SPACE_RE = re.compile(r"\s+")
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,80}\Z")
+_SENSITIVE_URL_RE = re.compile(r"https?://\S+", re.I)
+
+
+def default_cache_dir() -> Path:
+    override = os.environ.get("VAGAA_HUD_CACHE_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        return Path(xdg).expanduser() / "vagaa-media"
+    return Path.home() / ".cache" / "vagaa-media"
+
+
+def ensure_secure_dir(path: Path) -> Path:
+    """Create directory with 0700 permissions; refuse symlinks."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink cache path: {path}")
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"Cache path is not a directory: {path}")
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
+
+
+def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
+    """Write regular file atomically via same-dir temp file + fsync + os.replace."""
+    parent = ensure_secure_dir(path.parent)
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {path}")
+    tmp = parent / f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_regular_file(path: Path, max_bytes: int = MAX_SNAPSHOT_BYTES) -> str | None:
+    """Read a regular non-symlink file safely up to max_bytes."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    if st.st_size > max_bytes:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = fh.read(max_bytes + 1)
+    except (OSError, UnicodeDecodeError):
+        return None
+    if len(data.encode("utf-8")) > max_bytes:
+        return None
+    return data
+
+
+def sanitize_text(val: Any, max_len: int = 48) -> str:
+    """Strip ANSI escapes, control characters, and collapse whitespace."""
+    if not isinstance(val, str):
+        return ""
+    s = _ANSI_RE.sub("", val)
+    s = _CTRL_RE.sub(" ", s)
+    s = _SPACE_RE.sub(" ", s).strip()
+    if len(s) > max_len:
+        s = s[: max(1, max_len - 1)].rstrip() + "…"
+    return s
+
+
+def sanitize_error(val: Any, max_len: int = 60) -> str:
+    """Sanitize a short error hint without leaking URLs or raw secrets."""
+    s = sanitize_text(val, max_len=max_len * 2)
+    if not s:
+        return ""
+    s = _SENSITIVE_URL_RE.sub("<url>", s)
+    if len(s) > max_len:
+        s = s[: max_len - 1].rstrip() + "…"
+    return s
+
+
+def sanitize_id(val: Any) -> str:
+    if not isinstance(val, str):
+        return ""
+    s = val.strip()
+    if not s or not _SAFE_ID_RE.match(s):
+        return ""
+    return s
+
+
+def short_id(raw_id: str, service: str = "") -> str:
+    """Compact human-readable tag like V12 / SB04 / IMG8f."""
+    s = sanitize_id(raw_id)
+    if not s:
+        return "—"
+    prefix_map = {
+        "video": "V",
+        "image": "I",
+        "music": "M",
+        "storyboard": "SB",
+        "director": "D",
+        "workflow": "W",
+        "tts": "T",
+        "shot": "S",
+    }
+    pfx = prefix_map.get(service, "")
+    tail = s.split("-")[-1] if "-" in s else s
+    if len(tail) <= 4 and tail.isalnum():
+        return f"{pfx}{tail}" if pfx and not tail.upper().startswith(pfx) else tail.upper()
+    if len(s) <= 8:
+        return s
+    return f"{pfx}{tail[-4:]}" if pfx else s[-6:]
+
+
+def normalize_progress(
+    value: Any,
+    *,
+    unit: str = "fraction",
+    total: Any = None,
+) -> int | None:
+    """Explicitly convert progress to integer [0..100] or None (indeterminate).
+
+    NEVER guesses unit from `value <= 1`: callers MUST specify `unit` in
+    {"fraction", "percent", "ratio", "unknown"}.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if num != num or num in (float("inf"), float("-inf")):
+        return None
+
+    if unit == "fraction":
+        if num < 0.0:
+            return None
+        return max(0, min(100, int(round(num * 100.0))))
+    if unit == "percent":
+        if num < 0.0:
+            return None
+        return max(0, min(100, int(round(num))))
+    if unit == "ratio":
+        if total is None or isinstance(total, bool):
+            return None
+        try:
+            den = float(total)
+        except (TypeError, ValueError):
+            return None
+        if den <= 0.0 or num < 0.0:
+            return None
+        return max(0, min(100, int(round((num / den) * 100.0))))
+    return None
+
+
+def normalize_eta(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if num != num or num < 0.0 or num > 86400.0:
+        return None
+    return int(round(num))
+
+
+def normalize_status(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return "unknown"
+    s = raw.strip().lower()
+    if s in ("running", "in_progress", "processing"):
+        return "running"
+    if s == "queued_local":
+        return "queued_local"
+    if s in ("queued", "pending", "submitted"):
+        return "queued"
+    if s in ("completed", "done", "succeeded", "ok"):
+        return "completed"
+    if s in ("failed", "error"):
+        return "failed"
+    if s in ("lost",):
+        return "lost"
+    if s in ("cancelled", "canceled"):
+        return "cancelled"
+    return "unknown"
+
+
+def normalize_private(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int):
+        return raw != 0
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("1", "true", "yes", "private", "local", "strict")
+    return False
+
+
+def project_job_row(raw: dict[str, Any], *, progress_unit: str = "fraction") -> dict[str, Any] | None:
+    """Project a media-mcp job dict into a safe allowlisted HUD row."""
+    if not isinstance(raw, dict):
+        return None
+    jid = sanitize_id(raw.get("job_id") or raw.get("run_id") or raw.get("id"))
+    if not jid:
+        return None
+
+    redacted = raw.get("redacted") is True
+    service = sanitize_text(raw.get("service") or ("storyboard" if jid.startswith("sb-") else "media"), 16).lower() or "media"
+    status = normalize_status(raw.get("status") or raw.get("state"))
+    is_private = normalize_private(raw.get("private")) or redacted
+
+    # Conservative privacy boundary: redacted rows never carry preset/node/asset/error detail.
+    if redacted:
+        return {
+            "id": jid,
+            "short_id": short_id(jid, service),
+            "service": service,
+            "preset": "",
+            "status": status,
+            "progress": None,
+            "eta_s": None,
+            "private": True,
+            "redacted": True,
+            "node": "",
+            "asset_id": "",
+            "has_artifact": False,
+            "error_short": "",
+            "updated_at": float(raw.get("updated_at") or raw.get("created_at") or 0.0),
+            "shots": [],
+        }
+
+    # Progress handling: storyboard dict vs scalar fraction/percent
+    raw_prog = raw.get("progress")
+    shots_done = None
+    shots_total = None
+    eta_s = normalize_eta(raw.get("eta_s"))
+    if isinstance(raw_prog, dict):
+        shots_done = raw_prog.get("done")
+        shots_total = raw_prog.get("total")
+        progress = normalize_progress(shots_done, unit="ratio", total=shots_total)
+        if eta_s is None:
+            eta_s = normalize_eta(raw_prog.get("eta_s"))
+    else:
+        progress = normalize_progress(raw_prog, unit=progress_unit)
+
+    node = sanitize_text(raw.get("node") or raw.get("backend") or "", 20)
+    # Never expose raw URLs as node names
+    if "://" in node:
+        node = ""
+    preset = sanitize_text(raw.get("preset") or "", 24)
+    asset_id = sanitize_id(raw.get("asset_id"))
+    has_artifact = bool(raw.get("has_artifact") or asset_id or raw.get("minio_key"))
+    error_short = sanitize_error(raw.get("error")) if status in FAILED_STATUSES else ""
+
+    shots: list[dict[str, Any]] = []
+    if isinstance(raw.get("shots"), list):
+        sorted_shots = sorted(
+            [s for s in raw["shots"] if isinstance(s, dict)],
+            key=lambda x: int(x.get("idx", 0)) if isinstance(x.get("idx"), int) else 0,
+        )
+        for s in sorted_shots[:MAX_SHOTS]:
+            rv = s.get("review_overall")
+            rv_num = round(float(rv), 1) if isinstance(rv, (int, float)) and not isinstance(rv, bool) else None
+            ss = s.get("seam_ssim")
+            ss_num = round(float(ss), 3) if isinstance(ss, (int, float)) and not isinstance(ss, bool) else None
+            shots.append(
+                {
+                    "idx": int(s.get("idx", len(shots) + 1)) if isinstance(s.get("idx"), int) else len(shots) + 1,
+                    "status": normalize_status(s.get("status")),
+                    "job_id": sanitize_id(s.get("job_id")),
+                    "review_overall": rv_num,
+                    "seam_ssim": ss_num,
+                    "has_artifact": bool(s.get("has_artifact")),
+                }
+            )
+
+    updated_at = raw.get("updated_at") or raw.get("created_at") or 0.0
+    try:
+        updated_ts = float(updated_at)
+    except (TypeError, ValueError):
+        updated_ts = 0.0
+
+    item: dict[str, Any] = {
+        "id": jid,
+        "short_id": short_id(jid, service),
+        "service": service,
+        "preset": preset,
+        "status": status,
+        "progress": progress,
+        "eta_s": eta_s,
+        "private": is_private,
+        "redacted": False,
+        "node": node,
+        "asset_id": asset_id,
+        "has_artifact": has_artifact,
+        "error_short": error_short,
+        "updated_at": updated_ts,
+        "shots": shots,
+    }
+    if isinstance(shots_done, int) and isinstance(shots_total, int) and shots_total > 0:
+        item["shots_done"] = shots_done
+        item["shots_total"] = shots_total
+    return item
+
+
+def build_snapshot(
+    rows: list[dict[str, Any]],
+    *,
+    source: str = "poll",
+    generation: int = 1,
+    seq: int = 1,
+    now: float | None = None,
+    stale_after_s: float = STALE_AFTER_S,
+    expire_after_s: float = EXPIRE_AFTER_S,
+    gateway_ok: bool = True,
+) -> dict[str, Any]:
+    """Deduplicate, sort by urgency (failed -> running -> queued -> completed), cap & count."""
+    ts = time.time() if now is None else float(now)
+
+    # Deduplicate shot sub-jobs owned by a storyboard run so counts don't double-count
+    owned_shot_jobs: set[str] = set()
+    for r in rows:
+        for sh in r.get("shots") or []:
+            sj = sh.get("job_id")
+            if sj:
+                owned_shot_jobs.add(sj)
+
+    by_id: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        rid = r.get("id")
+        if not rid:
+            continue
+        if rid in owned_shot_jobs and not (r.get("shots")):
+            continue
+        prev = by_id.get(rid)
+        if prev is None:
+            by_id[rid] = r
+        else:
+            # Never let a stale poll overwrite a terminal state of the same job ID
+            prev_term = prev["status"] in DONE_STATUSES or prev["status"] in FAILED_STATUSES
+            cur_term = r["status"] in DONE_STATUSES or r["status"] in FAILED_STATUSES
+            if prev_term and not cur_term:
+                continue
+            if cur_term or r.get("updated_at", 0) >= prev.get("updated_at", 0):
+                merged = dict(prev)
+                merged.update({k: v for k, v in r.items() if v not in ("", None, []) or k in ("status", "private", "redacted")})
+                if r.get("shots"):
+                    merged["shots"] = r["shots"]
+                by_id[rid] = merged
+
+    counts = {"running": 0, "queued": 0, "completed": 0, "failed": 0}
+    for r in by_id.values():
+        st = r["status"]
+        if st in RUNNING_STATUSES:
+            counts["running"] += 1
+        elif st in QUEUED_STATUSES:
+            counts["queued"] += 1
+        elif st in DONE_STATUSES:
+            counts["completed"] += 1
+        elif st in FAILED_STATUSES:
+            counts["failed"] += 1
+
+    def sort_key(r: dict[str, Any]) -> tuple[int, float]:
+        st = r["status"]
+        if st in FAILED_STATUSES:
+            bucket = 0
+        elif st in RUNNING_STATUSES:
+            bucket = 1
+        elif st in QUEUED_STATUSES:
+            bucket = 2
+        elif st in DONE_STATUSES:
+            bucket = 3
+        else:
+            bucket = 4
+        return (bucket, -float(r.get("updated_at") or 0.0))
+
+    ordered = sorted(by_id.values(), key=sort_key)
+    omitted = max(0, len(ordered) - MAX_ITEMS)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generation": int(generation),
+        "seq": int(seq),
+        "source": sanitize_text(source, 24) or "poll",
+        "gateway_ok": bool(gateway_ok),
+        "updated_at": round(ts, 3),
+        "stale_at": round(ts + stale_after_s, 3),
+        "expires_at": round(ts + expire_after_s, 3),
+        "counts": counts,
+        "omitted": omitted,
+        "items": ordered[:MAX_ITEMS],
+    }
+
+
+def load_mode(cache_dir: Path | None = None) -> dict[str, Any]:
+    """Read persisted HUD mode & Auto-Reveal setting (defaults: mini + auto_reveal=True)."""
+    cdir = cache_dir or default_cache_dir()
+    raw = read_regular_file(cdir / "hud-mode.env", max_bytes=1024)
+    mode = "mini"
+    auto_reveal = True
+    theme = "dark"
+    if raw:
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip("'\"")
+            if k == "HUD_MODE" and v in VALID_MODES:
+                mode = v
+            elif k == "HUD_AUTO_REVEAL":
+                auto_reveal = v not in ("0", "false", "False", "off")
+            elif k == "HUD_THEME" and v in ("dark", "light"):
+                theme = v
+    return {"mode": mode, "auto_reveal": auto_reveal, "theme": theme}
+
+
+def save_mode(
+    *,
+    mode: str | None = None,
+    auto_reveal: bool | None = None,
+    theme: str | None = None,
+    cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Atomically save POSIX-sourceable hud-mode.env (0600)."""
+    cdir = cache_dir or default_cache_dir()
+    cur = load_mode(cdir)
+    if mode is not None:
+        m = MODE_ALIASES.get(mode.strip().lower())
+        if m is None:
+            raise ValueError(f"Unsupported HUD mode: {mode!r} (expected: {', '.join(VALID_MODES)})")
+        cur["mode"] = m
+    if auto_reveal is not None:
+        cur["auto_reveal"] = bool(auto_reveal)
+    if theme is not None:
+        t = theme.strip().lower()
+        if t not in ("dark", "light"):
+            raise ValueError(f"Unsupported theme: {theme!r}")
+        cur["theme"] = t
+
+    content = (
+        f"HUD_MODE={cur['mode']}\n"
+        f"HUD_AUTO_REVEAL={'1' if cur['auto_reveal'] else '0'}\n"
+        f"HUD_THEME={cur['theme']}\n"
+    )
+    atomic_write_text(cdir / "hud-mode.env", content, mode=0o600)
+    return cur
+
+
+def load_snapshot(cache_dir: Path | None = None) -> dict[str, Any] | None:
+    cdir = cache_dir or default_cache_dir()
+    raw = read_regular_file(cdir / "hud-snapshot.json", max_bytes=MAX_SNAPSHOT_BYTES)
+    if not raw:
+        return None
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(doc, dict) or doc.get("schema_version") != SCHEMA_VERSION:
+        return None
+    return doc
+
+
+def demo_snapshot(now: float | None = None) -> dict[str, Any]:
+    """Synthetic offline demo snapshot exercising multi-job + 4-shot storyboard + private + failure."""
+    ts = time.time() if now is None else float(now)
+    rows = [
+        project_job_row(
+            {
+                "job_id": "sb-demo-04",
+                "service": "storyboard",
+                "preset": "cinema-4shot",
+                "status": "running",
+                "progress": {"done": 2, "total": 4, "eta_s": 94},
+                "private": True,
+                "node": "local-gpu",
+                "updated_at": ts - 1,
+                "shots": [
+                    {"idx": 1, "status": "done", "job_id": "shot-01", "review_overall": 9.2, "seam_ssim": None, "has_artifact": True},
+                    {"idx": 2, "status": "done", "job_id": "shot-02", "review_overall": 8.9, "seam_ssim": 0.942, "has_artifact": True},
+                    {"idx": 3, "status": "running", "job_id": "shot-03", "review_overall": None, "seam_ssim": None, "has_artifact": False},
+                    {"idx": 4, "status": "queued", "job_id": "shot-04", "review_overall": None, "seam_ssim": None, "has_artifact": False},
+                ],
+            }
+        ),
+        project_job_row(
+            {
+                "job_id": "vid-demo-12",
+                "service": "video",
+                "preset": "i2v-hd-5s",
+                "status": "running",
+                "progress": 0.68,
+                "eta_s": 42,
+                "private": False,
+                "node": "render-a",
+                "updated_at": ts - 2,
+            },
+            progress_unit="fraction",
+        ),
+        project_job_row(
+            {
+                "job_id": "mus-demo-07",
+                "service": "music",
+                "preset": "ambient-90s",
+                "status": "queued_local",
+                "progress": None,
+                "eta_s": 115,
+                "private": False,
+                "node": "audio-1",
+                "updated_at": ts - 5,
+            }
+        ),
+        project_job_row(
+            {
+                "job_id": "img-demo-21",
+                "service": "image",
+                "preset": "flux-studio",
+                "status": "completed",
+                "progress": 1.0,
+                "eta_s": 0,
+                "private": False,
+                "node": "render-a",
+                "asset_id": "as-demo21studio",
+                "has_artifact": True,
+                "updated_at": ts - 18,
+            },
+            progress_unit="fraction",
+        ),
+    ]
+    return build_snapshot([r for r in rows if r is not None], source="demo", now=ts)

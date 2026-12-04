@@ -86,7 +86,9 @@ class HookManifestTests(unittest.TestCase):
                                     command, input=json.dumps(payload), text=True, capture_output=True, env=env, timeout=15
                                 )
                                 self.assertEqual(result.returncode, 0, result.stderr)
-                                if event == "SessionStart":
+                                if "hud-wake.sh" in hook["command"]:
+                                    self.assertEqual(result.stdout.strip(), "")
+                                elif event == "SessionStart":
                                     self.assertIn("not configured", result.stdout)
                                 else:
                                     self.assertIn(

@@ -503,6 +503,49 @@ else
 fi
 
 # --------------------------------------------------------------------------
+# 10. vagaa-media CLI + Desktop status HUD tests
+# --------------------------------------------------------------------------
+echo
+echo "vagaa-media status HUD"
+
+hud_suite_out="$(
+  python3 -B - "$REPO/tests" <<'PY'
+import sys, unittest
+suite = unittest.defaultTestLoader.discover(sys.argv[1], pattern="test_media_hud.py")
+class _LineResult(unittest.TestResult):
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        print(f"OK\t{test._testMethodName}")
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        msg = " ".join(str(err[1]).splitlines())
+        print(f"FAIL\t{test._testMethodName}\t{msg}")
+    def addError(self, test, err):
+        super().addError(test, err)
+        msg = " ".join(str(err[1]).splitlines())
+        print(f"FAIL\t{test._testMethodName}\t{msg}")
+res = _LineResult()
+suite.run(res)
+if res.testsRun == 0:
+    print("FAIL\tdiscovery\tno tests found")
+    sys.exit(1)
+sys.exit(0 if res.wasSuccessful() else 1)
+PY
+)"
+hud_rc=$?
+if [ -z "$hud_suite_out" ]; then
+  no "media-hud test runner" "test output" "empty (rc=$hud_rc)"
+else
+  while IFS=$'\t' read -r status name detail; do
+    if [ "$status" = "OK" ]; then
+      ok "media-hud: $name"
+    else
+      no "media-hud: $name" "pass" "${detail:-failed}"
+    fi
+  done <<< "$hud_suite_out"
+fi
+
+# --------------------------------------------------------------------------
 echo
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

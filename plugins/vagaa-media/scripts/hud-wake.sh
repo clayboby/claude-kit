@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# Silent, fail-open HUD event projector & on-demand syncd waker (macOS /bin/bash 3.2 safe).
+#
+# Security & hygiene invariants:
+#   - Scrubs exported Bash functions and ALL *_PLUGIN_OPTION_* env vars via pure
+#     Bash built-ins before spawning any child process.
+#   - Never writes credentials to disk, never puts URL/token in argv, never
+#     emits anything to stdout (0 extra tokens injected into the conversation).
+#   - When HUD mode is `off` (or hud-mode.env does not exist yet on SessionStart),
+#     exits 0 immediately with zero background processes spawned.
+set +a
+set -euo pipefail
+
+export -n \
+  _fn_list _fn _fn_rem _scrub_list _scrub_rem _scrub_n _scrub_sentinel \
+  _has_claude _has_sema _has_agy _active_count \
+  _c_url _c_tok _s_url _s_tok _a_url _a_tok \
+  URL token SCRIPT_DIR PLUGIN_ROOT CACHE_DIR MODE_FILE HUD_MODE 2>/dev/null || true
+unset -v PLUGIN_HOST 2>/dev/null || true
+
+_probe_fn() { :; }
+_probe_fn
+_fn_list="$(builtin compgen -A function)" || exit 0
+case "$_fn_list" in
+  *"_probe_fn"*) ;;
+  *) exit 0 ;;
+esac
+while IFS= builtin read -r _fn; do
+  case "$_fn" in "") continue ;; esac
+  export -fn "${_fn?}" 2>/dev/null || true
+  unset -f "${_fn?}" 2>/dev/null || true
+done <<EOF
+$_fn_list
+EOF
+_fn_rem="$(builtin compgen -A function || true)"
+case "$_fn_rem" in "") ;; *) exit 0 ;; esac
+unset -v _fn_list _fn _fn_rem
+
+plugin_read_opt() {
+  local _dst="$1" _u="${2}${3}" _l="${2}${4}" _val=""
+  set +u
+  if [ -n "${!_u}" ]; then _val="${!_u}"
+  elif [ -n "${!_l}" ]; then _val="${!_l}"
+  fi
+  set -u
+  printf -v "$_dst" '%s' "$_val"
+}
+
+plugin_scrub_all_opts() {
+  local _n _left=0
+  set +u
+  for _n in "${!CLAUDE_PLUGIN_OPTION_@}" "${!SEMA_PLUGIN_OPTION_@}" "${!AGY_PLUGIN_OPTION_@}"; do
+    if [ -n "$_n" ]; then unset -v "$_n" || { set -u; return 1; }; fi
+  done
+  for _n in "${!CLAUDE_PLUGIN_OPTION_@}" "${!SEMA_PLUGIN_OPTION_@}" "${!AGY_PLUGIN_OPTION_@}"; do
+    if [ -n "$_n" ]; then _left=1; break; fi
+  done
+  set -u
+  [ "$_left" -eq 0 ]
+}
+
+_has_claude=0; _has_sema=0; _has_agy=0
+set +u
+for _n in "${!CLAUDE_PLUGIN_OPTION_@}"; do if [ -n "$_n" ] && [ -n "${!_n}" ]; then _has_claude=1; break; fi; done
+for _n in "${!SEMA_PLUGIN_OPTION_@}"; do if [ -n "$_n" ] && [ -n "${!_n}" ]; then _has_sema=1; break; fi; done
+for _n in "${!AGY_PLUGIN_OPTION_@}"; do if [ -n "$_n" ] && [ -n "${!_n}" ]; then _has_agy=1; break; fi; done
+set -u
+unset -v _n
+
+_c_url=""; _c_tok=""; _s_url=""; _s_tok=""; _a_url=""; _a_tok=""
+plugin_read_opt _c_url CLAUDE_PLUGIN_OPTION_ MEDIA_MCP_URL media_mcp_url
+plugin_read_opt _c_tok CLAUDE_PLUGIN_OPTION_ MEDIA_MCP_TOKEN media_mcp_token
+plugin_read_opt _s_url SEMA_PLUGIN_OPTION_ MEDIA_MCP_URL media_mcp_url
+plugin_read_opt _s_tok SEMA_PLUGIN_OPTION_ MEDIA_MCP_TOKEN media_mcp_token
+plugin_read_opt _a_url AGY_PLUGIN_OPTION_ MEDIA_MCP_URL media_mcp_url
+plugin_read_opt _a_tok AGY_PLUGIN_OPTION_ MEDIA_MCP_TOKEN media_mcp_token
+
+if ! plugin_scrub_all_opts; then
+  unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok
+  exit 0
+fi
+
+URL=""; token=""
+_active_count=$((_has_claude + _has_sema + _has_agy))
+if [ "$_active_count" -eq 1 ]; then
+  if [ "$_has_sema" -eq 1 ]; then URL="$_s_url"; token="$_s_tok"
+  elif [ "$_has_agy" -eq 1 ]; then URL="$_a_url"; token="$_a_tok"
+  else URL="$_c_url"; token="$_c_tok"
+  fi
+fi
+unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok _has_claude _has_sema _has_agy _active_count
+
+# Scrub non-allowlisted exported variables (keep HOME / XDG_CACHE_HOME / VAGAA_HUD_CACHE_DIR for cache path)
+export _scrub_sentinel=1
+_scrub_list="$(builtin compgen -e)" || exit 0
+case "$_scrub_list" in *"_scrub_sentinel"*) ;; *) exit 0 ;; esac
+while IFS= builtin read -r _scrub_n; do
+  case "$_scrub_n" in
+    ""|PATH|HOME|XDG_CACHE_HOME|VAGAA_HUD_CACHE_DIR|LANG|LC_ALL|TMPDIR|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|http_proxy|https_proxy|no_proxy|all_proxy|SSL_CERT_FILE|SSL_CERT_DIR|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE) ;;
+    *) unset -v "$_scrub_n" 2>/dev/null || export -n "${_scrub_n?}" 2>/dev/null || true ;;
+  esac
+done <<EOF
+$_scrub_list
+EOF
+unset -v _scrub_sentinel _scrub_list _scrub_n
+
+_script_src="${BASH_SOURCE[0]}"
+case "$_script_src" in */*) _script_dir_raw="${_script_src%/*}" ;; *) _script_dir_raw="." ;; esac
+SCRIPT_DIR="$(cd "$_script_dir_raw" && pwd -P)"
+PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+unset -v _script_src _script_dir_raw
+
+CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/vagaa-media}"
+MODE_FILE="$CACHE_DIR/hud-mode.env"
+
+# Opt-in hygiene: do nothing if HUD is explicitly off or never initialized on SessionStart
+HUD_MODE=""
+if [ -f "$MODE_FILE" ] && [ ! -L "$MODE_FILE" ]; then
+  HUD_MODE="$(awk -F= '$1=="HUD_MODE"{print $2; exit}' "$MODE_FILE" 2>/dev/null || true)"
+fi
+if [ "$HUD_MODE" = "off" ]; then
+  unset -v URL token
+  exit 0
+fi
+
+# 1. If stdin has a PostToolUse JSON payload, project it into local snapshot immediately (<30ms)
+if [ ! -t 0 ]; then
+  PYTHONPATH="$PLUGIN_ROOT" python3 -B -c '
+import json, sys
+from hud import syncd
+raw = sys.stdin.buffer.read(2 * 1024 * 1024 + 1)
+if not raw or len(raw) > 2 * 1024 * 1024:
+    sys.exit(0)
+try:
+    doc = json.loads(raw.decode("utf-8"))
+except (UnicodeDecodeError, ValueError):
+    sys.exit(0)
+if isinstance(doc, dict) and doc.get("tool_name") and "tool_response" in doc:
+    syncd.ingest_tool_event(doc)
+' 2>/dev/null || true
+fi
+
+# 2. Only launch/wake background syncd if HUD has been enabled (hud-mode.env exists & != off) and creds are valid http(s)
+if [ -n "$HUD_MODE" ] && [ -n "$URL" ] && [ -n "$token" ]; then
+  case "$URL" in
+    http://*|https://*)
+      case "$URL" in
+        *@*|*\?*|*#*) ;;
+        *)
+          # Pass creds strictly via stdin JSON to detached syncd (never argv/disk/env)
+          PYTHONPATH="$PLUGIN_ROOT" python3 -B -c '
+import json, os, subprocess, sys
+url = sys.stdin.readline().rstrip("\n")
+tok = sys.stdin.readline().rstrip("\n")
+if not url or not tok:
+    sys.exit(0)
+payload = json.dumps({"url": url, "token": tok, "parent_pid": os.getppid()}).encode("utf-8")
+proc = subprocess.Popen(
+    [sys.executable, "-B", "-m", "hud.syncd"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+    close_fds=True,
+)
+try:
+    proc.stdin.write(payload)
+    proc.stdin.close()
+except OSError:
+    pass
+' <<EOF 2>/dev/null || true
+$URL
+$token
+EOF
+          ;;
+      esac
+      ;;
+  esac
+fi
+
+unset -v URL token
+exit 0

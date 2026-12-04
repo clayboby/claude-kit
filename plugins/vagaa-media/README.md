@@ -12,7 +12,7 @@ include facts from their verified deployment; the token is `sensitive`, so Claud
 
 | | |
 |---|---|
-| Plugin version | **0.5.1** |
+| Plugin version | **0.5.2** |
 | Verified with Claude Code | **2.1.212** (`userConfig`, exec-form hooks, skill loading and production MCP calls with hyphen-preserving tool names; minimum supported version not established) |
 | Verified against | 以 [`skills/EXPORTED-FROM`](skills/EXPORTED-FROM) 为准（各技能 front matter 的 `verified_against` 随导出同步） |
 | Platforms | **macOS, Linux.** Windows only through WSL or Git Bash — the hooks are bash scripts |
@@ -123,7 +123,39 @@ hooks and MCP connection until it is reloaded. Your configured URL and token sur
 
 ### sema
 
-从同一个插件市场 `clayboby/claude-kit` 刷新市场并更新 `vagaa-media`，随后重启或重载插件（具体 sema 更新命令本仓未记录，**未核**）。
+```bash
+sema plugin marketplace update claude-kit
+sema plugin update vagaa-media@claude-kit
+```
+
+Then restart sema to apply the updated version.
+
+## Live Status HUD (CLI + Desktop)
+
+`vagaa-media` includes a zero-dependency, non-obstructive real-time status HUD (`Quiet Cinema Telemetry` darkroom theme with Silver-Halide light toggle + Auto-Reveal):
+
+- **Zero extra LLM tokens & `<15 ms` hot path**: the CLI `statusLine` script (`scripts/vagaa-hud-line`) only reads a pre-rendered atomic local cache in `~/.cache/vagaa-media/` (`0700`/`0600`), never touches the network, and exits silently when `off` or idle (under Auto-Reveal).
+- **Zero secrets on disk**: the on-demand session syncer (`hud/syncd.py`) receives gateway credentials only via stdin pipe into memory and auto-exits when the host session closes or HUD is turned `off`.
+- **Works across CLI + Desktop**:
+  - **Claude Code CLI & Sema CLI**: native `settings.json -> statusLine` (supports composing with your existing `statusLine` without overwriting it).
+  - **Claude Desktop & Sema Desktop**: local `127.0.0.1` floating darkroom companion window (`vagaa-hud desktop --open`) with real-time SSE updates, 4-shot storyboard rail (`review_overall` + `seam_ssim`), and a live Sema `MOD_UI` 8-element tree inspector ready for native mounting.
+
+```bash
+# Preview locally with synthetic multi-job + 4-shot storyboard data
+./plugins/vagaa-media/scripts/vagaa-hud demo
+./plugins/vagaa-media/scripts/vagaa-hud show
+
+# Zero-token mode toggles (or use /vagaa-media:media-hud in-session)
+./plugins/vagaa-media/scripts/vagaa-hud off|mini|ribbon|drawer
+./plugins/vagaa-media/scripts/vagaa-hud auto on|off
+
+# Wire into Claude Code / Sema statusLine (dry-run by default; add --apply to write with .bak backup)
+./plugins/vagaa-media/scripts/vagaa-hud install --client both
+./plugins/vagaa-media/scripts/vagaa-hud install --client both --apply
+
+# Launch the local 127.0.0.1 floating desktop HUD
+./plugins/vagaa-media/scripts/vagaa-hud desktop --open
+```
 
 ## Develop
 
