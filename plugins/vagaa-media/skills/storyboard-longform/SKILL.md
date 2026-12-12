@@ -1,9 +1,9 @@
 ---
 name: storyboard-longform
 description: MUST load BEFORE multi-shot/long video (>15s)—plan & confirm new briefs via storyboard_plan, or render/resume approved plan_id/run_id. 触发：分镜、镜头表、长视频、短片、宣传片、MV、剧本、开拍、续拍。单镜或写代码不加载。
-verified_against: media-mcp 0.9.60 (2026-12-04)
+verified_against: media-mcp 0.9.62 (2026-12-12)
 shared_facts: ../_shared/cluster-facts.md
-shared_facts_sha256: dd87496b1ae492dbf520f8f5bb22280659551ab5320461d64cca28b7a2009fff
+shared_facts_sha256: c158c700baeffe0f0a10055125f2fbe371a9c1c4bed6138a6771479a1a70f015
 when_to_use: 多镜头短片、分镜规划确认、按镜修改或导演开拍/续拍时必须先加载；单镜或写代码不加载。
 ---
 > **Plan & Confirm Before First Render:** For any new multi-shot / >15 s brief (or substantial script revision), call `storyboard_plan` and get user confirmation on the shot table, duration, cast, and set sheet BEFORE calling `storyboard_run`, `storyboard_direct`, or multi-segment `director_run`. Once a `plan_id` is approved (and unchanged)—or when resuming an existing `run_id`—proceed directly with that `plan_id` or `resume_run_id` without regenerating a new plan.
