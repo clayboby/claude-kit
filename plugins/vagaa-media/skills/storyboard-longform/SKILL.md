@@ -1,7 +1,7 @@
 ---
 name: storyboard-longform
 description: MUST load BEFORE multi-shot/long video (>15s)—plan & confirm new briefs via storyboard_plan, or render/resume approved plan_id/run_id. 触发：分镜、镜头表、长视频、短片、宣传片、MV、剧本、开拍、续拍。单镜或写代码不加载。
-verified_against: media-mcp 0.9.62 (2026-12-12)
+verified_against: media-mcp 0.9.63 (2026-12-12)
 shared_facts: ../_shared/cluster-facts.md
 shared_facts_sha256: c158c700baeffe0f0a10055125f2fbe371a9c1c4bed6138a6771479a1a70f015
 when_to_use: 多镜头短片、分镜规划确认、按镜修改或导演开拍/续拍时必须先加载；单镜或写代码不加载。

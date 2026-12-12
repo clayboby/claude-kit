@@ -1,7 +1,7 @@
 ---
 name: video-prompting
 description: MUST load BEFORE writing, rewriting, A/B comparing, or diagnosing MiniMax-H3 video prompts (dialogue, screen text, audio_check, prompt_rewrite). 触发：视频提示词、画面文字、台词、运镜、换 seed、鬼影/黑边/爆音。直接出片或写代码不加载。
-verified_against: media-mcp 0.9.62 (2026-12-12)
+verified_against: media-mcp 0.9.63 (2026-12-12)
 shared_facts: ../_shared/cluster-facts.md
 shared_facts_sha256: c158c700baeffe0f0a10055125f2fbe371a9c1c4bed6138a6771479a1a70f015
 when_to_use: 写/改视频提示词、排画面字与台词、A/B 对比或诊断坏片原因时加载；直接生成或写代码不加载。

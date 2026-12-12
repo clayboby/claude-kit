@@ -1,7 +1,7 @@
 ---
 name: media-production
 description: MUST load FIRST before any media MCP tool—image, video, TTS, translate, OCR, align, search, review, settings, trash. 触发：画图、视频、配音、翻译、ocr、认字、align、对齐、查库、审片、回收站、trash、sora/可灵/runway/veo。纯代码/Git/SQL 不加载。
-verified_against: media-mcp 0.9.62 (2026-12-12)
+verified_against: media-mcp 0.9.63 (2026-12-12)
 shared_facts: ../_shared/cluster-facts.md
 shared_facts_sha256: c158c700baeffe0f0a10055125f2fbe371a9c1c4bed6138a6771479a1a70f015
 when_to_use: 出图、单镜视频、配音、翻译、ocr、align、查库、审片、回收站或点名外模时必须先加载；纯代码/Git/SQL 不加载。
