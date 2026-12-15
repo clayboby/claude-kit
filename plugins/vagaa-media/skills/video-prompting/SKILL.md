@@ -1,7 +1,7 @@
 ---
 name: video-prompting
 description: MUST load BEFORE writing, rewriting, A/B comparing, or diagnosing MiniMax-H3 video prompts (dialogue, screen text, audio_check, prompt_rewrite). 触发：视频提示词、画面文字、台词、运镜、换 seed、鬼影/黑边/爆音。直接出片或写代码不加载。
-verified_against: media-mcp 0.9.63 (2026-12-12)
+verified_against: media-mcp 0.9.69 (2026-12-15)
 shared_facts: ../_shared/cluster-facts.md
 shared_facts_sha256: c158c700baeffe0f0a10055125f2fbe371a9c1c4bed6138a6771479a1a70f015
 when_to_use: 写/改视频提示词、排画面字与台词、A/B 对比或诊断坏片原因时加载；直接生成或写代码不加载。
@@ -41,3 +41,8 @@ non_diegetic_music: <1-3 sentences of background score, or N/A>
 ## 4. A/B Testing & Handoff to `director_run`
 - A/B honestly: same preset, `seconds`, and `seed`, reviewed against the SAME original brief via `video_review(source=job_id, prompt=<brief>)`.
 - Multi-segment / media-driven prompts go to `director_run` (`storyboard-longform` §3; `../_shared/director-guide.md` for `@alias` character expansion): put medium/palette/lens once in `style` and describe only the new beat per continued segment; poll `director_status(run_id)` → `director_fetch(run_id)`.
+
+## 5. Commercial Framing, 360° & V2V Hard Rules (Phase 2/3 Verified)
+- **Vertical presenter / talking-head clips:** Explicitly lock quantitative framing ("medium waist-up shot on a static tripod, 10%–18% headroom above the head, product held below chin") — vague framing on tight portraits clips foreheads; check framing in `video_review` and re-seed if headroom is clipped.
+- **360° product rotations (`fl2v`):** Never write `printed details` in positive prompts (triggers hallucinated back-face gibberish); explicitly lock clean blank/unprinted back surfaces unless exact surface copy is anchored.
+- **Reference audio & V2V:** For general `ref_audios`, pass pure audio files (never pass a video container such as `.mp4`/`.mov`); for Real-to-2D V2V (`V4`), extract pure 32 kHz PCM `.wav` audio only (never `.mp4`/`.mp3`/`.flac`). For commercial multi-step sampling rules, keep effective sampling steps ≥ 6 (never rely on 4-step drafts for final delivery).

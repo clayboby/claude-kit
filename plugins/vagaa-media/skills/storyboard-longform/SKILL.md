@@ -1,7 +1,7 @@
 ---
 name: storyboard-longform
 description: MUST load BEFORE multi-shot/long video (>15s)—plan & confirm new briefs via storyboard_plan, or render/resume approved plan_id/run_id. 触发：分镜、镜头表、长视频、短片、宣传片、MV、剧本、开拍、续拍。单镜或写代码不加载。
-verified_against: media-mcp 0.9.63 (2026-12-12)
+verified_against: media-mcp 0.9.69 (2026-12-15)
 shared_facts: ../_shared/cluster-facts.md
 shared_facts_sha256: c158c700baeffe0f0a10055125f2fbe371a9c1c4bed6138a6771479a1a70f015
 when_to_use: 多镜头短片、分镜规划确认、按镜修改或导演开拍/续拍时必须先加载；单镜或写代码不加载。
@@ -35,7 +35,7 @@ Facts (limits, timings, error codes): `../_shared/cluster-facts.md`. Single-clip
 ## 4. Which Final to Make & Post Passes
 - **Truly continuous shots (one action, one scene) must render their final at native size (`width=1344, height=768`, no `refine`)**: refine modes re-sample per segment and turn real seams into a 1-frame jump (`reference/c03-short-20260915`). Cut-style storyboards are not seams.
 - **Which final to make** (pick by whether the shots are truly continuous; user overrides: 原生尺寸出 / 放大出 / 二采出):
-  - Continuous single-scene seams → native `1344×768`, no `refine`.
+  - Continuous single-scene seams → native `1344×768`, no `refine` (same-camera multi-character dialogue keeps continuity on; for cross-camera shot-reverse-shot, split into independent 5 s shots rather than forcing a hard cut inside one chained timeline).
   - Cut-style / separate-framing storyboard → `refine="upscale"` with `continuity=False` (leaving continuity pinned blended the cut at 5 s into a visible ghost).
   - Single segment → `refine="latent_upscale"` (fastest, matches draft) or `refine="upscale"` (sharper); showcase → 20-step native.
 - Fast preview upscale: `video_upscale(source)` (SPAN 2×, joins untouched). Multi-shot loudness leveling/mixing: `video_audio_level(source=<run_id|asset>)` (full mixing & `music=`/`ambience=` rules in `music-and-sfx`).
