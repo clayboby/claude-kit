@@ -438,8 +438,26 @@ def normalize_private(raw: Any) -> bool:
     return False
 
 
-def redacted_row(jid: str, service: str, status: str, updated_ts: float) -> dict[str, Any]:
-    return {
+def _positive_finite_ts(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and float(val) > 0.0:
+        return round(float(val), 3)
+    return None
+
+
+def _earliest_observed_ts(*vals: Any) -> float | None:
+    cands = [v for v in (_positive_finite_ts(x) for x in vals) if v is not None]
+    return min(cands) if cands else None
+
+
+def redacted_row(
+    jid: str,
+    service: str,
+    status: str,
+    updated_ts: float,
+    *,
+    observed_at: float | None = None,
+) -> dict[str, Any]:
+    row: dict[str, Any] = {
         "id": jid,
         "short_id": short_id(jid, service),
         "service": service,
@@ -456,6 +474,10 @@ def redacted_row(jid: str, service: str, status: str, updated_ts: float) -> dict
         "updated_at": updated_ts,
         "shots": [],
     }
+    obs_clean = _positive_finite_ts(observed_at)
+    if obs_clean is not None:
+        row["observed_at"] = obs_clean
+    return row
 
 
 def _infer_service_from_id(jid: str) -> str:
@@ -744,7 +766,15 @@ def apply_redacted_floor(rows: list[dict[str, Any]], floor: dict[str, float]) ->
             ts = float(r.get("updated_at") or 0.0)
             wm = updated_floor[rid]
             if r.get("redacted") is True or ts <= wm:
-                out.append(redacted_row(rid, r.get("service", "media"), r.get("status", "unknown"), max(ts, wm)))
+                out.append(
+                    redacted_row(
+                        rid,
+                        r.get("service", "media"),
+                        r.get("status", "unknown"),
+                        max(ts, wm),
+                        observed_at=_positive_finite_ts(r.get("observed_at")),
+                    )
+                )
                 continue
         out.append(r)
     return (out, updated_floor)
@@ -796,6 +826,7 @@ def build_snapshot(
     health: str = HEALTH_READY,
     receipt: dict[str, Any] | None = None,
     redacted_floor: dict[str, float] | None = None,
+    observed_terminal: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Deduplicate, enforce monotonic redaction watermarks & terminal stickiness, sort & count."""
     ts = time.time() if now is None else float(now)
@@ -817,22 +848,29 @@ def build_snapshot(
             continue
         prev = by_id.get(rid)
         if prev is None:
-            item_copy = dict(r)
-            if (item_copy.get("status") in DONE_STATUSES or item_copy.get("status") in FAILED_STATUSES) and not item_copy.get("observed_at"):
-                item_copy["observed_at"] = round(float(item_copy.get("updated_at") or 0.0) or ts, 3)
-            by_id[rid] = item_copy
+            by_id[rid] = dict(r)
         else:
             if r.get("redacted") is True:
+                kept_obs = _earliest_observed_ts(prev.get("observed_at"), r.get("observed_at"))
                 by_id[rid] = redacted_row(
                     rid,
                     r.get("service", prev.get("service", "media")),
                     r.get("status", prev.get("status", "unknown")),
                     max(float(prev.get("updated_at") or 0.0), float(r.get("updated_at") or 0.0)),
+                    observed_at=kept_obs,
                 )
                 continue
             if prev.get("redacted") is True:
                 if float(r.get("updated_at") or 0.0) > float(prev.get("updated_at") or 0.0):
-                    by_id[rid] = dict(r)
+                    nxt = dict(r)
+                    kept_obs = _earliest_observed_ts(prev.get("observed_at"), r.get("observed_at"))
+                    if kept_obs is not None:
+                        nxt["observed_at"] = kept_obs
+                    by_id[rid] = nxt
+                else:
+                    kept_obs = _earliest_observed_ts(prev.get("observed_at"), r.get("observed_at"))
+                    if kept_obs is not None:
+                        prev["observed_at"] = kept_obs
                 continue
             prev_term = prev["status"] in DONE_STATUSES or prev["status"] in FAILED_STATUSES
             cur_term = r["status"] in DONE_STATUSES or r["status"] in FAILED_STATUSES
@@ -843,11 +881,28 @@ def build_snapshot(
                 merged.update({k: v for k, v in r.items() if v not in ("", None, []) or k in ("status", "private", "redacted")})
                 if r.get("shots"):
                     merged["shots"] = r["shots"]
-                if cur_term and not prev_term:
-                    merged["observed_at"] = round(float(r.get("updated_at") or 0.0) or ts, 3)
-                elif cur_term and not merged.get("observed_at"):
-                    merged["observed_at"] = round(float(prev.get("observed_at") or merged.get("updated_at") or 0.0) or ts, 3)
+                kept_obs = _earliest_observed_ts(prev.get("observed_at"), r.get("observed_at"))
+                if kept_obs is not None:
+                    merged["observed_at"] = kept_obs
                 by_id[rid] = merged
+
+    # M4: Bind immutable first-observed `observed_at` AFTER final redaction & deduplication so
+    # repeated timestamp-less redacted/failed jobs NEVER lose `observed_at` or refresh stickiness!
+    obs_lookup = observed_terminal or {}
+    for rid, item in by_id.items():
+        if item.get("status") in (DONE_STATUSES | FAILED_STATUSES):
+            upd = float(item.get("updated_at") or 0.0)
+            persisted = _positive_finite_ts(obs_lookup.get(rid))
+            existing = _positive_finite_ts(item.get("observed_at"))
+            if upd <= 0.0:
+                if persisted is not None:
+                    item["observed_at"] = persisted
+                elif existing is not None:
+                    item["observed_at"] = existing
+                else:
+                    item["observed_at"] = round(ts, 3)
+            elif existing is None:
+                item["observed_at"] = round(upd, 3)
 
     counts = {"running": 0, "queued": 0, "completed": 0, "failed": 0}
     for r in by_id.values():
@@ -1020,11 +1075,11 @@ def set_active_scope(
     if not sc:
         raise ValueError(f"Invalid scope id: {scope!r}")
     cdir = ensure_secure_dir(cache_dir or default_cache_dir())
-    scope_dir(cdir, sc, create=True)
     with publish_lock(cdir):
         cur = load_active_scope_id(cdir)
         if not activate and cur and cur != sc:
             return (cur, False)
+        scope_dir(cdir, sc, create=True)
         if cur != sc:
             atomic_write_text(cdir / "active-scope", f"{sc}\n", mode=0o600)
         return (sc, True)

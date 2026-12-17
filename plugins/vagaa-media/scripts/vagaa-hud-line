@@ -22,48 +22,132 @@ _run_wrap_bounded() {
     _wtout=5
   fi
 
-  _wtmp="$(mktemp "${TMPDIR:-/tmp}/vagaa-wrap.XXXXXX" 2>/dev/null || true)"
-  if [ -z "$_wtmp" ]; then
+  _wdir="$(mktemp -d "${TMPDIR:-/tmp}/vagaa-wrap.XXXXXX" 2>/dev/null || true)"
+  if [ -z "$_wdir" ]; then
+    return 0
+  fi
+  chmod 700 "$_wdir" 2>/dev/null || true
+  _wtmp="$_wdir/out"
+  if ! : >"$_wtmp" 2>/dev/null; then
+    rm -rf "$_wdir" 2>/dev/null || true
     return 0
   fi
   chmod 600 "$_wtmp" 2>/dev/null || true
 
-  _win=""
+  # H4: NEVER read stdin synchronously before starting the timeout watchdog!
+  # Forward stdin (capped at 64 KiB) via a private 0600 FIFO inside the SAME
+  # watchdog-supervised background supervisor so an unclosed pipe with <64 KiB
+  # can NEVER hang beyond `_wtout` seconds.
+  _wfifo=""
+  _has_stdin=0
   if [ ! -t 0 ]; then
-    _win="$(mktemp "${TMPDIR:-/tmp}/vagaa-wrap-in.XXXXXX" 2>/dev/null || true)"
-    if [ -n "$_win" ]; then
-      chmod 600 "$_win" 2>/dev/null || true
-      (head -c 65536 >"$_win" 2>/dev/null || dd bs=65536 count=1 >"$_win" 2>/dev/null || true)
+    _wfifo="$_wdir/in"
+    if mkfifo -m 600 "$_wfifo" 2>/dev/null; then
+      _has_stdin=1
+      exec 3<&0
+    else
+      _wfifo=""
     fi
   fi
 
   (
-    ulimit -f 16 2>/dev/null || true
-    unset VAGAA_HUD_WRAP_CMD
-    if [ -n "$_win" ] && [ -f "$_win" ] && [ ! -L "$_win" ]; then
-      VAGAA_HUD_WRAP_DEPTH=1 exec sh -c "$_wcmd" <"$_win" >"$_wtmp" 2>/dev/null
+    _fpid=""
+    _cpid=""
+    _kill_children() {
+      _sig="$1"
+      if [ -n "$_cpid" ]; then
+        if command -v pkill >/dev/null 2>&1; then
+          pkill "-$_sig" -P "$_cpid" 2>/dev/null || true
+        fi
+        kill "-$_sig" "$_cpid" 2>/dev/null || true
+      fi
+      if [ -n "$_fpid" ]; then
+        if command -v pkill >/dev/null 2>&1; then
+          pkill "-$_sig" -P "$_fpid" 2>/dev/null || true
+        fi
+        kill "-$_sig" "$_fpid" 2>/dev/null || true
+      fi
+    }
+    trap '_kill_children TERM; _kill_children KILL; [ -n "$_cpid" ] && wait "$_cpid" 2>/dev/null || true; [ -n "$_fpid" ] && wait "$_fpid" 2>/dev/null || true; exit 0' TERM INT
+
+    if [ "$_has_stdin" = "1" ]; then
+      (
+        exec 0<&3 3<&-
+        if command -v head >/dev/null 2>&1; then
+          exec head -c 65536 >"$_wfifo" 2>/dev/null
+        else
+          exec dd bs=65536 count=1 >"$_wfifo" 2>/dev/null
+        fi
+      ) >/dev/null 2>&1 &
+      _fpid=$!
+      printf '%s\n' "$_fpid" >"$_wdir/fpid" 2>/dev/null || true
+      (
+        exec 3<&-
+        ulimit -f 16 2>/dev/null || true
+        unset VAGAA_HUD_WRAP_CMD
+        VAGAA_HUD_WRAP_DEPTH=1 exec sh -c "$_wcmd" <"$_wfifo" >"$_wtmp" 2>/dev/null
+      ) >/dev/null 2>&1 &
+      _cpid=$!
+      printf '%s\n' "$_cpid" >"$_wdir/cpid" 2>/dev/null || true
+      exec 3<&-
     else
-      VAGAA_HUD_WRAP_DEPTH=1 exec sh -c "$_wcmd" </dev/null >"$_wtmp" 2>/dev/null
+      (
+        ulimit -f 16 2>/dev/null || true
+        unset VAGAA_HUD_WRAP_CMD
+        VAGAA_HUD_WRAP_DEPTH=1 exec sh -c "$_wcmd" </dev/null >"$_wtmp" 2>/dev/null
+      ) >/dev/null 2>&1 &
+      _cpid=$!
+      printf '%s\n' "$_cpid" >"$_wdir/cpid" 2>/dev/null || true
     fi
-  ) &
+
+    wait "$_cpid" 2>/dev/null || true
+    if [ -n "$_fpid" ]; then
+      if command -v pkill >/dev/null 2>&1; then
+        pkill -TERM -P "$_fpid" 2>/dev/null || true
+      fi
+      kill -TERM "$_fpid" 2>/dev/null || true
+      kill -KILL "$_fpid" 2>/dev/null || true
+      wait "$_fpid" 2>/dev/null || true
+    fi
+  ) >/dev/null 2>&1 &
   _wpid=$!
+  if [ "$_has_stdin" = "1" ]; then
+    exec 3<&-
+  fi
 
   (
     sleep "$_wtout" </dev/null >/dev/null 2>&1 &
     _spid=$!
     trap 'kill "$_spid" 2>/dev/null || true; exit 0' TERM INT
     wait "$_spid" 2>/dev/null || true
-    if command -v pkill >/dev/null 2>&1; then
-      pkill -TERM -P "$_wpid" 2>/dev/null || true
-    fi
-    kill -TERM "$_wpid" 2>/dev/null || true
+    _kill_tree() {
+      _sig="$1"
+      for _pf in "$_wdir/cpid" "$_wdir/fpid"; do
+        if [ -f "$_pf" ] && [ ! -L "$_pf" ]; then
+          IFS= read -r _tp <"$_pf" 2>/dev/null || true
+          case "$_tp" in
+            ''|*[!0-9]*) ;;
+            *)
+              if command -v pkill >/dev/null 2>&1; then
+                pkill "-$_sig" -P "$_tp" 2>/dev/null || true
+              fi
+              kill "-$_sig" "$_tp" 2>/dev/null || true
+              ;;
+          esac
+        fi
+      done
+      if command -v pkill >/dev/null 2>&1; then
+        pkill "-$_sig" -P "$_wpid" 2>/dev/null || true
+      fi
+      kill "-$_sig" "$_wpid" 2>/dev/null || true
+    }
+    _kill_tree TERM
     sleep 1 </dev/null >/dev/null 2>&1 &
     _spid=$!
     wait "$_spid" 2>/dev/null || true
-    if command -v pkill >/dev/null 2>&1; then
-      pkill -KILL -P "$_wpid" 2>/dev/null || true
+    if kill -0 "$_wpid" 2>/dev/null; then
+      _kill_tree KILL
     fi
-    kill -KILL "$_wpid" 2>/dev/null || true
   ) </dev/null >/dev/null 2>&1 &
   _kpid=$!
 
@@ -75,10 +159,7 @@ _run_wrap_bounded() {
   if [ -f "$_wtmp" ] && [ ! -L "$_wtmp" ]; then
     _wline="$(head -n 1 "$_wtmp" 2>/dev/null | head -c 512 2>/dev/null || head -n 1 "$_wtmp" 2>/dev/null | dd bs=1 count=512 2>/dev/null || true)"
   fi
-  rm -f "$_wtmp" 2>/dev/null || true
-  if [ -n "$_win" ]; then
-    rm -f "$_win" 2>/dev/null || true
-  fi
+  rm -rf "$_wdir" 2>/dev/null || true
   printf '%s' "$_wline"
 }
 

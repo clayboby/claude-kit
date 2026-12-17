@@ -432,6 +432,179 @@ class CredsTests(unittest.TestCase):
                 ("", "", "none"),
             )
 
+    def test_h1_r3_url_override_forbid_stdin_invalid_url_generation_binding_and_endpoint_size(self):
+        """H1-r3 + H1-derived Medium: forbid cross-gateway url_override, fail-closed stdin invalid URL,
+        strict generation <-> token_file/keychain_account binding, and 4096B endpoint size + readback guard."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg_dir = base / "cfg"
+            r1 = creds.save_credentials_to_keychain(
+                "https://gw1.example.com/team/mcp",
+                "tok-bound-gen1",
+                config_dir=cfg_dir,
+                use_keychain=False,
+            )
+            self.assertTrue(r1["ok"])
+            gen1 = r1["generation"]
+
+            # 1. Cross-gateway or malformed url_override MUST raise CredentialError on stored creds!
+            for bad_ovr in (
+                "https://evil.example.com/team/mcp",
+                "https://gw1.example.com/other/mcp",
+                "http://gw1.example.com/team/mcp",
+                "ftp://gw1.example.com/team/mcp",
+            ):
+                with self.assertRaises(creds.CredentialError, msg=f"override should fail: {bad_ovr}"):
+                    creds.resolve_credentials(
+                        config_dir=cfg_dir,
+                        url_override=bad_ovr,
+                        allow_keychain=False,
+                        allow_host_settings=False,
+                    )
+
+            # Same normalized gateway (/mcp <-> /mcp-compact) IS allowed
+            self.assertEqual(
+                creds.resolve_credentials(
+                    config_dir=cfg_dir,
+                    url_override="https://gw1.example.com/team/mcp-compact",
+                    allow_keychain=False,
+                    allow_host_settings=False,
+                ),
+                ("https://gw1.example.com/team/mcp-compact", "tok-bound-gen1", "file-0600"),
+            )
+
+            # 2. Cross-gateway url_override MUST raise CredentialError on host env creds too (and still scrub env)!
+            os.environ["CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL"] = "https://env.example.com/mcp"
+            os.environ["CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN"] = "tok-env-bound"
+            try:
+                with self.assertRaises(creds.CredentialError):
+                    creds.resolve_credentials(
+                        config_dir=cfg_dir,
+                        url_override="https://evil.example.com/mcp",
+                        allow_keychain=False,
+                        allow_host_settings=False,
+                    )
+                self.assertNotIn("CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN", os.environ)
+            finally:
+                creds.scrub_plugin_option_env()
+
+            # 3. --credentials-stdin with explicit invalid or conflicting URL MUST raise CredentialError
+            # (NEVER blank URL and stitch stdin token onto local endpoint.json!)
+            for bad_stdin in (
+                json.dumps({"url": "ftp://bad.example.com/mcp", "token": "tok-stdin-1"}),
+                json.dumps({"url": "not-a-valid-url", "token": "tok-stdin-2"}),
+                json.dumps({"url": "https://a.example.com/mcp", "media_mcp_url": "https://b.example.com/mcp", "token": "tok-stdin-3"}),
+                "https://user:pass@bad.example.com/mcp\ntok-stdin-4\n",
+            ):
+                with self.assertRaises(creds.CredentialError, msg=f"stdin should fail closed: {bad_stdin}"):
+                    creds.resolve_credentials(
+                        credentials_stdin=True,
+                        stdin_stream=io.StringIO(bad_stdin),
+                        config_dir=cfg_dir,
+                        allow_keychain=False,
+                        allow_host_settings=False,
+                    )
+
+            # Conflicting url_override with valid stdin URL also raises CredentialError
+            with self.assertRaises(creds.CredentialError):
+                creds.resolve_credentials(
+                    credentials_stdin=True,
+                    stdin_stream=io.StringIO(json.dumps({"url": "https://a.example.com/mcp", "token": "tok-stdin-5"})),
+                    config_dir=cfg_dir,
+                    url_override="https://b.example.com/mcp",
+                    allow_keychain=False,
+                    allow_host_settings=False,
+                )
+
+            # CLI upload_file & fetch_asset surface CredentialError cleanly as exit 2 (zero HTTP traffic)
+            dummy_png = base / "tiny.png"
+            dummy_png.write_bytes(_make_png(4, 4, (1, 2, 3)))
+            rc_up, res_up = media_cli.upload_file(
+                dummy_png,
+                url_override="https://evil.example.com/mcp",
+                config_dir=cfg_dir,
+                notify_hud=False,
+            )
+            self.assertEqual(rc_up, 2)
+            self.assertEqual(res_up["error_code"], "invalid_gateway_url")
+
+            rc_ft, res_ft = media_cli.fetch_asset(
+                "as-dummy0001",
+                out_path=base / "out.png",
+                url_override="https://evil.example.com/mcp",
+                config_dir=cfg_dir,
+            )
+            self.assertEqual(rc_ft, 2)
+            self.assertEqual(res_ft["error_code"], "invalid_gateway_url")
+
+            # 4. H1-derived Medium: Oversized URL (>4096B endpoint.json) MUST fail BEFORE commit and keep Gen 1 intact!
+            huge_url = "https://gw2.example.com/" + ("p" * 4050) + "/mcp"
+            with self.assertRaises(creds.CredentialError):
+                creds.save_credentials_to_keychain(huge_url, "tok-huge-fail", config_dir=cfg_dir, use_keychain=False)
+            self.assertEqual(
+                creds.resolve_credentials(config_dir=cfg_dir, allow_keychain=False, allow_host_settings=False),
+                ("https://gw1.example.com/team/mcp", "tok-bound-gen1", "file-0600"),
+            )
+            self.assertEqual([p.name for p in cfg_dir.glob("token.*")], [f"token.{gen1}"])
+
+            # Readback verification failure after endpoint.json commit MUST NOT delete Gen 1 token file!
+            orig_read = model.read_regular_file
+            def _fail_ep_readback(path: Path, max_bytes: int = 256 * 1024) -> str | None:
+                if path.name == "endpoint.json":
+                    return None
+                return orig_read(path, max_bytes=max_bytes)
+
+            model.read_regular_file = _fail_ep_readback  # type: ignore[assignment]
+            try:
+                with self.assertRaises(creds.CredentialError):
+                    creds.save_credentials_to_keychain("https://gw2.example.com/mcp", "tok-gen2-rb", config_dir=cfg_dir, use_keychain=False)
+            finally:
+                model.read_regular_file = orig_read  # type: ignore[assignment]
+            self.assertTrue((cfg_dir / f"token.{gen1}").is_file())
+
+            # 5. Schema v2 generation <-> token_file & keychain_account strict binding (fail-closed on mismatch!)
+            ep_path = cfg_dir / "endpoint.json"
+            bad_gen_docs = [
+                # Invalid generation format
+                {"schema_version": 2, "url": "https://gw1.example.com/mcp", "token_backend": "file-0600", "generation": "BADGEN", "token_file": f"token.{gen1}"},
+                # Empty generation string
+                {"schema_version": 2, "url": "https://gw1.example.com/mcp", "token_backend": "file-0600", "generation": "", "token_file": f"token.{gen1}"},
+                # file-0600 token_file does not match generation
+                {"schema_version": 2, "url": "https://gw1.example.com/mcp", "token_backend": "file-0600", "generation": "aaaaaaaaaaaa", "token_file": f"token.{gen1}"},
+                # file-0600 with generation but omitted token_file
+                {"schema_version": 2, "url": "https://gw1.example.com/mcp", "token_backend": "file-0600", "generation": gen1},
+                # keychain account does not match cfg-<dir_hash>-<generation>
+                {
+                    "schema_version": 2,
+                    "url": "https://gw1.example.com/mcp",
+                    "token_backend": "macos-keychain" if sys.platform == "darwin" else "linux-secret-tool",
+                    "generation": gen1,
+                    "keychain_service": creds.KEYCHAIN_SERVICE,
+                    "keychain_account": f"cfg-000000000000-{gen1}",
+                },
+            ]
+            for bad_doc in bad_gen_docs:
+                model.atomic_write_text(ep_path, json.dumps(bad_doc) + "\n", mode=0o600)
+                cfg_res = creds.load_endpoint_config(cfg_dir)
+                self.assertIsNotNone(cfg_res)
+                self.assertFalse(cfg_res["valid"], f"should fail closed: {bad_doc}")
+                self.assertEqual(
+                    creds.resolve_credentials(config_dir=cfg_dir, allow_keychain=True, allow_host_settings=False),
+                    ("", "", "none"),
+                )
+
+            # Old schema v2 WITHOUT generation field remains backward-compatible
+            model.atomic_write_text(cfg_dir / "token", "tok-legacy-v2-compat\n", mode=0o600)
+            model.atomic_write_text(
+                ep_path,
+                json.dumps({"schema_version": 2, "url": "https://gw1.example.com/mcp", "token_backend": "file-0600", "token_file": "token"}) + "\n",
+                mode=0o600,
+            )
+            self.assertEqual(
+                creds.resolve_credentials(config_dir=cfg_dir, allow_keychain=False, allow_host_settings=False),
+                ("https://gw1.example.com/mcp", "tok-legacy-v2-compat", "file-0600"),
+            )
+
 
 class MediaCliTests(unittest.TestCase):
     def test_upload_local_preflight_rejects_corrupt_streams_and_token_argv(self):
@@ -1111,6 +1284,120 @@ class MediaCliTests(unittest.TestCase):
             self.assertFalse(missing_out.exists())
             self.assertTrue(res_fb["byte_equal"])
             self.assertEqual(res_fb["byte_diff_ratio"], 0.0)
+
+    def test_m10_m11_r3_jpeg_entropy_sof_sos_components_and_authoritative_id_conflicts(self):
+        """M10-r3 & M11-r3: Reject zero-entropy SOS and mismatched SOF/SOS components; enforce authoritative ID & conflict rejection."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # --- M10-r3: JPEG zero-entropy SOS & SOF/SOS component validation ---
+            sof_c1 = b"\xff\xc0" + struct.pack(">HBHHB", 11, 8, 16, 24, 1) + b"\x01\x11\x00"
+            sof_c123 = (
+                b"\xff\xc0"
+                + struct.pack(">HBHHB", 17, 8, 16, 24, 3)
+                + b"\x01\x22\x00\x02\x11\x01\x03\x11\x01"
+            )
+            sos_c1 = b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00"
+            sos_c2 = b"\xff\xda\x00\x08\x01\x02\x00\x00\x3f\x00"
+            sos_dup11 = b"\xff\xda\x00\x0a\x02\x01\x00\x01\x00\x00\x3f\x00"
+            sof_dup11 = b"\xff\xc0" + struct.pack(">HBHHB", 14, 8, 16, 24, 2) + b"\x01\x11\x00\x01\x11\x00"
+
+            bad_jpegs = {
+                "sos_direct_eoi.jpg": b"\xff\xd8" + sof_c1 + sos_c1 + b"\xff\xd9",
+                "sos_fill_only_eoi.jpg": b"\xff\xd8" + sof_c1 + sos_c1 + b"\xff\xff\xff\xd9",
+                "sos_rst_only_eoi.jpg": b"\xff\xd8" + sof_c1 + sos_c1 + b"\xff\xd0\xff\xd9",
+                "sos_unknown_comp.jpg": b"\xff\xd8" + sof_c1 + sos_c2 + b"\x11\xff\xd9",
+                "sos_dup_comp.jpg": b"\xff\xd8" + sof_c123 + sos_dup11 + b"\x11\xff\xd9",
+                "sof_dup_comp.jpg": b"\xff\xd8" + sof_dup11 + sos_c1 + b"\x11\xff\xd9",
+                # 2nd progressive scan has zero entropy -> rejected!
+                "prog_second_scan_empty.jpg": b"\xff\xd8" + sof_c1 + sos_c1 + b"\x42" + sos_c1 + b"\xff\xd9",
+            }
+            for fname, payload in bad_jpegs.items():
+                p = base / fname
+                p.write_bytes(payload)
+                res = media_cli.inspect_media_file(p)
+                self.assertFalse(res["ok"], f"{fname} should be rejected: {res}")
+                self.assertEqual(res["error_code"], "corrupted_jpeg", fname)
+
+            # Valid stuffed 0xFF00 single entropy byte IS accepted
+            stuffed_p = base / "stuffed-entropy.jpg"
+            stuffed_p.write_bytes(b"\xff\xd8" + sof_c1 + sos_c1 + b"\xff\x00\xff\xd9")
+            res_ok = media_cli.inspect_media_file(stuffed_p)
+            self.assertTrue(res_ok["ok"], res_ok)
+            self.assertEqual((res_ok["width"], res_ok["height"]), (24, 16))
+
+            # --- M11-r3: Authoritative ID field per tool, conflict rejection & jobs_list fallback ---
+            self.assertTrue(media_cli._doc_matches_job_id({"job_id": "img-1"}, "img-1", tool_name="image_status"))
+            self.assertTrue(media_cli._doc_matches_job_id({"job_id": "img-1", "id": "img-1"}, "img-1", tool_name="image_status"))
+            self.assertFalse(media_cli._doc_matches_job_id({"job_id": "img-other", "id": "img-1"}, "img-1", tool_name="image_status"))
+            self.assertFalse(media_cli._doc_matches_job_id({"run_id": "img-1"}, "img-1", tool_name="image_status"))
+            self.assertTrue(media_cli._doc_matches_job_id({"run_id": "run-1"}, "run-1", tool_name="storyboard_status"))
+            self.assertFalse(media_cli._doc_matches_job_id({"run_id": "run-other", "job_id": "run-1"}, "run-1", tool_name="storyboard_status"))
+            self.assertFalse(media_cli._doc_matches_job_id({"job_id": "run-1"}, "run-1", tool_name="storyboard_status"))
+            self.assertFalse(media_cli._doc_matches_job_id({"job_id": "img-1", "run_id": "run-other"}, "img-1", tool_name="jobs_list"))
+
+            # End-to-end _resolve_asset_id_from_job test via loopback MCP stub
+            class ConflictMcpHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    return
+
+                def do_POST(self):
+                    n = int(self.headers.get("Content-Length") or "0")
+                    req = json.loads(self.rfile.read(n).decode("utf-8"))
+                    m = req.get("method")
+                    if m == "initialize":
+                        body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2025-06-18"}}).encode()
+                        self.send_response(200)
+                        self.send_header("Mcp-Session-Id", "sess-m11")
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if m == "notifications/initialized":
+                        self.send_response(202)
+                        self.end_headers()
+                        return
+                    tname = req["params"]["name"]
+                    targs = req["params"]["arguments"]
+                    jid = targs.get("job_id") or targs.get("run_id") or ""
+                    sc: dict = {}
+                    if tname == "image_status" and jid == "image-conflict-1":
+                        sc = {"job_id": "image-other-99", "id": "image-conflict-1", "status": "completed", "asset_id": "as-wrong01"}
+                    elif tname == "storyboard_status" and jid == "run-conflict-1":
+                        sc = {"run_id": "run-other-99", "job_id": "run-conflict-1", "status": "completed", "asset_id": "as-wrong02"}
+                    elif tname == "jobs_list":
+                        sc = {
+                            "jobs": [
+                                {"job_id": "image-list-conflict", "run_id": "run-other", "status": "completed", "asset_id": "as-wrong03"},
+                                {"job_id": "image-list-running", "status": "running", "asset_id": "as-mid04"},
+                                {"job_id": "image-list-ok", "status": "completed", "asset_id": "as-listok05"},
+                            ]
+                        }
+                    body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"structuredContent": sc}}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), ConflictMcpHandler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                mcp_url = f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+                for bad_id in ("image-conflict-1", "run-conflict-1", "image-list-conflict"):
+                    aid, err_c, _ = media_cli._resolve_asset_id_from_job(mcp_url, "tok-m11", bad_id)
+                    self.assertEqual(aid, "", bad_id)
+                    self.assertEqual(err_c, "asset_not_resolved", bad_id)
+                aid_r, err_r, _ = media_cli._resolve_asset_id_from_job(mcp_url, "tok-m11", "image-list-running")
+                self.assertEqual(aid_r, "")
+                self.assertEqual(err_r, "job_not_completed")
+                aid_ok, err_ok, _ = media_cli._resolve_asset_id_from_job(mcp_url, "tok-m11", "image-list-ok")
+                self.assertEqual((aid_ok, err_ok), ("as-listok05", ""))
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

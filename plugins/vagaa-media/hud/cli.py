@@ -66,48 +66,128 @@ _run_wrap_bounded() {
     _wtout=5
   fi
 
-  _wtmp="$(mktemp "${TMPDIR:-/tmp}/vagaa-wrap.XXXXXX" 2>/dev/null || true)"
-  if [ -z "$_wtmp" ]; then
+  _wdir="$(mktemp -d "${TMPDIR:-/tmp}/vagaa-wrap.XXXXXX" 2>/dev/null || true)"
+  if [ -z "$_wdir" ]; then
+    return 0
+  fi
+  chmod 700 "$_wdir" 2>/dev/null || true
+  _wtmp="$_wdir/out"
+  if ! : >"$_wtmp" 2>/dev/null; then
+    rm -rf "$_wdir" 2>/dev/null || true
     return 0
   fi
   chmod 600 "$_wtmp" 2>/dev/null || true
 
-  _win=""
+  _wfifo=""
+  _has_stdin=0
   if [ ! -t 0 ]; then
-    _win="$(mktemp "${TMPDIR:-/tmp}/vagaa-wrap-in.XXXXXX" 2>/dev/null || true)"
-    if [ -n "$_win" ]; then
-      chmod 600 "$_win" 2>/dev/null || true
-      (head -c 65536 >"$_win" 2>/dev/null || dd bs=65536 count=1 >"$_win" 2>/dev/null || true)
+    _wfifo="$_wdir/in"
+    if mkfifo -m 600 "$_wfifo" 2>/dev/null; then
+      _has_stdin=1
+      exec 3<&0
+    else
+      _wfifo=""
     fi
   fi
 
   (
-    ulimit -f 16 2>/dev/null || true
-    unset VAGAA_HUD_WRAP_CMD
-    if [ -n "$_win" ] && [ -f "$_win" ] && [ ! -L "$_win" ]; then
-      VAGAA_HUD_WRAP_DEPTH=1 exec sh -c "$_wcmd" <"$_win" >"$_wtmp" 2>/dev/null
+    _fpid=""
+    _cpid=""
+    _kill_children() {
+      _sig="$1"
+      if [ -n "$_cpid" ]; then
+        if command -v pkill >/dev/null 2>&1; then
+          pkill "-$_sig" -P "$_cpid" 2>/dev/null || true
+        fi
+        kill "-$_sig" "$_cpid" 2>/dev/null || true
+      fi
+      if [ -n "$_fpid" ]; then
+        if command -v pkill >/dev/null 2>&1; then
+          pkill "-$_sig" -P "$_fpid" 2>/dev/null || true
+        fi
+        kill "-$_sig" "$_fpid" 2>/dev/null || true
+      fi
+    }
+    trap '_kill_children TERM; _kill_children KILL; [ -n "$_cpid" ] && wait "$_cpid" 2>/dev/null || true; [ -n "$_fpid" ] && wait "$_fpid" 2>/dev/null || true; exit 0' TERM INT
+
+    if [ "$_has_stdin" = "1" ]; then
+      (
+        exec 0<&3 3<&-
+        if command -v head >/dev/null 2>&1; then
+          exec head -c 65536 >"$_wfifo" 2>/dev/null
+        else
+          exec dd bs=65536 count=1 >"$_wfifo" 2>/dev/null
+        fi
+      ) >/dev/null 2>&1 &
+      _fpid=$!
+      printf '%s\n' "$_fpid" >"$_wdir/fpid" 2>/dev/null || true
+      (
+        exec 3<&-
+        ulimit -f 16 2>/dev/null || true
+        unset VAGAA_HUD_WRAP_CMD
+        VAGAA_HUD_WRAP_DEPTH=1 exec sh -c "$_wcmd" <"$_wfifo" >"$_wtmp" 2>/dev/null
+      ) >/dev/null 2>&1 &
+      _cpid=$!
+      printf '%s\n' "$_cpid" >"$_wdir/cpid" 2>/dev/null || true
+      exec 3<&-
     else
-      VAGAA_HUD_WRAP_DEPTH=1 exec sh -c "$_wcmd" </dev/null >"$_wtmp" 2>/dev/null
+      (
+        ulimit -f 16 2>/dev/null || true
+        unset VAGAA_HUD_WRAP_CMD
+        VAGAA_HUD_WRAP_DEPTH=1 exec sh -c "$_wcmd" </dev/null >"$_wtmp" 2>/dev/null
+      ) >/dev/null 2>&1 &
+      _cpid=$!
+      printf '%s\n' "$_cpid" >"$_wdir/cpid" 2>/dev/null || true
     fi
-  ) &
+
+    wait "$_cpid" 2>/dev/null || true
+    if [ -n "$_fpid" ]; then
+      if command -v pkill >/dev/null 2>&1; then
+        pkill -TERM -P "$_fpid" 2>/dev/null || true
+      fi
+      kill -TERM "$_fpid" 2>/dev/null || true
+      kill -KILL "$_fpid" 2>/dev/null || true
+      wait "$_fpid" 2>/dev/null || true
+    fi
+  ) >/dev/null 2>&1 &
   _wpid=$!
+  if [ "$_has_stdin" = "1" ]; then
+    exec 3<&-
+  fi
 
   (
     sleep "$_wtout" </dev/null >/dev/null 2>&1 &
     _spid=$!
     trap 'kill "$_spid" 2>/dev/null || true; exit 0' TERM INT
     wait "$_spid" 2>/dev/null || true
-    if command -v pkill >/dev/null 2>&1; then
-      pkill -TERM -P "$_wpid" 2>/dev/null || true
-    fi
-    kill -TERM "$_wpid" 2>/dev/null || true
+    _kill_tree() {
+      _sig="$1"
+      for _pf in "$_wdir/cpid" "$_wdir/fpid"; do
+        if [ -f "$_pf" ] && [ ! -L "$_pf" ]; then
+          IFS= read -r _tp <"$_pf" 2>/dev/null || true
+          case "$_tp" in
+            ''|*[!0-9]*) ;;
+            *)
+              if command -v pkill >/dev/null 2>&1; then
+                pkill "-$_sig" -P "$_tp" 2>/dev/null || true
+              fi
+              kill "-$_sig" "$_tp" 2>/dev/null || true
+              ;;
+          esac
+        fi
+      done
+      if command -v pkill >/dev/null 2>&1; then
+        pkill "-$_sig" -P "$_wpid" 2>/dev/null || true
+      fi
+      kill "-$_sig" "$_wpid" 2>/dev/null || true
+    }
+    _kill_tree TERM
     sleep 1 </dev/null >/dev/null 2>&1 &
     _spid=$!
     wait "$_spid" 2>/dev/null || true
-    if command -v pkill >/dev/null 2>&1; then
-      pkill -KILL -P "$_wpid" 2>/dev/null || true
+    if kill -0 "$_wpid" 2>/dev/null; then
+      _kill_tree KILL
     fi
-    kill -KILL "$_wpid" 2>/dev/null || true
   ) </dev/null >/dev/null 2>&1 &
   _kpid=$!
 
@@ -119,10 +199,7 @@ _run_wrap_bounded() {
   if [ -f "$_wtmp" ] && [ ! -L "$_wtmp" ]; then
     _wline="$(head -n 1 "$_wtmp" 2>/dev/null | head -c 512 2>/dev/null || head -n 1 "$_wtmp" 2>/dev/null | dd bs=1 count=512 2>/dev/null || true)"
   fi
-  rm -f "$_wtmp" 2>/dev/null || true
-  if [ -n "$_win" ]; then
-    rm -f "$_win" 2>/dev/null || true
-  fi
+  rm -rf "$_wdir" 2>/dev/null || true
   printf '%s' "$_wline"
 }
 if [ -n "${VAGAA_HUD_WRAP_CMD:-}" ]; then
@@ -326,6 +403,21 @@ def _extract_wrapped_cmd(
     return None
 
 
+def _meta_matches_current_command(meta_doc: dict[str, Any] | None, current_cmd: str | None) -> bool:
+    """Return True ONLY when `current_cmd` strictly matches the journal's `installed_command`
+    (or `previous_installed_command` solely during an uncommitted `pending` crash-recovery state)."""
+    if not isinstance(meta_doc, dict) or not isinstance(current_cmd, str) or not current_cmd:
+        return False
+    inst = meta_doc.get("installed_command")
+    if isinstance(inst, str) and inst and current_cmd == inst:
+        return True
+    if meta_doc.get("state") == "pending":
+        prev_inst = meta_doc.get("previous_installed_command")
+        if isinstance(prev_inst, str) and prev_inst and current_cmd == prev_inst:
+            return True
+    return False
+
+
 def _is_plugin_managed_command(
     cmd: str | None,
     hud_line_path: str,
@@ -336,7 +428,7 @@ def _is_plugin_managed_command(
     """Strictly verify command was generated by vagaa-media's vagaa-hud install.
 
     Trusts ONLY:
-      1. Exact match with `meta_doc['installed_command']` or `meta_doc['previous_installed_command']`, OR
+      1. Exact match with `meta_doc['installed_command']` (or `previous_installed_command` if pending), OR
       2. Exact resolved path of the versionless trampoline / THIS plugin's `scripts/vagaa-hud-line`, OR
       3. Historical versioned cache path `.../vagaa-media/<X.Y.Z>/scripts/vagaa-hud-line`, OR
       4. Versionless trampoline path `.../vagaa-media/bin/vagaa-hud-line` across cache-dir migrations.
@@ -344,11 +436,8 @@ def _is_plugin_managed_command(
     """
     if not cmd or not isinstance(cmd, str):
         return False
-    if meta_doc:
-        for k in ("installed_command", "previous_installed_command"):
-            val = meta_doc.get(k)
-            if isinstance(val, str) and val and cmd == val:
-                return True
+    if _meta_matches_current_command(meta_doc, cmd):
+        return True
     try:
         toks = shlex.split(cmd)
     except ValueError:
@@ -476,10 +565,15 @@ def install_statusline(
                     entry["backup"] = str(bak)
 
                 # M7: Write recoverable pre-commit journal BEFORE writing settings.json!
-                # Never promote has_original_statusLine=False to True across repeated reinstalls after cache migration!
+                # ONLY inherit `original_statusLine` when current `settings.json` command EXACTLY matches
+                # this cache's journal (`installed_command`, or `previous_installed_command` if pending).
+                # Switching back to an older cache after another cache updated the wrapped user command
+                # MUST NOT inherit stale `original_statusLine` from the old cache journal!
                 meta_p = _install_meta_path(cdir, cl)
+                meta_matches = _meta_matches_current_command(meta_doc, prev_cmd)
                 meta_has_orig = bool(
-                    meta_doc is not None
+                    meta_matches
+                    and meta_doc is not None
                     and "original_statusLine" in meta_doc
                     and meta_doc.get("has_original_statusLine", True) is True
                 )
@@ -547,13 +641,16 @@ def uninstall_statusline(
 
             restored: dict[str, Any] | None = None
             used_journal_original = False
-            if meta_doc and "original_statusLine" in meta_doc and meta_doc.get("has_original_statusLine", True):
-                known_cmds = {meta_doc.get("installed_command"), meta_doc.get("previous_installed_command"), None}
-                if prev_cmd in known_cmds:
-                    used_journal_original = True
-                    orig_obj = meta_doc["original_statusLine"]
-                    if isinstance(orig_obj, dict):
-                        restored = orig_obj
+            if (
+                _meta_matches_current_command(meta_doc, prev_cmd)
+                and meta_doc is not None
+                and "original_statusLine" in meta_doc
+                and meta_doc.get("has_original_statusLine", True) is True
+            ):
+                used_journal_original = True
+                orig_obj = meta_doc["original_statusLine"]
+                if isinstance(orig_obj, dict):
+                    restored = orig_obj
             if not used_journal_original and restored is None:
                 wrapped = _extract_wrapped_cmd(prev_cmd, hud_line_path=tramp, extra_managed_paths=extra_managed)
                 if wrapped:
@@ -873,26 +970,30 @@ def main(argv: list[str] | None = None) -> int:
         cfg_dir = Path(args.config_dir).expanduser() if args.config_dir else None
         url = args.url.strip()
         token = ""
-        if args.credentials_stdin:
-            url, token, _ = creds.resolve_credentials(
-                credentials_stdin=True,
-                config_dir=cfg_dir,
-                url_override=url,
-                allow_keychain=False,
-                allow_host_settings=False,
-            )
-        elif not sys.stdin.isatty():
-            url, token, _ = creds.resolve_credentials(
-                credentials_stdin=True,
-                config_dir=cfg_dir,
-                url_override=url,
-                allow_keychain=False,
-                allow_host_settings=False,
-            )
-        else:
-            if not url:
-                url = input("Media gateway MCP URL (e.g. https://media.example.com/mcp): ").strip()
-            token = getpass.getpass("Media gateway Bearer token (input hidden): ").strip()
+        try:
+            if args.credentials_stdin:
+                url, token, _ = creds.resolve_credentials(
+                    credentials_stdin=True,
+                    config_dir=cfg_dir,
+                    url_override=url,
+                    allow_keychain=False,
+                    allow_host_settings=False,
+                )
+            elif not sys.stdin.isatty():
+                url, token, _ = creds.resolve_credentials(
+                    credentials_stdin=True,
+                    config_dir=cfg_dir,
+                    url_override=url,
+                    allow_keychain=False,
+                    allow_host_settings=False,
+                )
+            else:
+                if not url:
+                    url = input("Media gateway MCP URL (e.g. https://media.example.com/mcp): ").strip()
+                token = getpass.getpass("Media gateway Bearer token (input hidden): ").strip()
+        except creds.CredentialError as exc:
+            print(f"[vagaa-hud auth] 凭据无效：{exc}", file=sys.stderr)
+            return 2
         if not url or not token:
             print("[vagaa-hud auth] 需要有效的网关 URL 与 Bearer 令牌（请通过交互输入或 --credentials-stdin 提供，禁止命令行参数传令牌）", file=sys.stderr)
             return 2
@@ -912,7 +1013,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "wake":
         cfg_dir = Path(args.config_dir).expanduser() if args.config_dir else None
         is_self_wake = bool(getattr(args, "self_wake", False))
-        url, token, _ = creds.resolve_credentials(config_dir=cfg_dir)
+        try:
+            url, token, _ = creds.resolve_credentials(config_dir=cfg_dir)
+        except creds.CredentialError:
+            url, token = "", ""
         if not url or not token:
             if not is_self_wake or not model.load_active_scope_id(cdir):
                 render.write_idle_bootstrap_artifacts(cdir, health=model.HEALTH_NO_CREDENTIALS)
@@ -921,15 +1025,17 @@ def main(argv: list[str] | None = None) -> int:
         scope = model.compute_scope_id(mcp_url, token)
         if not scope:
             return 0
-        # H2: Background self-wake NEVER hijacks another account's active-scope!
-        if is_self_wake:
-            cur_active = model.load_active_scope_id(cdir)
-            if cur_active and cur_active != scope:
-                return 0
+        activate_flag = not is_self_wake
+        # H2: Atomically claim/validate active-scope BEFORE the running-daemon fast-return check!
+        # - Foreground wake (activate=True): immediately switches active-scope even if an existing
+        #   daemon for `scope` is still running (e.g. rapid account switch A -> B -> A).
+        # - Background self-wake (activate=False): conditionally claims only when empty/same; never hijacks!
+        _eff_active, claimed = model.set_active_scope(cdir, scope, activate=activate_flag)
+        if not claimed:
+            return 0
         if syncd.syncd_is_running(cdir, scope):
             syncd.bump_wake_seq(cdir, scope)
             return 0
-        activate_flag = not is_self_wake
         if args.daemon:
             sdir = model.scope_dir(cdir, scope, create=True)
             with model.publish_lock(sdir):

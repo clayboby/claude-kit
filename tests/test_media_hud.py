@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import fcntl
 import http.server
 import io
 import json
@@ -1930,6 +1931,327 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                 self.assertEqual(seen_sync_tok, [tok_4096])
             finally:
                 syncd.run_syncd = orig_run_syncd  # type: ignore[assignment]
+
+    def test_h4_r3_non_closing_stdin_pipe_bounded_timeout_normal_and_degraded(self):
+        """H4-r3: Unclosed stdin pipe with <64 KiB MUST stay strictly bounded by timeout in BOTH normal and degraded paths."""
+        line_script = str(PLUGIN_ROOT / "scripts" / "vagaa-hud-line")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "cache-h4r3"
+            tmp_probe = base / "wrap-tmp"
+            tmp_probe.mkdir()
+            cc_cfg = base / "cc-h4r3.json"
+            cc_cfg.write_text(json.dumps({"statusLine": {"type": "command", "command": "cat"}}), encoding="utf-8")
+            cli.install_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_cfg}, cache_dir=cdir)
+            tramp = cli.trampoline_path(cdir)
+
+            base_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "TMPDIR": str(tmp_probe),
+                "VAGAA_HUD_CACHE_DIR": str(cdir),
+                "VAGAA_HUD_NO_SELF_WAKE": "1",
+                "VAGAA_HUD_WRAP_TIMEOUT_S": "1",
+            }
+
+            # 1. Normal vagaa-hud-line with OPEN stdin pipe (<64 KiB) + `cat` waiting for EOF:
+            # MUST exit within timeout (never block forever in `head -c 65536`)!
+            env1 = dict(base_env, VAGAA_HUD_WRAP_CMD="cat")
+            p1 = subprocess.Popen(
+                [line_script],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env1,
+            )
+            assert p1.stdin is not None and p1.stdout is not None
+            try:
+                p1.stdin.write(b'{"model":"opus"}\n')
+                p1.stdin.flush()
+                # DO NOT close p1.stdin while waiting — proves stdin reading is inside timeout control!
+                t0 = time.monotonic()
+                rc1 = p1.wait(timeout=4.5)
+                elapsed1 = time.monotonic() - t0
+                out1 = p1.stdout.read().decode("utf-8", errors="replace")
+            finally:
+                for stream in (p1.stdin, p1.stdout, p1.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                if p1.poll() is None:
+                    p1.kill()
+                    p1.wait(timeout=2)
+            self.assertEqual(rc1, 0)
+            self.assertLess(elapsed1, 3.8, f"normal wrap hung with unclosed stdin pipe: {elapsed1:.2f}s")
+            self.assertIn("media 就绪", out1)
+            self.assertEqual(list(tmp_probe.glob("vagaa-wrap.*")), [])
+
+            # 2. Normal vagaa-hud-line with OPEN 0-byte stdin pipe + fast non-reading command finishes quickly!
+            env2 = dict(base_env, VAGAA_HUD_WRAP_CMD="echo fast-bar", VAGAA_HUD_WRAP_TIMEOUT_S="3")
+            p2 = subprocess.Popen(
+                [line_script],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env2,
+            )
+            assert p2.stdin is not None and p2.stdout is not None
+            try:
+                t0 = time.monotonic()
+                rc2 = p2.wait(timeout=2.5)
+                elapsed2 = time.monotonic() - t0
+                out2 = p2.stdout.read().decode("utf-8", errors="replace")
+            finally:
+                for stream in (p2.stdin, p2.stdout, p2.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                if p2.poll() is None:
+                    p2.kill()
+                    p2.wait(timeout=2)
+            self.assertEqual(rc2, 0)
+            self.assertLess(elapsed2, 1.8, f"fast command delayed by unclosed stdin: {elapsed2:.2f}s")
+            self.assertIn("fast-bar", out2)
+            self.assertIn("media 就绪", out2)
+
+            # 3. Closed oversized stdin (>64 KiB) MUST still enforce the exact 65536-byte input cap!
+            env3 = dict(base_env, VAGAA_HUD_WRAP_CMD="wc -c | tr -d ' '", VAGAA_HUD_WRAP_TIMEOUT_S="3")
+            r3 = subprocess.run(
+                [line_script],
+                input=("X" * (100 * 1024)),
+                text=True,
+                capture_output=True,
+                env=env3,
+                timeout=5,
+            )
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            self.assertIn("65536", r3.stdout)
+            self.assertEqual(list(tmp_probe.glob("vagaa-wrap.*")), [])
+
+            # 4. Degraded trampoline (broken current-plugin-root) with OPEN stdin pipe (<64 KiB) + `cat`:
+            # MUST also stay strictly bounded by timeout!
+            cli.current_root_path(cdir).write_text("/nonexistent/plugin/root\n", encoding="utf-8")
+            env4 = dict(base_env, VAGAA_HUD_WRAP_CMD="cat")
+            p4 = subprocess.Popen(
+                [str(tramp)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env4,
+            )
+            assert p4.stdin is not None and p4.stdout is not None
+            try:
+                p4.stdin.write(b'{"degraded":true}\n')
+                p4.stdin.flush()
+                t0 = time.monotonic()
+                rc4 = p4.wait(timeout=4.5)
+                elapsed4 = time.monotonic() - t0
+                _ = p4.stdout.read()
+            finally:
+                for stream in (p4.stdin, p4.stdout, p4.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                if p4.poll() is None:
+                    p4.kill()
+                    p4.wait(timeout=2)
+            self.assertEqual(rc4, 0)
+            self.assertLess(elapsed4, 3.8, f"degraded trampoline hung with unclosed stdin pipe: {elapsed4:.2f}s")
+            self.assertEqual(list(tmp_probe.glob("vagaa-wrap.*")), [])
+
+    def test_r3_h2_m1_m4_m7_m6_comprehensive_regressions(self):
+        """Comprehensive r3 regressions for H2-derived, M1, M4, M7, and L1/M6 registry lock."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # --- 1. H2-derived: foreground `wake` switches active-scope immediately even when target daemon is ALREADY running! ---
+            cdir_h2 = base / "cache-h2"
+            cfg_a = base / "cfg-a"
+            creds.save_credentials_to_keychain("https://a.example.com/mcp", "tok-h2-aaa", config_dir=cfg_a, use_keychain=False)
+            scope_a = model.compute_scope_id("https://a.example.com/mcp", "tok-h2-aaa")
+            scope_b = model.compute_scope_id("https://b.example.com/mcp", "tok-h2-bbb")
+            sdir_a = model.scope_dir(cdir_h2, scope_a, create=True)
+            # Hold scope_a's syncd.lock to simulate an already-running daemon for account A
+            lock_fd_a = model.open_lock_fd(sdir_a / "syncd.lock")
+            fcntl.flock(lock_fd_a, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                self.assertTrue(syncd.syncd_is_running(cdir_h2, scope_a))
+                # Active scope is currently B
+                model.set_active_scope_id(scope_b, cache_dir=cdir_h2)
+                self.assertEqual(model.load_active_scope_id(cdir_h2), scope_b)
+                seq_before = syncd._read_wake_seq(sdir_a)
+
+                # Background self-wake for A MUST NOT hijack B
+                rc_bg = cli.main(["--cache-dir", str(cdir_h2), "wake", "--daemon", "--self-wake", "--config-dir", str(cfg_a)])
+                self.assertEqual(rc_bg, 0)
+                self.assertEqual(model.load_active_scope_id(cdir_h2), scope_b)
+
+                # Foreground wake for A MUST immediately switch active-scope to A AND bump wake.seq!
+                rc_fg = cli.main(["--cache-dir", str(cdir_h2), "wake", "--daemon", "--config-dir", str(cfg_a)])
+                self.assertEqual(rc_fg, 0)
+                self.assertEqual(model.load_active_scope_id(cdir_h2), scope_a)
+                self.assertGreater(syncd._read_wake_seq(sdir_a), seq_before)
+            finally:
+                fcntl.flock(lock_fd_a, fcntl.LOCK_UN)
+                os.close(lock_fd_a)
+
+            # --- 2. M1-r3: Structured job-not-found error codes ONLY (never generic 404/not found prose) + probe ID match ---
+            self.assertTrue(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": "job_not_found: image-1"}]}))
+            self.assertTrue(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": '{"error_code":"not_found"}'}]}))
+            self.assertTrue(syncd._is_tool_not_found({"isError": True, "structuredContent": {"error_code": "run_not_found"}}))
+            # Generic 404, generic "not found", other *_not_found codes, JSON-RPC -32601 MUST NOT count as job-not-found!
+            self.assertFalse(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": "HTTP 404 from upstream proxy"}]}))
+            self.assertFalse(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": "model checkpoint not found"}]}))
+            self.assertFalse(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": "prompt_not_found: p1"}]}))
+            self.assertFalse(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": "Tool image_status not found"}]}))
+            self.assertFalse(syncd._is_explicit_job_not_found_payload({"code": -32601, "message": "Method not found"}))
+
+            cdir_m1 = base / "cache-m1-r3"
+            sc_m1 = "scopem1r3000"
+            model.set_active_scope_id(sc_m1, cache_dir=cdir_m1)
+            sdir_m1 = model.scope_dir(cdir_m1, sc_m1, create=True)
+            syncd.ingest_tool_event(
+                {"tool_name": "mcp__media__image_submit", "tool_response": {"job_id": "image-target-keep", "status": "running", "progress": 0.25}},
+                cache_dir=cdir_m1,
+                scope=sc_m1,
+            )
+
+            class WrongIdProbeClient:
+                def __init__(self) -> None:
+                    self.last_tool_error = ""
+
+                def call_tool(self, name: str, arguments: dict) -> dict | None:
+                    self.last_tool_error = ""
+                    if name == "jobs_list":
+                        return {"jobs": [{"job_id": "image-other-done", "status": "completed", "progress": 1.0}]}
+                    if name == "image_status":
+                        # Returns a DIFFERENT job_id -> MUST NOT drop `image-target-keep`!
+                        return {"job_id": "image-wrong-999", "status": "completed", "progress": 1.0}
+                    return None
+
+            ok_m1, _snap_m1, _ = syncd.poll_once(WrongIdProbeClient(), cache_dir=cdir_m1, scope=sc_m1)  # type: ignore[arg-type]
+            self.assertTrue(ok_m1)
+            tracked_m1 = model.load_tracked_active(sdir_m1)
+            self.assertIn("image-target-keep", tracked_m1)
+            self.assertEqual(tracked_m1["image-target-keep"].get("missing_polls"), 1)
+
+            # --- 3. M4-r3: Repeated timestamp-less redacted failed job preserves `observed_at` & NEVER refreshes `sticky_expire_at`! ---
+            cdir_m4 = base / "cache-m4-r3"
+            sc_m4 = "scopem4r3000"
+            model.set_active_scope_id(sc_m4, cache_dir=cdir_m4)
+            sdir_m4 = model.scope_dir(cdir_m4, sc_m4, create=True)
+
+            raw_priv_fail = model.project_job_row({"job_id": "img-priv-fail-1", "service": "image", "status": "failed", "redacted": True})
+            assert raw_priv_fail is not None
+            self.assertTrue(raw_priv_fail["redacted"])
+            self.assertEqual(raw_priv_fail["updated_at"], 0.0)
+
+            snap_t0 = syncd._publish_merged(
+                [raw_priv_fail],
+                cache_dir=cdir_m4,
+                source="poll",
+                scope=sc_m4,
+                replace_scope_list=True,
+            )
+            obs_t0 = snap_t0["items"][0]["observed_at"]
+            sticky_t0 = snap_t0["sticky_expire_at"]
+            self.assertGreater(obs_t0, 0.0)
+
+            time.sleep(0.06)
+            # Re-poll same timestamp-less redacted failed job (also passes through build_snapshot's apply_redacted_floor & dedup!)
+            raw_priv_fail_2 = model.project_job_row({"job_id": "img-priv-fail-1", "service": "image", "status": "failed", "redacted": True})
+            assert raw_priv_fail_2 is not None
+            snap_t1 = syncd._publish_merged(
+                [raw_priv_fail_2],
+                cache_dir=cdir_m4,
+                source="poll",
+                scope=sc_m4,
+                replace_scope_list=True,
+            )
+            self.assertEqual(snap_t1["items"][0]["observed_at"], obs_t0)
+            self.assertEqual(snap_t1["sticky_expire_at"], sticky_t0)
+
+            # Direct build_snapshot dedup test with duplicate redacted rows & redacted_floor at now = T0 + 400s
+            dup_snap = model.build_snapshot(
+                [
+                    model.redacted_row("img-priv-fail-1", "image", "failed", 0.0, observed_at=1000.0),
+                    model.redacted_row("img-priv-fail-1", "image", "failed", 0.0),
+                ],
+                scope=sc_m4,
+                now=1400.0,
+                redacted_floor={"img-priv-fail-1": 0.0},
+                observed_terminal={"img-priv-fail-1": 1000.0},
+            )
+            self.assertEqual(dup_snap["items"][0]["observed_at"], 1000.0)
+            self.assertEqual(dup_snap["sticky_expire_at"], 1300.0)
+
+            # --- 4. M7-r3: Switching back to older cache after another cache updated wrapped user command ---
+            cc_m7 = base / "m7-r3-settings.json"
+            c1 = base / "cache-m7-c1"
+            c2 = base / "cache-m7-c2"
+            cc_m7.write_text(json.dumps({"statusLine": {"type": "command", "command": "old-user-bar"}}), encoding="utf-8")
+            # Install in C1 -> C1 journal records original_statusLine = old-user-bar
+            cli.install_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_m7}, cache_dir=c1)
+            # User updates statusLine to new-user-bar and installs in C2 (C1 journal remains stale on disk!)
+            cc_m7.write_text(json.dumps({"statusLine": {"type": "command", "command": "new-user-bar"}}), encoding="utf-8")
+            cli.install_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_m7}, cache_dir=c2)
+            self.assertIn("new-user-bar", json.loads(cc_m7.read_text(encoding="utf-8"))["statusLine"]["command"])
+
+            # Direct uninstall from C1 (with stale journal) MUST NOT restore old-user-bar; it unwraps new-user-bar!
+            rep_un_direct = cli.uninstall_statusline(clients=["claude"], apply=False, settings_override={"claude": cc_m7}, cache_dir=c1)
+            self.assertEqual(rep_un_direct[0]["restored"]["command"], "new-user-bar")
+
+            # Reinstall back in C1 MUST NOT inherit C1's stale original_statusLine (`old-user-bar`)!
+            cli.install_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_m7}, cache_dir=c1)
+            c1_meta = json.loads(cli._install_meta_path(c1, "claude").read_text(encoding="utf-8"))
+            self.assertFalse(c1_meta["has_original_statusLine"])
+            self.assertIsNone(c1_meta["original_statusLine"])
+            # Uninstall from C1 now restores `new-user-bar`, NOT `old-user-bar`!
+            cli.uninstall_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_m7}, cache_dir=c1)
+            self.assertEqual(json.loads(cc_m7.read_text(encoding="utf-8"))["statusLine"]["command"], "new-user-bar")
+
+            # --- 5. L1/M6-r3: Companion registry write & conditional cleanup share the SAME scope publish_lock ---
+            cdir_m6 = base / "cache-m6-r3"
+            companion._write_companion_registry(
+                cdir_m6,
+                {"pid": os.getpid(), "port": 18791, "launcher": "a", "control_secret": "sec-old", "scope_override": None},
+                scope_override=None,
+            )
+            lock_dir = companion._registry_lock_dir(cdir_m6, None)
+            cleanup_result: list[bool] = []
+            cleanup_started = threading.Event()
+
+            def _old_instance_cleanup() -> None:
+                cleanup_started.set()
+                cleanup_result.append(
+                    companion._cleanup_companion_registry_if_owner(cdir_m6, "sec-old", scope_override=None)
+                )
+
+            with model.publish_lock(lock_dir):
+                th_clean = threading.Thread(target=_old_instance_cleanup)
+                th_clean.start()
+                cleanup_started.wait(timeout=2.0)
+                time.sleep(0.05)
+                # While holding the SAME lock, newer instance overwrites the registry with sec-new
+                model.atomic_write_text(
+                    companion._registry_path(cdir_m6, None),
+                    json.dumps({"pid": os.getpid(), "port": 18793, "launcher": "b", "control_secret": "sec-new", "scope_override": None}) + "\n",
+                    mode=0o600,
+                )
+            th_clean.join(timeout=3.0)
+            self.assertFalse(th_clean.is_alive())
+            self.assertEqual(cleanup_result, [False])
+            # Newer instance's registry MUST still exist intact!
+            surviving = json.loads(companion._registry_path(cdir_m6, None).read_text(encoding="utf-8"))
+            self.assertEqual(surviving["control_secret"], "sec-new")
+            # Cleanup by actual owner removes it cleanly
+            self.assertTrue(companion._cleanup_companion_registry_if_owner(cdir_m6, "sec-new", scope_override=None))
+            self.assertFalse(companion._registry_path(cdir_m6, None).exists())
 
 
 if __name__ == "__main__":

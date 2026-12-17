@@ -38,6 +38,7 @@ from . import model
 KEYCHAIN_SERVICE = "vagaa-media-mcp"
 KEYCHAIN_ACCOUNT = "default"
 MAX_CRED_BYTES = 16 * 1024
+MAX_ENDPOINT_BYTES = 4096
 MAX_TOKEN_BYTES = 4096
 MAX_TOKEN_FILE_BYTES = MAX_TOKEN_BYTES + 2
 VALID_TOKEN_BACKENDS = frozenset({"file-0600", "macos-keychain", "linux-secret-tool"})
@@ -404,7 +405,7 @@ def load_endpoint_config(config_dir: Path | None = None) -> dict[str, Any] | Non
     except OSError:
         return {"valid": False, "schema_version": 0, "error": "Cannot stat endpoint.json"}
 
-    raw = model.read_regular_file(ep_path, max_bytes=4096)
+    raw = model.read_regular_file(ep_path, max_bytes=MAX_ENDPOINT_BYTES)
     if not raw:
         return {"valid": False, "schema_version": 0, "error": "Unreadable or unsafe endpoint.json"}
     try:
@@ -440,12 +441,35 @@ def load_endpoint_config(config_dir: Path | None = None) -> dict[str, Any] | Non
                 "error": f"Unsupported or invalid token_backend: {raw_backend!r}",
             }
 
+        has_gen_field = "generation" in doc and doc.get("generation") is not None
         raw_gen = doc.get("generation")
-        gen = raw_gen if isinstance(raw_gen, str) and _SAFE_GEN_RE.match(raw_gen) else ""
+        if has_gen_field:
+            if not isinstance(raw_gen, str) or not _SAFE_GEN_RE.match(raw_gen):
+                return {
+                    "valid": False,
+                    "schema_version": sv if isinstance(sv, int) else 2,
+                    "url": clean_url,
+                    "token_backend": raw_backend,
+                    "error": f"Invalid generation in endpoint.json: {raw_gen!r}",
+                }
+            gen = raw_gen
+        else:
+            gen = ""
 
         if raw_backend == "file-0600":
             raw_tf = doc.get("token_file")
-            if raw_tf is None:
+            if gen:
+                expected_tf = f"token.{gen}"
+                if not isinstance(raw_tf, str) or raw_tf != expected_tf:
+                    return {
+                        "valid": False,
+                        "schema_version": sv if isinstance(sv, int) else 2,
+                        "url": clean_url,
+                        "token_backend": raw_backend,
+                        "error": f"token_file {raw_tf!r} does not match generation {gen!r}",
+                    }
+                token_file = raw_tf
+            elif raw_tf is None:
                 token_file = "token"
             elif isinstance(raw_tf, str) and _SAFE_TOKEN_FILE_RE.match(raw_tf):
                 token_file = raw_tf
@@ -484,6 +508,16 @@ def load_endpoint_config(config_dir: Path | None = None) -> dict[str, Any] | Non
                 "token_backend": raw_backend,
                 "error": "Missing or invalid keychain_service / keychain_account in endpoint.json",
             }
+        if gen:
+            expected_acct = keychain_account_for_dir(cdir, generation=gen)
+            if raw_acct != expected_acct:
+                return {
+                    "valid": False,
+                    "schema_version": sv if isinstance(sv, int) else 2,
+                    "url": clean_url,
+                    "token_backend": raw_backend,
+                    "error": f"keychain_account {raw_acct!r} does not match generation {gen!r}",
+                }
         return {
             "valid": True,
             "schema_version": sv if isinstance(sv, int) else 2,
@@ -668,10 +702,21 @@ def save_credentials_to_keychain(
             endpoint_doc["keychain_service"] = service
             endpoint_doc["keychain_account"] = account
 
+        endpoint_text = json.dumps(endpoint_doc, ensure_ascii=False, indent=2) + "\n"
+        if len(endpoint_text.encode("utf-8")) > MAX_ENDPOINT_BYTES:
+            if staged_tok_path is not None:
+                _unlink_regular_non_symlink(staged_tok_path)
+            elif stored_in_keychain:
+                _delete_keychain_token(service, account)
+            raise CredentialError(
+                f"Serialized endpoint.json exceeds {MAX_ENDPOINT_BYTES}-byte limit"
+            )
+
+        ep_path = cdir / "endpoint.json"
         try:
             model.atomic_write_text(
-                cdir / "endpoint.json",
-                json.dumps(endpoint_doc, ensure_ascii=False, indent=2) + "\n",
+                ep_path,
+                endpoint_text,
                 mode=0o600,
             )
         except BaseException:
@@ -681,6 +726,24 @@ def save_credentials_to_keychain(
             elif stored_in_keychain:
                 _delete_keychain_token(service, account)
             raise
+
+        # Re-read and validate committed endpoint.json BEFORE cleaning up any superseded generation!
+        rb_raw = model.read_regular_file(ep_path, max_bytes=MAX_ENDPOINT_BYTES)
+        rb_cfg = load_endpoint_config(cdir)
+        if (
+            not rb_raw
+            or not rb_cfg
+            or not rb_cfg.get("valid")
+            or rb_cfg.get("url") != clean_url
+            or rb_cfg.get("token_backend") != backend
+            or rb_cfg.get("generation") != gen
+            or (backend == "file-0600" and rb_cfg.get("token_file") != tok_filename)
+            or (
+                backend != "file-0600"
+                and (rb_cfg.get("keychain_service") != service or rb_cfg.get("keychain_account") != account)
+            )
+        ):
+            raise CredentialError("Failed verifying committed endpoint.json readback")
 
         # Best-effort cleanup of superseded generation AFTER atomic commit of endpoint.json
         if prev_cfg and prev_cfg.get("valid"):
@@ -717,6 +780,22 @@ def save_credentials_to_keychain(
         }
 
 
+def _urls_same_gateway(url_a: str, url_b: str) -> bool:
+    """Return True iff both URLs normalize to the exact same gateway scheme/host/port/prefix."""
+    return normalize_gateway_base_url(url_a) == normalize_gateway_base_url(url_b)
+
+
+def _enforce_bound_url_override(bound_url: str, override_clean: str, *, source_label: str) -> str:
+    """Forbid cross-gateway URL overrides on bound credentials (same-gateway /mcp <-> /mcp-compact allowed)."""
+    if not override_clean:
+        return bound_url
+    if not _urls_same_gateway(override_clean, bound_url):
+        raise CredentialError(
+            f"Refusing to override gateway URL bound to {source_label} credentials across different gateways"
+        )
+    return override_clean
+
+
 def _parse_stdin_credentials(stream: TextIO) -> tuple[str, str]:
     raw = stream.read(MAX_CRED_BYTES + 1)
     if not raw or len(raw.encode("utf-8")) > MAX_CRED_BYTES:
@@ -731,22 +810,27 @@ def _parse_stdin_credentials(stream: TextIO) -> tuple[str, str]:
             return ("", "")
         if not isinstance(doc, dict):
             return ("", "")
-        raw_url = doc.get("url") or doc.get("media_mcp_url") or doc.get("MEDIA_MCP_URL") or ""
-        raw_tok = doc.get("token") or doc.get("media_mcp_token") or doc.get("MEDIA_MCP_TOKEN") or ""
+        # H1: If stdin JSON explicitly provides ANY URL field that fails validation (or conflicts),
+        # fail closed immediately — NEVER blank it and fall back to local endpoint.json!
         clean_url = ""
-        if isinstance(raw_url, str) and raw_url.strip():
-            try:
-                clean_url = validate_gateway_url(raw_url)
-            except CredentialError:
-                clean_url = ""
+        for uk in ("url", "media_mcp_url", "MEDIA_MCP_URL"):
+            if uk not in doc or doc[uk] is None:
+                continue
+            cand = doc[uk]
+            if isinstance(cand, str) and not cand.strip():
+                continue
+            validated = validate_gateway_url(cand)
+            if clean_url and not _urls_same_gateway(clean_url, validated):
+                raise CredentialError("Conflicting gateway URLs provided in --credentials-stdin")
+            if not clean_url:
+                clean_url = validated
+        raw_tok = doc.get("token") or doc.get("media_mcp_token") or doc.get("MEDIA_MCP_TOKEN") or ""
         return (clean_url, validate_token(raw_tok))
 
     lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
     if len(lines) >= 2:
-        try:
-            clean_url = validate_gateway_url(lines[0])
-        except CredentialError:
-            clean_url = ""
+        # H1: Line 1 is explicitly the URL; invalid URL MUST fail closed, never fall back to local URL!
+        clean_url = validate_gateway_url(lines[0])
         return (clean_url, validate_token(lines[1]))
     if len(lines) == 1:
         return ("", validate_token(lines[0]))
@@ -770,14 +854,14 @@ def resolve_credentials(
       2. Host plugin env vars (``CLAUDE/SEMA/AGY_PLUGIN_OPTION_*``) — scrubbed immediately
       3. OS native Keychain or strict ``0600`` non-symlink ``<config_dir>/token``
          paired with ``<config_dir>/endpoint.json`` (or host settings URL)
+
+    Raises ``CredentialError`` if an explicitly provided ``url_override`` or stdin URL is
+    malformed, or if ``url_override`` attempts to redirect bound credentials to a different gateway.
     """
     cdir = config_dir or default_config_dir()
     override_clean = ""
-    if url_override and url_override.strip():
-        try:
-            override_clean = validate_gateway_url(url_override)
-        except CredentialError:
-            override_clean = ""
+    if url_override is not None and (not isinstance(url_override, str) or url_override.strip()):
+        override_clean = validate_gateway_url(url_override)
 
     # 1. Explicit stdin pipe takes top priority when requested
     if credentials_stdin:
@@ -785,25 +869,31 @@ def resolve_credentials(
             scrub_plugin_option_env()
         stream = sys.stdin if stdin_stream is None else stdin_stream
         s_url, s_tok = _parse_stdin_credentials(stream)
-        eff_url = override_clean or s_url or load_configured_url(config_dir=cdir, allow_host_settings=allow_host_settings)
+        if s_url:
+            eff_url = _enforce_bound_url_override(s_url, override_clean, source_label="stdin")
+        else:
+            eff_url = override_clean or load_configured_url(config_dir=cdir, allow_host_settings=allow_host_settings)
         if eff_url and s_tok:
             return (eff_url, s_tok, "stdin")
         return ("", "", "none")
 
     # 2. Host-injected environment variables (scrubbed immediately from os.environ).
-    # H1: Strict complete-pair binding — NEVER stitch partial host URL/TOKEN with local stored credentials!
+    # H1: Strict complete-pair binding — NEVER stitch partial host URL/TOKEN with local stored credentials
+    # and NEVER allow url_override to redirect a host-bound token to a different gateway!
     env_url, env_tok, env_src, env_partial = _read_host_env_credentials(scrub_env=scrub_env)
     if env_partial:
         return ("", "", "none")
     if env_url and env_tok:
-        return (override_clean or env_url, env_tok, env_src or "env")
+        eff_url = _enforce_bound_url_override(env_url, override_clean, source_label="host environment")
+        return (eff_url, env_tok, env_src or "env")
 
     # 3. Unified endpoint.json + strictly bound generational token backend (fail-closed on invalid schema v2!)
     ep_cfg = load_endpoint_config(cdir)
     if ep_cfg is not None:
         if not ep_cfg.get("valid"):
             return ("", "", "none")
-        cfg_url = override_clean or str(ep_cfg["url"])
+        bound_url = str(ep_cfg["url"])
+        cfg_url = _enforce_bound_url_override(bound_url, override_clean, source_label="stored endpoint.json")
         saved_backend = str(ep_cfg.get("token_backend") or "")
         if saved_backend == "file-0600":
             tok_name = str(ep_cfg.get("token_file") or "token")
@@ -837,12 +927,15 @@ def resolve_credentials(
         return ("", "", "none")
 
     # Legacy fallback ONLY when no endpoint.json exists (e.g. host settings URL only)
-    cfg_url = override_clean or load_configured_url(
+    configured_url = load_configured_url(
         config_dir=cdir,
         allow_host_settings=allow_host_settings,
     )
-    if not cfg_url:
+    if not configured_url:
+        if override_clean:
+            raise CredentialError("Refusing to pair --url override with unbound stored credentials")
         return ("", "", "none")
+    cfg_url = _enforce_bound_url_override(configured_url, override_clean, source_label="configured")
 
     if allow_keychain:
         acct = keychain_account_for_dir(cdir)

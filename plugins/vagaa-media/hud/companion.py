@@ -981,6 +981,49 @@ def try_relaunch_existing(
     return None
 
 
+def _registry_lock_dir(cache_dir: Path, scope_override: str | None = None) -> Path:
+    if scope_override:
+        sc = model.validate_scope_id(scope_override)
+        if not sc:
+            raise ValueError(f"Invalid scope_override: {scope_override!r}")
+        return model.scope_dir(cache_dir, sc, create=True)
+    return model.ensure_secure_dir(cache_dir)
+
+
+def _write_companion_registry(
+    cache_dir: Path,
+    payload: dict[str, Any],
+    *,
+    scope_override: str | None = None,
+) -> Path:
+    reg_path = _registry_path(cache_dir, scope_override)
+    lock_dir = _registry_lock_dir(cache_dir, scope_override)
+    with model.publish_lock(lock_dir):
+        model.atomic_write_text(reg_path, json.dumps(payload) + "\n", mode=0o600)
+    return reg_path
+
+
+def _cleanup_companion_registry_if_owner(
+    cache_dir: Path,
+    control_secret: str,
+    *,
+    scope_override: str | None = None,
+) -> bool:
+    """Atomically read + compare control_secret + unlink under the SAME scope lock used for writes."""
+    reg_path = _registry_path(cache_dir, scope_override)
+    lock_dir = _registry_lock_dir(cache_dir, scope_override)
+    try:
+        with model.publish_lock(lock_dir):
+            cur_reg_raw = model.read_regular_file(reg_path, max_bytes=4096)
+            cur_reg = json.loads(cur_reg_raw) if cur_reg_raw else None
+            if isinstance(cur_reg, dict) and cur_reg.get("control_secret") == control_secret:
+                os.unlink(reg_path)
+                return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 def serve_forever(
     *,
     cache_dir: Path | None = None,
@@ -992,24 +1035,20 @@ def serve_forever(
     actual_port = srv.server_address[1]
     control_secret = str(getattr(srv, "control_secret", ""))
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
-    reg_path = _registry_path(cdir, scope_override)
     launcher = write_launcher_html(cdir, actual_port, launch_token, scope_override=scope_override)
     with srv.launch_lock:  # type: ignore[attr-defined]
         srv.owned_launchers.add(launcher)  # type: ignore[attr-defined]
     file_url = launcher.resolve().as_uri()
-    model.atomic_write_text(
-        reg_path,
-        json.dumps(
-            {
-                "pid": os.getpid(),
-                "port": actual_port,
-                "launcher": str(launcher),
-                "control_secret": control_secret,
-                "scope_override": scope_override,
-            }
-        )
-        + "\n",
-        mode=0o600,
+    _write_companion_registry(
+        cdir,
+        {
+            "pid": os.getpid(),
+            "port": actual_port,
+            "launcher": str(launcher),
+            "control_secret": control_secret,
+            "scope_override": scope_override,
+        },
+        scope_override=scope_override,
     )
     print(f"vagaa-media 伴生暗房浮窗已就绪：127.0.0.1:{actual_port}（一次性启动页 {launcher}，0600 仅本用户可读）", flush=True)
     if callable(on_ready):
@@ -1020,14 +1059,9 @@ def serve_forever(
         pass
     finally:
         srv.server_close()
-        # M6: Only clean up THIS instance's own registry & launcher files; never touch other scopes/instances!
-        try:
-            cur_reg_raw = model.read_regular_file(reg_path, max_bytes=4096)
-            cur_reg = json.loads(cur_reg_raw) if cur_reg_raw else None
-            if isinstance(cur_reg, dict) and cur_reg.get("control_secret") == control_secret:
-                os.unlink(reg_path)
-        except (OSError, ValueError):
-            pass
+        # M6: Hold the exact same scope publish_lock across read + identity compare + conditional unlink
+        # so an exiting older instance can NEVER delete a newer instance's registration!
+        _cleanup_companion_registry_if_owner(cdir, control_secret, scope_override=scope_override)
         with srv.launch_lock:  # type: ignore[attr-defined]
             to_remove = list(srv.owned_launchers)  # type: ignore[attr-defined]
         for lf in to_remove:

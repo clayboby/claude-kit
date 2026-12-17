@@ -168,6 +168,7 @@ def _validate_jpeg_stream(path: Path) -> tuple[bool, int | None, int | None, int
             height: int | None = None
             seen_sof = False
             seen_sos = False
+            sof_components: set[int] = set()
             pending_marker: int | None = None
 
             while True:
@@ -224,11 +225,21 @@ def _validate_jpeg_stream(path: Path) -> tuple[bool, int | None, int | None, int
                     nf = payload[5]
                     if prec not in (8, 12, 16) or w <= 0 or h <= 0 or nf < 1 or payload_len != 6 + 3 * nf:
                         return (False, width, height, 0, "corrupted_jpeg", "Invalid JPEG SOF segment structure")
+                    comps: set[int] = set()
+                    for k in range(nf):
+                        comp_id = payload[6 + 3 * k]
+                        sampling = payload[6 + 3 * k + 1]
+                        hi = (sampling >> 4) & 0x0F
+                        vi = sampling & 0x0F
+                        if comp_id in comps or hi == 0 or vi == 0:
+                            return (False, width, height, 0, "corrupted_jpeg", "Invalid or duplicate JPEG SOF component descriptor")
+                        comps.add(comp_id)
+                    sof_components = comps
                     seen_sof = True
                     if width is None and height is None:
                         width, height = int(w), int(h)
                 elif marker == 0xDA:  # SOS
-                    if not seen_sof:
+                    if not seen_sof or not sof_components:
                         return (False, width, height, 0, "corrupted_jpeg", "JPEG SOS encountered before any valid SOF frame header")
                     sos_payload = fh.read(payload_len)
                     if len(sos_payload) < payload_len:
@@ -236,8 +247,21 @@ def _validate_jpeg_stream(path: Path) -> tuple[bool, int | None, int | None, int
                     if payload_len < 6:
                         return (False, width, height, 0, "corrupted_jpeg", "JPEG SOS segment too short")
                     ns = sos_payload[0]
-                    if ns < 1 or payload_len != 4 + 2 * ns:
+                    if ns < 1 or ns > 4 or ns > len(sof_components) or payload_len != 4 + 2 * ns:
                         return (False, width, height, 0, "corrupted_jpeg", "Invalid JPEG SOS segment structure")
+                    scan_comps: set[int] = set()
+                    for j in range(ns):
+                        cs = sos_payload[1 + 2 * j]
+                        if cs not in sof_components or cs in scan_comps:
+                            return (
+                                False,
+                                width,
+                                height,
+                                0,
+                                "corrupted_jpeg",
+                                f"JPEG SOS component selector {cs} is unknown or duplicated relative to SOF",
+                            )
+                        scan_comps.add(cs)
                 else:
                     # Skip arbitrarily large APP/EXIF/ICC/DQT/DHT segments without 256 KiB cap
                     fh.seek(cur_pos + payload_len)
@@ -245,6 +269,7 @@ def _validate_jpeg_stream(path: Path) -> tuple[bool, int | None, int | None, int
                 if marker == 0xDA:  # SOS -> scan entropy-coded data until next non-stuffed/non-RST marker
                     seen_sos = True
                     saw_ff = False
+                    entropy_bytes = 0
                     found_next_marker = False
                     while not found_next_marker:
                         chunk_start = fh.tell()
@@ -260,7 +285,11 @@ def _validate_jpeg_stream(path: Path) -> tuple[bool, int | None, int | None, int
                                     i += 1
                                     continue
                                 saw_ff = False
-                                if cur == 0x00 or (0xD0 <= cur <= 0xD7):
+                                if cur == 0x00:
+                                    entropy_bytes += 1
+                                    i += 1
+                                    continue
+                                if 0xD0 <= cur <= 0xD7:
                                     i += 1
                                     continue
                                 # Real marker encountered (EOI 0xD9 or next progressive scan/table marker)
@@ -270,9 +299,13 @@ def _validate_jpeg_stream(path: Path) -> tuple[bool, int | None, int | None, int
                                 break
                             idx = buf.find(b"\xff", i)
                             if idx == -1:
+                                entropy_bytes += n - i
                                 break
+                            entropy_bytes += idx - i
                             saw_ff = True
                             i = idx + 1
+                    if entropy_bytes <= 0:
+                        return (False, width, height, 0, "corrupted_jpeg", "JPEG SOS scan contains no entropy-coded image data")
     except OSError as exc:
         return (False, None, None, 0, "read_error", f"Failed reading JPEG stream: {exc.strerror or exc}")
 
@@ -450,11 +483,14 @@ def upload_file(
     if not meta.get("ok"):
         return (1, meta)
 
-    gw_url, token, _src = creds.resolve_credentials(
-        credentials_stdin=credentials_stdin,
-        config_dir=config_dir,
-        url_override=url_override,
-    )
+    try:
+        gw_url, token, _src = creds.resolve_credentials(
+            credentials_stdin=credentials_stdin,
+            config_dir=config_dir,
+            url_override=url_override,
+        )
+    except creds.CredentialError as exc:
+        return (2, {"ok": False, "error_code": "invalid_gateway_url", "error": str(exc)})
     if not gw_url or not token:
         return (
             2,
@@ -598,16 +634,38 @@ def upload_file(
     return (0, result)
 
 
-def _doc_matches_job_id(doc: dict[str, Any], job_id: str) -> bool:
-    """Strictly verify a status response contains a matching job_id / run_id / id."""
-    ids = [
-        str(doc.get(k) or "").strip()
-        for k in ("job_id", "run_id", "id")
-        if isinstance(doc.get(k), str) and str(doc.get(k)).strip()
-    ]
-    if not ids:
+_RUN_ID_STATUS_TOOLS = frozenset({"storyboard_status", "director_status"})
+_JOB_ID_STATUS_TOOLS = frozenset({"image_status", "video_status", "music_status", "workflow_status"})
+
+
+def _doc_matches_job_id(doc: dict[str, Any], job_id: str, *, tool_name: str = "") -> bool:
+    """Strictly verify a status/list response matches `job_id` via the tool's authoritative ID field
+    while rejecting ANY conflicting identity fields (`job_id`, `run_id`, `id`) in the same payload."""
+    present: dict[str, str] = {}
+    for k in ("job_id", "run_id", "id"):
+        if k not in doc or doc.get(k) is None:
+            continue
+        raw_v = doc.get(k)
+        if not isinstance(raw_v, str):
+            return False
+        s_v = raw_v.strip()
+        if s_v:
+            present[k] = s_v
+
+    if not present:
         return False
-    return job_id in ids
+
+    # Reject any conflicting identity fields within the same response object
+    if len(set(present.values())) != 1:
+        return False
+
+    if tool_name in _RUN_ID_STATUS_TOOLS:
+        auth_val = present.get("run_id") or present.get("id")
+        return auth_val == job_id
+    if tool_name in _JOB_ID_STATUS_TOOLS:
+        auth_val = present.get("job_id") or present.get("id")
+        return auth_val == job_id
+    return next(iter(present.values())) == job_id
 
 
 def _extract_final_asset_id(doc: dict[str, Any], *, tool_name: str) -> str:
@@ -684,7 +742,7 @@ def _resolve_asset_id_from_job(mcp_url: str, token: str, job_id: str) -> tuple[s
                 raise
             # Scope-limited token may lack e.g. workflow.raw while holding director scope -> try next probe
             continue
-        if isinstance(doc, dict) and _doc_matches_job_id(doc, job_id):
+        if isinstance(doc, dict) and _doc_matches_job_id(doc, job_id, tool_name=t_name):
             st = model.normalize_status(doc.get("status") or doc.get("state"))
             if st in model.DONE_STATUSES:
                 aid = _extract_final_asset_id(doc, tool_name=t_name)
@@ -693,14 +751,14 @@ def _resolve_asset_id_from_job(mcp_url: str, token: str, job_id: str) -> tuple[s
             elif st in (model.ACTIVE_STATUSES | model.FAILED_STATUSES):
                 non_terminal_status = st
                 return ("", "job_not_completed", f"Job {job_id} has not completed successfully (status={st})")
-    # Fallback: scan jobs_list with exact job_id identity & completed status verification
+    # Fallback: scan jobs_list with exact job_id identity, conflict rejection & terminal success verification
     try:
         jlist = client.call_tool("jobs_list", {"limit": 30})
     except syncd.PermanentAuthError:
         raise
     if isinstance(jlist, dict) and isinstance(jlist.get("jobs"), list):
         for j in jlist["jobs"]:
-            if isinstance(j, dict) and _doc_matches_job_id(j, job_id):
+            if isinstance(j, dict) and _doc_matches_job_id(j, job_id, tool_name="jobs_list"):
                 st = model.normalize_status(j.get("status") or j.get("state"))
                 if st in model.DONE_STATUSES:
                     aid = _extract_final_asset_id(j, tool_name="jobs_list")
@@ -728,11 +786,14 @@ def fetch_asset(
     if not clean_target:
         return (1, {"ok": False, "error_code": "invalid_target", "error": "Invalid asset_id or job_id"})
 
-    gw_url, token, _src = creds.resolve_credentials(
-        credentials_stdin=credentials_stdin,
-        config_dir=config_dir,
-        url_override=url_override,
-    )
+    try:
+        gw_url, token, _src = creds.resolve_credentials(
+            credentials_stdin=credentials_stdin,
+            config_dir=config_dir,
+            url_override=url_override,
+        )
+    except creds.CredentialError as exc:
+        return (2, {"ok": False, "error_code": "invalid_gateway_url", "error": str(exc)})
     if not gw_url or not token:
         return (
             2,

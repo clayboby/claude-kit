@@ -17,6 +17,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -110,31 +111,89 @@ def _is_scope_forbidden(raw_result: Any) -> bool:
     return False
 
 
-def _is_not_found_text(text: str) -> bool:
-    low = text.lower()
-    return (
-        "not found" in low
-        or "unknown job" in low
-        or "unknown run" in low
-        or "does not exist" in low
-        or "no such job" in low
-        or "no such run" in low
-        or "404" in low
-    )
+_EXPLICIT_JOB_NOT_FOUND_CODES = frozenset({"job_not_found", "run_not_found", "not_found"})
+_EXPLICIT_NOT_FOUND_PREFIX_RE = re.compile(
+    r"^(?:job_not_found|run_not_found|not_found)(?:\s*:|\Z)",
+    re.IGNORECASE,
+)
+_RUN_ID_PROBE_TOOLS = frozenset({"storyboard_status", "director_status"})
+_JOB_ID_PROBE_TOOLS = frozenset({"image_status", "video_status", "music_status", "workflow_status"})
+
+
+def _is_explicit_job_not_found_payload(obj: Any) -> bool:
+    """Return True ONLY on explicit structured job-not-found error codes (never generic 404 / 'not found' prose)."""
+    if isinstance(obj, dict):
+        # JSON-RPC -32601 is "Method not found" (tool missing), NEVER job-not-found!
+        if obj.get("code") == -32601:
+            return False
+        for key in ("error_code", "code"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip().lower() in _EXPLICIT_JOB_NOT_FOUND_CODES:
+                return True
+        err = obj.get("error")
+        if isinstance(err, str):
+            if _EXPLICIT_NOT_FOUND_PREFIX_RE.match(err.strip()):
+                return True
+        elif isinstance(err, dict):
+            if _is_explicit_job_not_found_payload(err):
+                return True
+        data = obj.get("data")
+        if isinstance(data, dict) and _is_explicit_job_not_found_payload(data):
+            return True
+        msg = obj.get("message")
+        if isinstance(msg, str) and _EXPLICIT_NOT_FOUND_PREFIX_RE.match(msg.strip()):
+            return True
+        return False
+    if isinstance(obj, str):
+        stripped = obj.strip()
+        if not stripped:
+            return False
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                return False
+            return isinstance(parsed, dict) and _is_explicit_job_not_found_payload(parsed)
+        return bool(_EXPLICIT_NOT_FOUND_PREFIX_RE.match(stripped))
+    return False
 
 
 def _is_tool_not_found(raw_result: Any) -> bool:
+    """Return True ONLY when an MCP tool error carries an explicit job-not-found code."""
     if not isinstance(raw_result, dict) or raw_result.get("isError") is not True:
         return False
+    if _is_explicit_job_not_found_payload(raw_result):
+        return True
+    sc = raw_result.get("structuredContent")
+    if isinstance(sc, dict) and _is_explicit_job_not_found_payload(sc):
+        return True
     content = raw_result.get("content")
     if isinstance(content, list):
         for blk in content:
-            if isinstance(blk, dict) and isinstance(blk.get("text"), str) and _is_not_found_text(blk["text"]):
+            if isinstance(blk, dict) and isinstance(blk.get("text"), str) and _is_explicit_job_not_found_payload(blk["text"]):
                 return True
-    err = raw_result.get("error")
-    if isinstance(err, str) and _is_not_found_text(err):
-        return True
     return False
+
+
+def _probe_doc_matches_target(doc: dict[str, Any], target_id: str, *, tool_name: str) -> bool:
+    """Verify a probe response matches `target_id` on its authoritative ID field with zero conflicting IDs."""
+    present: dict[str, str] = {}
+    for k in ("job_id", "run_id", "id"):
+        if k not in doc or doc.get(k) is None:
+            continue
+        raw_v = doc.get(k)
+        if not isinstance(raw_v, str):
+            return False
+        s_v = raw_v.strip()
+        if s_v:
+            present[k] = s_v
+    if not present or len(set(present.values())) != 1:
+        return False
+    if tool_name in _RUN_ID_PROBE_TOOLS:
+        return (present.get("run_id") or present.get("id")) == target_id
+    if tool_name in _JOB_ID_PROBE_TOOLS:
+        return (present.get("job_id") or present.get("id")) == target_id
+    return next(iter(present.values())) == target_id
 
 
 def unwrap_mcp_tool_payload(raw_result: Any) -> list[dict[str, Any]]:
@@ -291,8 +350,7 @@ class StreamableMcpClient:
                 return None
             if "error" in doc:
                 err_obj = doc.get("error")
-                err_msg = err_obj.get("message", "") if isinstance(err_obj, dict) else str(err_obj or "")
-                self.last_tool_error = "not_found" if _is_not_found_text(str(err_msg)) else "transient"
+                self.last_tool_error = "not_found" if _is_explicit_job_not_found_payload(err_obj) else "transient"
                 return None
             res = doc.get("result")
             if _is_scope_forbidden(res):
@@ -302,8 +360,16 @@ class StreamableMcpClient:
                 return None
             docs = unwrap_mcp_tool_payload(res)
             if docs:
+                first_doc = docs[0]
+                if (
+                    first_doc.get("ok") is False
+                    and not (first_doc.get("job_id") or first_doc.get("run_id") or first_doc.get("id"))
+                    and _is_explicit_job_not_found_payload(first_doc)
+                ):
+                    self.last_tool_error = "not_found"
+                    return None
                 self.last_tool_error = ""
-                return docs[0]
+                return first_doc
             self.last_tool_error = "transient"
             return None
         self.last_tool_error = "transient"
@@ -570,6 +636,7 @@ def _publish_merged(
             health=eff_health,
             receipt=eff_receipt,
             redacted_floor=new_floor,
+            observed_terminal=new_obs,
         )
         render.write_rendered_artifacts(snap, cache_dir=cache_dir, scope=sc)
         return snap
@@ -771,8 +838,10 @@ def poll_once(
         probe = _status_tool_for_item(it)
         probed_doc = None
         probe_err = ""
+        probe_tool = ""
         if probe is not None:
             t_name, t_args = probe
+            probe_tool = t_name
             try:
                 probed_doc = client.call_tool(t_name, t_args)
                 probe_err = str(getattr(client, "last_tool_error", "") or "")
@@ -781,14 +850,15 @@ def poll_once(
                     raise
                 probed_doc = None
                 probe_err = "transient"
-        if isinstance(probed_doc, dict):
+        if isinstance(probed_doc, dict) and _probe_doc_matches_target(probed_doc, iid, tool_name=probe_tool):
             extra_rows = _extract_rows_from_doc(probed_doc, default_service=str(it.get("service") or ""), progress_unit="fraction")
-            if extra_rows:
-                rows.extend(extra_rows)
-                seen_ids.update(r.get("id") for r in extra_rows if r.get("id"))
+            matched_rows = [r for r in extra_rows if r.get("id") == iid]
+            if matched_rows:
+                rows.extend(matched_rows)
+                seen_ids.add(iid)
                 missing_counts[iid] = 0
                 continue
-        # M1: Only drop immediately on explicit 404/not_found; retain on transient/network probe failure up to MAX_MISSING_POLLS!
+        # M1: Only drop immediately on explicit structured job-not-found error; retain on transient/mismatched probe up to MAX_MISSING_POLLS!
         if probe_err == "not_found":
             drop_tracked_ids.add(iid)
         else:
@@ -824,8 +894,9 @@ def poll_once(
                     raise
                 sb_allowed = False
                 break
-            if isinstance(sb_doc, dict):
-                rows.extend(_extract_rows_from_doc(sb_doc, default_service="storyboard", progress_unit="fraction"))
+            if isinstance(sb_doc, dict) and _probe_doc_matches_target(sb_doc, run_id, tool_name="storyboard_status"):
+                sb_rows = _extract_rows_from_doc(sb_doc, default_service="storyboard", progress_unit="fraction")
+                rows.extend(r for r in sb_rows if r.get("id") == run_id)
 
     snap = _publish_merged(
         rows,
@@ -867,10 +938,10 @@ def run_syncd(
     scope = model.compute_scope_id(url, token)
     if not scope:
         return 2
-    sdir = model.scope_dir(cdir, scope, create=True)
     _eff_active, claimed = model.set_active_scope(cdir, scope, activate=activate)
     if not claimed:
         return 0
+    sdir = model.scope_dir(cdir, scope, create=True)
 
     lock_fd = model.open_lock_fd(sdir / "syncd.lock")
     try:
