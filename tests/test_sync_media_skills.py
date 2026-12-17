@@ -545,7 +545,7 @@ class SyncMediaSkillsTests(unittest.TestCase):
             self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
             self.assertIn("exactly once", res.stderr.lower())
 
-        # M7: Adding a second broad PostToolUse group in hooks.json must fail exit 2
+        # M7: Adding a 3rd PostToolUse group or an invalid 2nd group in hooks.json must fail exit 2
         with tempfile.TemporaryDirectory() as tmp:
             kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
             hp = kit_repo / "plugins/vagaa-media/hooks/hooks.json"
@@ -554,7 +554,30 @@ class SyncMediaSkillsTests(unittest.TestCase):
             hp.write_text(json.dumps(hdoc), encoding="utf-8")
             res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
             self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
-            self.assertIn("exactly 1", res.stderr.lower())
+            self.assertIn("1 or 2", res.stderr.lower())
+
+        # PostToolUse[1] with broad `.+` matcher or non-hud-wake command must fail exit 2
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
+            hp = kit_repo / "plugins/vagaa-media/hooks/hooks.json"
+            hdoc = json.loads(hp.read_text(encoding="utf-8"))
+            hdoc["hooks"]["PostToolUse"] = [
+                hdoc["hooks"]["PostToolUse"][0],
+                {"matcher": ".+", "hooks": [{"type": "command", "command": 'bash "${CLAUDE_PLUGIN_ROOT}/scripts/hud-wake.sh" post'}]},
+            ]
+            hp.write_text(json.dumps(hdoc), encoding="utf-8")
+            res_broad = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res_broad.returncode, 2, res_broad.stdout + res_broad.stderr)
+            self.assertIn("posttooluse[1]", res_broad.stderr.lower())
+
+            hdoc["hooks"]["PostToolUse"][1] = {
+                "matcher": "^mcp__(plugin_vagaa-media_media|media)__(image_edit)$",
+                "hooks": [{"type": "command", "command": 'bash "${CLAUDE_PLUGIN_ROOT}/scripts/asset-notify.sh"'}],
+            }
+            hp.write_text(json.dumps(hdoc), encoding="utf-8")
+            res_cmd = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res_cmd.returncode, 2, res_cmd.stdout + res_cmd.stderr)
+            self.assertIn("hud-wake.sh", res_cmd.stderr.lower())
 
         # M7 + false-green #4: Emptying PostToolUse[0].hooks while keeping matcher must fail exit 2
         with tempfile.TemporaryDirectory() as tmp:

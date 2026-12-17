@@ -1,0 +1,1000 @@
+"""Zero-dependency stdlib media CLI implementation: vagaa-upload, vagaa-fetch, vagaa-diff.
+
+Security & design invariants:
+- Pure Python 3 stdlib (zero pip dependencies; optional Pillow acceleration for vagaa-diff).
+- NEVER accepts ``--token`` on the command line (uses ``hud.creds.resolve_credentials``).
+- NEVER prints credentials, Authorization headers, or credentialed URLs to stdout/stderr.
+- NEVER follows 3xx HTTP redirects on credentialed requests.
+- Preserves arbitrary reverse-proxy path prefixes when deriving ``/v1/assets/upload`` and
+  ``/assets/<asset_id>`` from ``media_mcp_url``.
+- Emits strictly one clean JSON line on stdout (or bare ``asset_id`` with ``--id-only``).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import ssl
+import stat
+import struct
+import sys
+import tempfile
+import time
+from typing import Any
+from urllib.parse import quote, urlsplit
+import zlib
+
+from . import creds, model, syncd
+
+CHUNK_SIZE = 64 * 1024
+MAX_JSON_RESP_BYTES = 2 * 1024 * 1024
+UPLOAD_TIMEOUT_S = 120.0
+FETCH_TIMEOUT_S = 120.0
+DIFF_HIGH_THRESHOLD = 15
+
+_EXT_BY_MIME = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/mpeg": ".mp3",
+    "audio/flac": ".flac",
+    "audio/ogg": ".ogg",
+    "audio/mp4": ".m4a",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+}
+
+_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"})
+_HTML_PREFIXES = (b"<!doctype html", b"<html", b"<head", b"<body", b"<script", b"<title", b"<!--")
+
+
+def _emit_json(obj: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def _parse_png_dims(header: bytes) -> tuple[int | None, int | None]:
+    if len(header) >= 24 and header[:8] == b"\x89PNG\r\n\x1a\n" and header[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", header[16:24])
+        if w > 0 and h > 0:
+            return (int(w), int(h))
+    return (None, None)
+
+
+def _parse_jpeg_dims(path: Path) -> tuple[int | None, int | None]:
+    """Read SOF marker dimensions from a JPEG stream (bounded to first 256 KiB)."""
+    try:
+        with path.open("rb") as fh:
+            data = fh.read(256 * 1024)
+    except OSError:
+        return (None, None)
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        return (None, None)
+    i = 2
+    n = len(data)
+    while i + 4 <= n:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        while i < n and data[i] == 0xFF:
+            i += 1
+        if i >= n:
+            break
+        marker = data[i]
+        i += 1
+        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+            continue
+        if i + 2 > n:
+            break
+        seg_len = struct.unpack(">H", data[i : i + 2])[0]
+        if seg_len < 2 or i + seg_len > n:
+            break
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            if seg_len >= 7:
+                h, w = struct.unpack(">HH", data[i + 3 : i + 7])
+                if w > 0 and h > 0:
+                    return (int(w), int(h))
+            break
+        i += seg_len
+    return (None, None)
+
+
+def inspect_media_file(path: Path) -> dict[str, Any]:
+    """Single-pass 64 KiB streaming scan: compute SHA-256, size_bytes & fast magic/truncation checks."""
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        return {"ok": False, "error_code": "file_not_found", "error": f"Cannot access file: {exc.strerror or exc}"}
+
+    if not stat.S_ISREG(st.st_mode):
+        return {"ok": False, "error_code": "not_regular_file", "error": "Target path is not a regular file"}
+
+    h = hashlib.sha256()
+    size_bytes = 0
+    head = bytearray()
+    tail = bytearray()
+
+    try:
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                h.update(chunk)
+                size_bytes += len(chunk)
+                if len(head) < 512:
+                    need = 512 - len(head)
+                    head.extend(chunk[:need])
+                if len(chunk) >= 64:
+                    tail = bytearray(chunk[-64:])
+                else:
+                    tail.extend(chunk)
+                    if len(tail) > 64:
+                        del tail[:-64]
+    except OSError as exc:
+        return {"ok": False, "error_code": "read_error", "error": f"Failed reading file: {exc.strerror or exc}"}
+
+    if size_bytes <= 0:
+        return {"ok": False, "error_code": "empty_file", "error": "File is empty (0 bytes)"}
+
+    head_b = bytes(head)
+    tail_b = bytes(tail)
+    head_ltrim = head_b.lstrip().lower()
+    if any(head_ltrim.startswith(pfx) for pfx in _HTML_PREFIXES):
+        return {
+            "ok": False,
+            "error_code": "html_disguised_as_media",
+            "error": "File appears to be an HTML document rather than binary media",
+        }
+
+    ext = path.suffix.lower()
+    mime = "application/octet-stream"
+    width: int | None = None
+    height: int | None = None
+
+    if head_b.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime = "image/png"
+        width, height = _parse_png_dims(head_b)
+        # PNG must terminate with IEND chunk (\x00\x00\x00\x00IEND\xaeB`\x82)
+        if b"IEND\xaeB`\x82" not in tail_b and b"\x00\x00\x00\x00IEND" not in tail_b:
+            return {
+                "ok": False,
+                "error_code": "truncated_png",
+                "error": "Truncated or corrupted PNG stream (missing IEND trailer)",
+            }
+    elif head_b.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+        stripped_tail = tail_b.rstrip(b"\x00")
+        if not stripped_tail.endswith(b"\xff\xd9"):
+            return {
+                "ok": False,
+                "error_code": "truncated_jpeg",
+                "error": "Truncated or corrupted JPEG stream (missing FF D9 EOI marker)",
+            }
+        width, height = _parse_jpeg_dims(path)
+    elif len(head_b) >= 12 and head_b[:4] == b"RIFF" and head_b[8:12] == b"WEBP":
+        mime = "image/webp"
+        riff_len = struct.unpack("<I", head_b[4:8])[0]
+        if size_bytes < 12 or size_bytes < min(riff_len + 8, 20):
+            return {
+                "ok": False,
+                "error_code": "truncated_webp",
+                "error": "Truncated WebP RIFF container",
+            }
+    elif head_b.startswith((b"GIF87a", b"GIF89a")):
+        mime = "image/gif"
+        if len(head_b) >= 10:
+            width, height = struct.unpack("<HH", head_b[6:10])
+    elif len(head_b) >= 12 and head_b[:4] == b"RIFF" and head_b[8:12] == b"WAVE":
+        mime = "audio/wav"
+    elif head_b.startswith(b"fLaC"):
+        mime = "audio/flac"
+    elif head_b.startswith(b"OggS"):
+        mime = "audio/ogg"
+    elif head_b.startswith(b"ID3") or (len(head_b) >= 2 and head_b[0] == 0xFF and (head_b[1] & 0xE0) == 0xE0):
+        mime = "audio/mpeg"
+    elif len(head_b) >= 12 and head_b[4:8] == b"ftyp":
+        mime = "video/mp4" if ext in (".mp4", ".mov") else "audio/mp4"
+    elif ext in _IMAGE_EXTS:
+        return {
+            "ok": False,
+            "error_code": "invalid_media_magic",
+            "error": f"File extension {ext} does not match recognized image magic bytes",
+        }
+
+    return {
+        "ok": True,
+        "sha256": h.hexdigest(),
+        "size_bytes": size_bytes,
+        "mime": mime,
+        "width": width,
+        "height": height,
+    }
+
+
+def _open_http_connection(target_url: str, *, timeout: float) -> tuple[http.client.HTTPConnection, str]:
+    """Open a direct HTTPConnection/HTTPSConnection (never follows 3xx redirects)."""
+    parts = urlsplit(target_url)
+    scheme = parts.scheme.lower()
+    host = parts.hostname or ""
+    port = parts.port or (443 if scheme == "https" else 80)
+    path_q = parts.path or "/"
+    if parts.query:
+        path_q = f"{path_q}?{parts.query}"
+    if scheme == "https":
+        ctx = ssl.create_default_context()
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    return (conn, path_q)
+
+
+def _stream_upload_once(
+    *,
+    upload_url: str,
+    file_path: Path,
+    size_bytes: int,
+    headers: dict[str, str],
+    timeout_s: float = UPLOAD_TIMEOUT_S,
+) -> tuple[int, dict[str, str], bytes]:
+    conn, path_q = _open_http_connection(upload_url, timeout=timeout_s)
+    try:
+        conn.putrequest("POST", path_q, skip_accept_encoding=False)
+        for k, v in headers.items():
+            conn.putheader(k, v)
+        conn.endheaders()
+        with file_path.open("rb") as fh:
+            remaining = size_bytes
+            while remaining > 0:
+                chunk = fh.read(min(CHUNK_SIZE, remaining))
+                if not chunk:
+                    raise OSError("Unexpected EOF while streaming upload")
+                conn.send(chunk)
+                remaining -= len(chunk)
+        resp = conn.getresponse()
+        status = int(resp.status)
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        body = resp.read(MAX_JSON_RESP_BYTES + 1)
+        return (status, resp_headers, body)
+    finally:
+        conn.close()
+
+
+def upload_file(
+    file_path: Path,
+    *,
+    private: bool = False,
+    note: str = "",
+    tags: str = "",
+    credentials_stdin: bool = False,
+    url_override: str = "",
+    cache_dir: Path | None = None,
+    config_dir: Path | None = None,
+    notify_hud: bool = True,
+    timeout_s: float = UPLOAD_TIMEOUT_S,
+) -> tuple[int, dict[str, Any]]:
+    """Pre-scan and 64 KiB stream-upload `file_path` to `<prefix>/v1/assets/upload`."""
+    meta = inspect_media_file(file_path)
+    if not meta.get("ok"):
+        return (1, meta)
+
+    gw_url, token, _src = creds.resolve_credentials(
+        credentials_stdin=credentials_stdin,
+        config_dir=config_dir,
+        url_override=url_override,
+    )
+    if not gw_url or not token:
+        return (
+            2,
+            {
+                "ok": False,
+                "error_code": "credential_unavailable",
+                "error": "No media gateway credentials available (run `vagaa-hud auth` or pass --credentials-stdin)",
+            },
+        )
+
+    basename = file_path.name
+    enc_name = quote(basename, safe="")
+    try:
+        endpoint = creds.build_gateway_url(gw_url, "/v1/assets/upload") + f"?filename={enc_name}"
+        mcp_url = creds.normalize_mcp_url(gw_url)
+    except creds.CredentialError as exc:
+        return (2, {"ok": False, "error_code": "invalid_gateway_url", "error": str(exc)})
+
+    sha256 = str(meta["sha256"])
+    size_bytes = int(meta["size_bytes"])
+    priv_str = "true" if private else "false"
+    idem_key = f"vagaa-sha256-{sha256[:40]}-p{1 if private else 0}"
+
+    headers: dict[str, str] = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/octet-stream",
+        "Content-Length": str(size_bytes),
+        "Idempotency-Key": idem_key,
+        "X-Media-SHA256": sha256,
+        "X-Content-SHA256": sha256,
+        "X-Media-Filename": enc_name,
+        "X-Filename": enc_name,
+        "X-Media-Private": priv_str,
+        "X-Private": priv_str,
+    }
+    if note:
+        enc_note = quote(note, safe="")
+        headers["X-Media-Note"] = enc_note
+        headers["X-Note"] = enc_note
+    if tags:
+        enc_tags = quote(tags, safe="")
+        headers["X-Media-Tags"] = enc_tags
+        headers["X-Tags"] = enc_tags
+
+    status = 0
+    body = b""
+    for attempt in range(3):
+        try:
+            status, _rh, body = _stream_upload_once(
+                upload_url=endpoint,
+                file_path=file_path,
+                size_bytes=size_bytes,
+                headers=headers,
+                timeout_s=timeout_s,
+            )
+        except OSError as exc:
+            if attempt < 2:
+                time.sleep(0.4 * (attempt + 1))
+                continue
+            return (1, {"ok": False, "error_code": "network_error", "error": f"Upload failed: {exc}"})
+
+        if status in (301, 302, 303, 307, 308):
+            return (
+                1,
+                {
+                    "ok": False,
+                    "error_code": "redirect_refused",
+                    "status": status,
+                    "error": f"Refused HTTP {status} redirect on credentialed upload",
+                },
+            )
+        if status == 409 and attempt < 2:
+            try:
+                err_doc = json.loads(body.decode("utf-8", errors="replace"))
+            except ValueError:
+                err_doc = {}
+            err_str = json.dumps(err_doc, ensure_ascii=False).lower()
+            if "in_progress" in err_str or "in progress" in err_str:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+        break
+
+    if len(body) > MAX_JSON_RESP_BYTES:
+        return (1, {"ok": False, "error_code": "oversized_response", "status": status, "error": "Gateway response exceeded size limit"})
+
+    doc: dict[str, Any] = {}
+    if body:
+        try:
+            parsed = json.loads(body.decode("utf-8", errors="replace"))
+            if isinstance(parsed, dict):
+                doc = parsed
+        except ValueError:
+            doc = {}
+
+    if status < 200 or status >= 300:
+        err_msg = str(doc.get("error") or doc.get("detail") or f"HTTP {status}")
+        code = "auth_failed" if status == 401 else ("forbidden" if status == 403 else f"http_{status}")
+        return (1, {"ok": False, "error_code": code, "status": status, "error": model.sanitize_error(err_msg, 120)})
+
+    asset_id = model.sanitize_id(doc.get("asset_id") or doc.get("id"))
+    if not asset_id:
+        return (1, {"ok": False, "error_code": "missing_asset_id", "error": "Gateway response did not contain a valid asset_id"})
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "asset_id": asset_id,
+        "mime": str(doc.get("mime") or doc.get("content_type") or meta["mime"]),
+        "width": doc.get("width") if isinstance(doc.get("width"), int) else meta.get("width"),
+        "height": doc.get("height") if isinstance(doc.get("height"), int) else meta.get("height"),
+        "size_bytes": doc.get("size_bytes") if isinstance(doc.get("size_bytes"), int) else size_bytes,
+        "sha256": str(doc.get("sha256") or sha256),
+        "deduplicated": bool(doc.get("deduplicated", False)),
+        "filename": str(doc.get("filename") or basename),
+    }
+    if doc.get("idempotent_replay") is True:
+        result["idempotent_replay"] = True
+
+    if notify_hud:
+        try:
+            cdir = cache_dir or model.default_cache_dir()
+            scope = model.load_active_scope_id(cdir) or model.compute_scope_id(mcp_url, token)
+            if scope:
+                syncd.record_upload_receipt(
+                    {
+                        "asset_id": asset_id,
+                        "filename": basename,
+                        "mime": result["mime"],
+                        "width": result["width"],
+                        "height": result["height"],
+                        "size_bytes": result["size_bytes"],
+                        "private": private,
+                        "deduplicated": result["deduplicated"],
+                    },
+                    cache_dir=cdir,
+                    scope=scope,
+                )
+        except Exception:
+            pass
+
+    return (0, result)
+
+
+def _resolve_asset_id_from_job(mcp_url: str, token: str, job_id: str) -> str:
+    client = syncd.StreamableMcpClient(mcp_url, token, timeout_s=15.0)
+    probes: list[tuple[str, dict[str, Any]]] = []
+    if job_id.startswith("sb-"):
+        probes.append(("storyboard_status", {"run_id": job_id}))
+    elif job_id.startswith("dir-"):
+        probes.append(("director_status", {"run_id": job_id}))
+    elif job_id.startswith("wf-"):
+        probes.append(("workflow_status", {"job_id": job_id}))
+    elif job_id.startswith("vid-"):
+        probes.append(("video_status", {"job_id": job_id}))
+    else:
+        probes.append(("image_status", {"job_id": job_id}))
+        probes.append(("workflow_status", {"job_id": job_id}))
+    for t_name, t_args in probes:
+        try:
+            doc = client.call_tool(t_name, t_args)
+        except syncd.PermanentAuthError:
+            raise
+        if isinstance(doc, dict):
+            aid = model.sanitize_id(doc.get("asset_id"))
+            if aid:
+                return aid
+            for lst_key in ("artifacts", "shots"):
+                lst = doc.get(lst_key)
+                if isinstance(lst, list):
+                    for item in lst:
+                        if isinstance(item, dict):
+                            aid2 = model.sanitize_id(item.get("asset_id"))
+                            if aid2:
+                                return aid2
+    # Fallback: scan jobs_list
+    try:
+        jlist = client.call_tool("jobs_list", {"limit": 30})
+    except syncd.PermanentAuthError:
+        raise
+    if isinstance(jlist, dict) and isinstance(jlist.get("jobs"), list):
+        for j in jlist["jobs"]:
+            if isinstance(j, dict) and str(j.get("job_id") or j.get("id") or "") == job_id:
+                aid = model.sanitize_id(j.get("asset_id"))
+                if aid:
+                    return aid
+    return ""
+
+
+def fetch_asset(
+    target: str,
+    *,
+    out_path: Path | None = None,
+    credentials_stdin: bool = False,
+    url_override: str = "",
+    config_dir: Path | None = None,
+    timeout_s: float = FETCH_TIMEOUT_S,
+) -> tuple[int, dict[str, Any]]:
+    """Stream-download an asset by `as-...` or `job_id`, verify SHA-256, and atomically save to disk."""
+    clean_target = model.sanitize_id(target)
+    if not clean_target:
+        return (1, {"ok": False, "error_code": "invalid_target", "error": "Invalid asset_id or job_id"})
+
+    gw_url, token, _src = creds.resolve_credentials(
+        credentials_stdin=credentials_stdin,
+        config_dir=config_dir,
+        url_override=url_override,
+    )
+    if not gw_url or not token:
+        return (
+            2,
+            {
+                "ok": False,
+                "error_code": "credential_unavailable",
+                "error": "No media gateway credentials available (run `vagaa-hud auth` or pass --credentials-stdin)",
+            },
+        )
+
+    try:
+        mcp_url = creds.normalize_mcp_url(gw_url)
+    except creds.CredentialError as exc:
+        return (2, {"ok": False, "error_code": "invalid_gateway_url", "error": str(exc)})
+
+    asset_id = clean_target
+    if not clean_target.startswith("as-"):
+        try:
+            resolved = _resolve_asset_id_from_job(mcp_url, token, clean_target)
+        except syncd.PermanentAuthError as exc:
+            code = "auth_failed" if exc.is_token_invalid else "forbidden"
+            return (1, {"ok": False, "error_code": code, "status": exc.status_code, "error": str(exc)})
+        if not resolved:
+            return (1, {"ok": False, "error_code": "asset_not_resolved", "error": f"Could not resolve asset_id for job {clean_target}"})
+        asset_id = resolved
+
+    if not asset_id.startswith("as-") or "/" in asset_id or ".." in asset_id:
+        return (1, {"ok": False, "error_code": "invalid_asset_id", "error": "Resolved asset_id is invalid"})
+
+    download_url = creds.build_gateway_url(gw_url, f"/assets/{quote(asset_id, safe='')}")
+    conn, path_q = _open_http_connection(download_url, timeout=timeout_s)
+    tmp_path: Path | None = None
+    try:
+        conn.request("GET", path_q, headers={"Authorization": f"Bearer {token}"})
+        resp = conn.getresponse()
+        status = int(resp.status)
+        if status in (301, 302, 303, 307, 308):
+            return (
+                1,
+                {
+                    "ok": False,
+                    "error_code": "redirect_refused",
+                    "status": status,
+                    "error": f"Refused HTTP {status} redirect on credentialed download",
+                },
+            )
+        if status < 200 or status >= 300:
+            err_body = resp.read(4096).decode("utf-8", errors="replace")
+            code = "auth_failed" if status == 401 else ("forbidden" if status == 403 else f"http_{status}")
+            return (1, {"ok": False, "error_code": code, "status": status, "error": model.sanitize_error(err_body or f"HTTP {status}", 120)})
+
+        mime = (resp.getheader("Content-Type") or "application/octet-stream").split(";", 1)[0].strip().lower()
+        expected_sha = (resp.getheader("X-Media-SHA256") or resp.getheader("X-Content-SHA256") or "").strip().lower()
+
+        if out_path is not None:
+            dest = out_path.expanduser().resolve()
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            ext = _EXT_BY_MIME.get(mime, ".bin")
+            default_dir = Path(tempfile.gettempdir()) / "vagaa-media"
+            model.ensure_secure_dir(default_dir)
+            dest = (default_dir / f"{asset_id}{ext}").resolve()
+
+        if dest.is_symlink():
+            return (1, {"ok": False, "error_code": "refused_symlink", "error": "Refusing to overwrite symlink output path"})
+
+        tmp_path = dest.parent / f".{dest.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+        h = hashlib.sha256()
+        total = 0
+        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                while True:
+                    chunk = resp.read(CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    h.update(chunk)
+                    total += len(chunk)
+                fh.flush()
+                os.fsync(fh.fileno())
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+        actual_sha = h.hexdigest()
+        if expected_sha and actual_sha != expected_sha:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            tmp_path = None
+            return (
+                1,
+                {
+                    "ok": False,
+                    "error_code": "sha256_mismatch",
+                    "error": "Downloaded asset SHA-256 did not match server header",
+                },
+            )
+
+        os.replace(tmp_path, dest)
+        tmp_path = None
+        return (
+            0,
+            {
+                "ok": True,
+                "asset_id": asset_id,
+                "path": str(dest),
+                "size_bytes": total,
+                "sha256": actual_sha,
+                "mime": mime,
+            },
+        )
+    except OSError as exc:
+        return (1, {"ok": False, "error_code": "network_error", "error": f"Fetch failed: {exc}"})
+    finally:
+        conn.close()
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Pure Python stdlib PNG codec (for zero-dep vagaa-diff when Pillow is absent)
+# ---------------------------------------------------------------------------
+
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _decode_png_rgb_stdlib(path: Path) -> tuple[int, int, bytearray] | None:
+    """Decode non-interlaced 8-bit PNG (Gray/RGB/RGBA) to flat RGB bytearray using stdlib only."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos = 8
+    width = height = bit_depth = color_type = interlace = 0
+    idat_parts: list[bytes] = []
+    n = len(data)
+    while pos + 12 <= n:
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8]
+        cdata_start = pos + 8
+        cdata_end = cdata_start + length
+        if cdata_end + 4 > n:
+            return None
+        cdata = data[cdata_start:cdata_end]
+        pos = cdata_end + 4
+        if ctype == b"IHDR":
+            if length != 13:
+                return None
+            width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", cdata)
+            if bit_depth != 8 or comp != 0 or filt != 0 or interlace != 0:
+                return None
+            if color_type not in (0, 2, 6):
+                return None
+        elif ctype == b"IDAT":
+            idat_parts.append(cdata)
+        elif ctype == b"IEND":
+            break
+    if width <= 0 or height <= 0 or not idat_parts:
+        return None
+    bpp = {0: 1, 2: 3, 6: 4}[color_type]
+    stride = width * bpp
+    try:
+        raw = zlib.decompress(b"".join(idat_parts))
+    except zlib.error:
+        return None
+    if len(raw) < height * (stride + 1):
+        return None
+
+    prev_row = bytearray(stride)
+    rgb = bytearray(width * height * 3)
+    out_idx = 0
+    in_idx = 0
+    for _y in range(height):
+        ftype = raw[in_idx]
+        in_idx += 1
+        row = bytearray(raw[in_idx : in_idx + stride])
+        in_idx += stride
+        if ftype == 1:
+            for x in range(bpp, stride):
+                row[x] = (row[x] + row[x - bpp]) & 0xFF
+        elif ftype == 2:
+            for x in range(stride):
+                row[x] = (row[x] + prev_row[x]) & 0xFF
+        elif ftype == 3:
+            for x in range(stride):
+                left = row[x - bpp] if x >= bpp else 0
+                row[x] = (row[x] + ((left + prev_row[x]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for x in range(stride):
+                left = row[x - bpp] if x >= bpp else 0
+                up = prev_row[x]
+                up_left = prev_row[x - bpp] if x >= bpp else 0
+                row[x] = (row[x] + _paeth(left, up, up_left)) & 0xFF
+        elif ftype != 0:
+            return None
+        prev_row = row
+
+        if color_type == 2:
+            rgb[out_idx : out_idx + stride] = row
+            out_idx += stride
+        elif color_type == 6:
+            for px in range(0, stride, 4):
+                rgb[out_idx] = row[px]
+                rgb[out_idx + 1] = row[px + 1]
+                rgb[out_idx + 2] = row[px + 2]
+                out_idx += 3
+        else:  # color_type == 0 (grayscale)
+            for px in range(stride):
+                v = row[px]
+                rgb[out_idx] = v
+                rgb[out_idx + 1] = v
+                rgb[out_idx + 2] = v
+                out_idx += 3
+    return (width, height, rgb)
+
+
+def _encode_png_rgb_stdlib(path: Path, width: int, height: int, rgb: bytes | bytearray) -> None:
+    """Encode flat RGB bytes to a valid standard PNG using stdlib zlib only."""
+    def _chunk(ctype: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+    stride = width * 3
+    raw_lines = bytearray()
+    for y in range(height):
+        raw_lines.append(0)  # filter type 0
+        raw_lines.extend(rgb[y * stride : (y + 1) * stride])
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(bytes(raw_lines), level=6))
+        + _chunk(b"IEND", b"")
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(png_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if tmp.exists():
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _heatmap_rgb(diff_val: int) -> tuple[int, int, int]:
+    """Map 4x amplified difference [0..255] onto a darkroom-friendly thermal ramp."""
+    v = max(0, min(255, diff_val * 4))
+    if v < 85:
+        return (v * 2, v // 2, 32 + v)
+    if v < 170:
+        t = v - 85
+        return (170 + t, 42 + t * 2, max(0, 117 - t))
+    t = v - 170
+    return (255, min(255, 212 + t // 2), min(255, 32 + t * 2))
+
+
+def diff_images(
+    before_path: Path,
+    after_path: Path,
+    *,
+    out_path: Path | None = None,
+    allow_pillow: bool = True,
+) -> tuple[int, dict[str, Any]]:
+    """Compute RGB MAE, high-diff pixel ratio (>15/255), and render Before|After|4x Heatmap triptych."""
+    if not before_path.is_file():
+        return (1, {"ok": False, "error_code": "before_not_found", "error": f"Before image not found: {before_path}"})
+    if not after_path.is_file():
+        return (1, {"ok": False, "error_code": "after_not_found", "error": f"After image not found: {after_path}"})
+
+    pil_image = None
+    if allow_pillow:
+        try:
+            from PIL import Image as _PilImage  # type: ignore[import-not-found]
+            pil_image = _PilImage
+        except ImportError:
+            pil_image = None
+
+    width = height = 0
+    rgb_a: bytearray | bytes = b""
+    rgb_b: bytearray | bytes = b""
+    resized = False
+    backend = ""
+
+    if pil_image is not None:
+        try:
+            im_a = pil_image.open(before_path).convert("RGB")
+            im_b = pil_image.open(after_path).convert("RGB")
+            if im_b.size != im_a.size:
+                im_b = im_b.resize(im_a.size, pil_image.Resampling.BILINEAR)
+                resized = True
+            width, height = im_a.size
+            rgb_a = im_a.tobytes()
+            rgb_b = im_b.tobytes()
+            backend = "pillow"
+        except Exception as exc:
+            return (1, {"ok": False, "error_code": "decode_error", "error": f"Failed decoding image: {exc}"})
+    else:
+        dec_a = _decode_png_rgb_stdlib(before_path)
+        dec_b = _decode_png_rgb_stdlib(after_path)
+        if dec_a is not None and dec_b is not None:
+            wa, ha, ba = dec_a
+            wb, hb, bb = dec_b
+            if (wa, ha) == (wb, hb):
+                width, height, rgb_a, rgb_b = wa, ha, ba, bb
+                backend = "stdlib-png"
+
+    if not backend:
+        # Pure stdlib byte-level degraded fallback when Pillow is absent and inputs aren't same-size PNGs
+        b1 = before_path.read_bytes()
+        b2 = after_path.read_bytes()
+        n_min = min(len(b1), len(b2))
+        n_max = max(len(b1), len(b2), 1)
+        diff_sum = sum(abs(b1[i] - b2[i]) for i in range(n_min)) + (n_max - n_min) * 255
+        high_cnt = sum(1 for i in range(n_min) if abs(b1[i] - b2[i]) > DIFF_HIGH_THRESHOLD) + (n_max - n_min)
+        mae = diff_sum / float(n_max)
+        return (
+            0,
+            {
+                "ok": True,
+                "before": str(before_path.resolve()),
+                "after": str(after_path.resolve()),
+                "out": None,
+                "width": None,
+                "height": None,
+                "rgb_mae": round(mae, 4),
+                "rgb_mae_norm": round(mae / 255.0, 6),
+                "high_diff_ratio": round(high_cnt / float(n_max), 6),
+                "threshold": DIFF_HIGH_THRESHOLD,
+                "backend": "stdlib-fallback",
+                "pillow_unavailable": True,
+                "note": "Pillow not installed; fell back to byte-level metrics without triptych image",
+            },
+        )
+
+    total_pixels = width * height
+    if total_pixels <= 0:
+        return (1, {"ok": False, "error_code": "empty_image", "error": "Image has zero pixels"})
+
+    total_abs = 0
+    high_pixels = 0
+    heat = bytearray(total_pixels * 3)
+    for idx in range(0, total_pixels * 3, 3):
+        dr = abs(rgb_a[idx] - rgb_b[idx])
+        dg = abs(rgb_a[idx + 1] - rgb_b[idx + 1])
+        db = abs(rgb_a[idx + 2] - rgb_b[idx + 2])
+        total_abs += dr + dg + db
+        px_mean = (dr + dg + db) / 3.0
+        if px_mean > DIFF_HIGH_THRESHOLD:
+            high_pixels += 1
+        hr, hg, hb = _heatmap_rgb(int(round(px_mean)))
+        heat[idx] = hr
+        heat[idx + 1] = hg
+        heat[idx + 2] = hb
+
+    mae = total_abs / float(total_pixels * 3)
+    high_ratio = high_pixels / float(total_pixels)
+
+    saved_out: str | None = None
+    if out_path is not None:
+        dest = out_path.expanduser().resolve()
+        if dest.is_symlink():
+            return (1, {"ok": False, "error_code": "refused_symlink", "error": "Refusing to overwrite symlink output path"})
+        triptych_w = width * 3
+        triptych = bytearray(triptych_w * height * 3)
+        row_bytes = width * 3
+        for y in range(height):
+            src_off = y * row_bytes
+            dst_off = y * triptych_w * 3
+            triptych[dst_off : dst_off + row_bytes] = rgb_a[src_off : src_off + row_bytes]
+            triptych[dst_off + row_bytes : dst_off + 2 * row_bytes] = rgb_b[src_off : src_off + row_bytes]
+            triptych[dst_off + 2 * row_bytes : dst_off + 3 * row_bytes] = heat[src_off : src_off + row_bytes]
+
+        if pil_image is not None:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            trip_im = pil_image.frombytes("RGB", (triptych_w, height), bytes(triptych))
+            trip_im.save(dest)
+        else:
+            _encode_png_rgb_stdlib(dest, triptych_w, height, triptych)
+        saved_out = str(dest)
+
+    return (
+        0,
+        {
+            "ok": True,
+            "before": str(before_path.resolve()),
+            "after": str(after_path.resolve()),
+            "out": saved_out,
+            "width": width,
+            "height": height,
+            "resized": resized,
+            "rgb_mae": round(mae, 4),
+            "rgb_mae_norm": round(mae / 255.0, 6),
+            "high_diff_ratio": round(high_ratio, 6),
+            "threshold": DIFF_HIGH_THRESHOLD,
+            "backend": backend,
+        },
+    )
+
+
+def main_upload(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="vagaa-upload",
+        description="Zero-dependency streaming binary uploader for vagaa-media (NEVER accepts --token in argv).",
+    )
+    parser.add_argument("file_path", help="Local media file path to upload")
+    parser.add_argument("--private", action="store_true", help="Mark uploaded asset as private")
+    parser.add_argument("--note", default="", help="Optional asset note")
+    parser.add_argument("--tags", default="", help="Optional comma-separated tags")
+    parser.add_argument("--id-only", action="store_true", help="Print only the resulting asset_id")
+    parser.add_argument("--credentials-stdin", action="store_true", help="Read JSON {url, token} from stdin")
+    parser.add_argument("--url", default="", help="Override gateway MCP URL")
+    parser.add_argument("--cache-dir", default=None, help="Override HUD cache directory")
+    parser.add_argument("--config-dir", default=None, help="Override credentials config directory")
+    args = parser.parse_args(argv)
+
+    rc, res = upload_file(
+        Path(args.file_path).expanduser(),
+        private=bool(args.private),
+        note=args.note,
+        tags=args.tags,
+        credentials_stdin=bool(args.credentials_stdin),
+        url_override=args.url,
+        cache_dir=Path(args.cache_dir).expanduser() if args.cache_dir else None,
+        config_dir=Path(args.config_dir).expanduser() if args.config_dir else None,
+    )
+    if args.id_only and rc == 0 and res.get("asset_id"):
+        sys.stdout.write(f"{res['asset_id']}\n")
+        sys.stdout.flush()
+    else:
+        _emit_json(res)
+    return rc
+
+
+def main_fetch(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="vagaa-fetch",
+        description="Stream-download an asset by as-... or job_id and verify SHA-256 (NEVER accepts --token in argv).",
+    )
+    parser.add_argument("target", help="Asset ID (as-...) or job_id")
+    parser.add_argument("--out", default=None, help="Destination file path")
+    parser.add_argument("--credentials-stdin", action="store_true", help="Read JSON {url, token} from stdin")
+    parser.add_argument("--url", default="", help="Override gateway MCP URL")
+    parser.add_argument("--config-dir", default=None, help="Override credentials config directory")
+    args = parser.parse_args(argv)
+
+    rc, res = fetch_asset(
+        args.target,
+        out_path=Path(args.out).expanduser() if args.out else None,
+        credentials_stdin=bool(args.credentials_stdin),
+        url_override=args.url,
+        config_dir=Path(args.config_dir).expanduser() if args.config_dir else None,
+    )
+    _emit_json(res)
+    return rc
+
+
+def main_diff(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="vagaa-diff",
+        description="Compute RGB MAE / high-diff ratio and generate Before | After | 4x Heatmap triptych.",
+    )
+    parser.add_argument("before_path", help="Original image path")
+    parser.add_argument("after_path", help="Edited image path")
+    parser.add_argument("--out", default=None, help="Output triptych PNG path")
+    args = parser.parse_args(argv)
+
+    rc, res = diff_images(
+        Path(args.before_path).expanduser(),
+        Path(args.after_path).expanduser(),
+        out_path=Path(args.out).expanduser() if args.out else None,
+    )
+    _emit_json(res)
+    return rc

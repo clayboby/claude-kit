@@ -1,5 +1,5 @@
 {
-  "description": "Checks the media gateway at session start, relays stable asset-library URLs after fetch/tts, and wakes the opt-in local status HUD without injecting model context.",
+  "description": "Checks the media gateway at session start, relays stable asset-library URLs after fetch/tts, and wakes the local status HUD without injecting model context.",
   "hooks": {
     "SessionStart": [
       {
@@ -19,7 +19,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "^mcp__(plugin_vagaa-media_media|media)__(video_submit|image_submit|music_submit|storyboard_run|director_run|workflow_submit|job_wait|jobs_list)$",
+        "matcher": "^mcp__(plugin_vagaa-media_media|media)__(video_submit|image_submit|image_edit|image_upscale|video_upscale|video_interpolate|character_swap|motion_animate|music_submit|storyboard_run|director_run|workflow_submit|asset_upload|asset_again|job_wait|jobs_list|image_status|video_status|storyboard_status|director_status|workflow_status)$",
         "hooks": [
           {
             "type": "command",
@@ -37,7 +37,12 @@
             "type": "command",
             "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/asset-notify.sh\"",
             "timeout": 10
-          },
+          }
+        ]
+      },
+      {
+        "matcher": "^mcp__(plugin_vagaa-media_media|media)__(video_submit|image_submit|image_edit|image_upscale|video_upscale|video_interpolate|character_swap|motion_animate|music_submit|storyboard_run|director_run|workflow_submit|asset_upload|asset_again|job_wait|jobs_list|job_cancel|image_status|video_status|storyboard_status|director_status|workflow_status|video_fetch|image_fetch|music_fetch|storyboard_fetch|director_fetch|workflow_fetch|tts)$",
+        "hooks": [
           {
             "type": "command",
             "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/hud-wake.sh\" post",

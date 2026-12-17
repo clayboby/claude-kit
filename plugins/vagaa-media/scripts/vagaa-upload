@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Zero-dependency streaming binary uploader for vagaa-media (isolated Python mode).
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+exec python3 -I -B -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from hud import media_cli
+raise SystemExit(media_cli.main_upload(sys.argv[2:]))
+' "$PLUGIN_ROOT" "$@"

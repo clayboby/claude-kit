@@ -273,7 +273,7 @@ const HUD_TOKEN = (function () {
   try { return sessionStorage.getItem("vagaa_hud_tok") || ""; } catch (_) { return ""; }
 })();
 const MODES = ["off", "mini", "ribbon", "drawer"];
-let state = { mode: "mini", auto_reveal: true, theme: "dark", snapshot: null, modui: { terminal: [], desktop: [] } };
+let state = { mode: "ribbon", auto_reveal: false, theme: "dark", snapshot: null, modui: { terminal: [], desktop: [] } };
 let showModui = false;
 let moduiSurface = "terminal";
 
@@ -323,6 +323,40 @@ function applyPayload(p) {
   renderAll();
 }
 
+function healthText(h) {
+  if (h === "no_credentials") return "◌ 未配凭据";
+  if (h === "auth_failed") return "✖ 鉴权失败";
+  if (h === "forbidden") return "✖ 权限不足";
+  if (h === "offline") return "◌ 网关离线";
+  if (h === "waiting") return "○ 等待连接";
+  return "";
+}
+
+function updateClockLabels() {
+  const snap = state.snapshot;
+  const connEl = document.getElementById("conn");
+  const updEl = document.getElementById("updatedAt");
+  if (!snap) {
+    connEl.textContent = "○ media 就绪 · 等待本机任务快照";
+    updEl.textContent = "未同步";
+    return;
+  }
+  const ageS = snap.updated_at ? Math.max(0, Math.round(Date.now() / 1000 - snap.updated_at)) : null;
+  const hLabel = healthText(snap.health);
+  if (hLabel) {
+    connEl.textContent = hLabel + (ageS !== null ? (" · " + ageS + "s 前") : "");
+  } else if (snap.gateway_ok === false) {
+    connEl.textContent = "来源: " + (snap.source || "local") + " · 网关离线";
+  } else if (ageS !== null && ageS > 60) {
+    connEl.textContent = "来源: " + (snap.source || "local") + " · 同步休眠";
+  } else if (ageS !== null && ageS > 15) {
+    connEl.textContent = "来源: " + (snap.source || "local") + " · 上次状态";
+  } else {
+    connEl.textContent = "来源: " + (snap.source || "local") + " · 实时";
+  }
+  updEl.textContent = ageS !== null ? (ageS + "s 前同步") : "未同步";
+}
+
 function renderAll() {
   document.documentElement.setAttribute("data-theme", state.theme);
   document.querySelectorAll(".seg .btn").forEach(b => b.classList.toggle("active", b.dataset.mode === state.mode));
@@ -334,11 +368,9 @@ function renderAll() {
   const inFlight = (counts.running || 0) + (counts.queued || 0);
   const failed = counts.failed || 0;
   const dot = document.getElementById("dot");
-  dot.className = "pulse-dot" + (counts.running > 0 ? " running" : (failed > 0 ? " failed" : (counts.completed > 0 ? " done" : "")));
+  dot.className = "pulse-dot" + (counts.running > 0 ? " running" : (failed > 0 || (snap && ["auth_failed","forbidden","offline"].includes(snap.health)) ? " failed" : (counts.completed > 0 || (snap && snap.receipt) ? " done" : "")));
 
-  const ageS = snap && snap.updated_at ? Math.max(0, Math.round(Date.now() / 1000 - snap.updated_at)) : null;
-  document.getElementById("conn").textContent = snap ? ("来源: " + (snap.source || "local") + (ageS > 15 ? " · 上次状态" : " · 实时")) : "等待本机任务快照";
-  document.getElementById("updatedAt").textContent = ageS !== null ? (ageS + "s 前同步") : "未同步";
+  updateClockLabels();
 
   const vOff = document.getElementById("viewOff");
   const vAuto = document.getElementById("viewAutoHidden");
@@ -384,10 +416,14 @@ function renderAll() {
       document.getElementById("stFail").textContent = counts.failed || 0;
       const list = document.getElementById("jobList");
       const items = (snap && snap.items) || [];
-      if (!items.length) {
-        list.innerHTML = '<div class="empty">当前无在途或近期媒体任务</div>';
+      const receipt = snap && snap.receipt ? snap.receipt : null;
+      const receiptCard = receipt && receipt.asset_id
+        ? '<div class="card"><div class="card-top"><div class="card-id">● 已上传 <span class="badge done">' + escapeHtml(receipt.asset_id) + '</span>' + (receipt.private ? ' <span class="badge priv">🔒 本地私密</span>' : '') + '</div><span style="font-family:var(--font-mono);font-size:11px;">' + escapeHtml((receipt.width && receipt.height) ? (receipt.width + "×" + receipt.height) : (receipt.filename || "")) + '</span></div><div class="card-foot"><span>' + escapeHtml(receipt.filename || "本地直传") + '</span><button class="btn copy-btn" data-copy="' + escapeHtml(receipt.asset_id) + '">复制 ' + escapeHtml(receipt.asset_id) + '</button></div></div>'
+        : "";
+      if (!items.length && !receiptCard) {
+        list.innerHTML = '<div class="empty">○ media 就绪 · 当前无在途或近期媒体任务</div>';
       } else {
-        list.innerHTML = items.map(it => {
+        list.innerHTML = receiptCard + items.map(it => {
           const stCls = it.status === "running" ? "running" : (it.status === "completed" ? "done" : (["failed","lost","cancelled"].includes(it.status) ? "failed" : ""));
           const pVal = typeof it.progress === "number" ? it.progress : null;
           const metric = it.shots_total ? (it.shots_done + "/" + it.shots_total + " 镜") : (pVal !== null ? pVal + "%" : it.status);
@@ -494,6 +530,7 @@ async function bootstrap() {
     }
   })();
 }
+setInterval(updateClockLabels, 1000);
 bootstrap();
 </script>
 </body>
@@ -501,9 +538,9 @@ bootstrap();
 """
 
 
-def build_state_payload(cache_dir: Path) -> dict[str, Any]:
+def build_state_payload(cache_dir: Path, *, scope_override: str | None = None) -> dict[str, Any]:
     mcfg = model.load_mode(cache_dir)
-    snap = model.load_snapshot(cache_dir)
+    snap = model.load_snapshot(cache_dir, scope=scope_override)
     modui = {
         "terminal": render.render_modui_bundle(snap, surface="terminal", mode=mcfg["mode"], auto_reveal=mcfg["auto_reveal"]),
         "desktop": render.render_modui_bundle(snap, surface="desktop", mode=mcfg["mode"], auto_reveal=mcfg["auto_reveal"]),
@@ -525,6 +562,7 @@ def create_server(
     port: int = DEFAULT_PORT,
     token: str | None = None,
     launch_ttl_s: float = LAUNCH_TOKEN_TTL_S,
+    scope_override: str | None = None,
 ) -> tuple[_ThreadingHTTPServer, str]:
     """Create loopback HUD server: POST-only launch token + sessionStorage JS token + /api/relaunch."""
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
@@ -641,7 +679,7 @@ def create_server(
                 if not self._has_valid_session_header():
                     self.send_error(401, "Session token header required")
                     return
-                self._send_json(200, build_state_payload(cdir))
+                self._send_json(200, build_state_payload(cdir, scope_override=scope_override))
                 return
             if path == "/events":
                 if not self._has_valid_session_header():
@@ -656,7 +694,7 @@ def create_server(
                 last_sig = ""
                 try:
                     while True:
-                        payload = build_state_payload(cdir)
+                        payload = build_state_payload(cdir, scope_override=scope_override)
                         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                         if raw != last_sig:
                             self.wfile.write(f"data: {raw}\n\n".encode("utf-8"))
@@ -739,12 +777,14 @@ def create_server(
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
                     return
-                sc = model.load_active_scope_id(cdir)
+                sc = scope_override or model.load_active_scope_id(cdir)
                 if sc:
                     sdir = model.scope_dir(cdir, sc, create=True)
                     with model.publish_lock(sdir):
                         render.write_rendered_artifacts(model.load_snapshot(cdir, scope=sc), cache_dir=cdir, scope=sc, mode_cfg=new_cfg)
-            self._send_json(200, build_state_payload(cdir))
+                else:
+                    render.write_idle_bootstrap_artifacts(cdir, mode_cfg=new_cfg)
+            self._send_json(200, build_state_payload(cdir, scope_override=scope_override))
 
     srv = _ThreadingHTTPServer(("127.0.0.1", port), Handler)
     srv.control_secret = control_secret  # type: ignore[attr-defined]
@@ -819,8 +859,9 @@ def serve_forever(
     cache_dir: Path | None = None,
     port: int = DEFAULT_PORT,
     on_ready: Any = None,
+    scope_override: str | None = None,
 ) -> int:
-    srv, launch_token = create_server(cache_dir=cache_dir, port=port)
+    srv, launch_token = create_server(cache_dir=cache_dir, port=port, scope_override=scope_override)
     actual_port = srv.server_address[1]
     control_secret = str(getattr(srv, "control_secret", ""))
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())

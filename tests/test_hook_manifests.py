@@ -70,7 +70,14 @@ class HookManifestTests(unittest.TestCase):
                                 # Must use single-string command (no exec-form args dropped by agy importer).
                                 self.assertNotIn("args", hook, f"{plugin} {event} must not rely on args")
                                 self.assertIsInstance(hook.get("command"), str)
-                                env = _clean_env({"CLAUDE_PLUGIN_ROOT": str(root)})
+                                env = _clean_env(
+                                    {
+                                        "CLAUDE_PLUGIN_ROOT": str(root),
+                                        "VAGAA_HUD_CACHE_DIR": str(Path(tmp) / "hud-cache"),
+                                        "VAGAA_MEDIA_CONFIG_DIR": str(Path(tmp) / "media-cfg"),
+                                        "VAGAA_MEDIA_DISABLE_KEYCHAIN": "1",
+                                    }
+                                )
                                 env["CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL"] = (
                                     "https://media.example.com/mcp" if event == "PostToolUse" else ""
                                 )
@@ -98,7 +105,9 @@ class HookManifestTests(unittest.TestCase):
 
     def test_fetch_matcher_covers_both_server_names_and_director_outputs(self):
         hooks = json.loads((ROOT / "plugins/vagaa-media/hooks/hooks.json").read_text())
-        pattern = re.compile(hooks["hooks"]["PostToolUse"][0]["matcher"])
+        post_groups = hooks["hooks"]["PostToolUse"]
+        self.assertEqual(len(post_groups), 2)
+        pattern = re.compile(post_groups[0]["matcher"])
         for prefix in ("mcp__media__", "mcp__plugin_vagaa-media_media__"):
             for name in (
                 "video_fetch",
@@ -120,6 +129,38 @@ class HookManifestTests(unittest.TestCase):
             "mcp__plugin_vagaa-media_media__embed_batch_fetch",
         ):
             self.assertIsNone(pattern.search(name), name)
+
+        # PostToolUse[0] ONLY invokes asset-notify.sh; PostToolUse[1] ONLY invokes hud-wake.sh post
+        self.assertEqual([h["command"] for h in post_groups[0]["hooks"]], ['bash "${CLAUDE_PLUGIN_ROOT}/scripts/asset-notify.sh"'])
+        self.assertEqual([h["command"] for h in post_groups[1]["hooks"]], ['bash "${CLAUDE_PLUGIN_ROOT}/scripts/hud-wake.sh" post'])
+        hud_post_pat = re.compile(post_groups[1]["matcher"])
+        pre_pat = re.compile(hooks["hooks"]["PreToolUse"][0]["matcher"])
+        for tool in (
+            "image_submit",
+            "image_edit",
+            "image_upscale",
+            "video_submit",
+            "video_upscale",
+            "video_interpolate",
+            "character_swap",
+            "motion_animate",
+            "asset_upload",
+            "asset_again",
+            "image_status",
+            "video_status",
+            "storyboard_status",
+            "director_status",
+            "workflow_status",
+            "job_wait",
+            "jobs_list",
+        ):
+            full = "mcp__plugin_vagaa-media_media__" + tool
+            self.assertIsNotNone(pre_pat.search(full), f"PreToolUse missing {tool}")
+            self.assertIsNotNone(hud_post_pat.search(full), f"PostToolUse[1] missing {tool}")
+
+        # Sensitive token declaration MUST remain intact in plugin.json
+        pj = json.loads((ROOT / "plugins/vagaa-media/.claude-plugin/plugin.json").read_text(encoding="utf-8"))
+        self.assertIs(pj["userConfig"]["media_mcp_token"].get("sensitive"), True)
 
     def test_asset_notify_second_layer_whitelist_strict_path_and_bounds(self):
         # All 7 allowed tools work on both approved server prefixes

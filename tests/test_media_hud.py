@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import http.server
+import io
 import json
 import os
 from pathlib import Path
@@ -705,12 +707,408 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             srv3.shutdown()
             srv3.server_close()
 
-        # 5. PreToolUse matcher covers submit/run/wait tools while PostToolUse stays 1 group
+        # 5. PreToolUse covers full media tools and PostToolUse has 2 orthogonal groups
         hooks = json.loads((PLUGIN_ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
-        self.assertEqual(len(hooks["PostToolUse"]), 1)
+        self.assertEqual(len(hooks["PostToolUse"]), 2)
         pre_pat = re.compile(hooks["PreToolUse"][0]["matcher"])
-        for t in ("video_submit", "image_submit", "storyboard_run", "job_wait", "jobs_list"):
-            self.assertIsNotNone(pre_pat.search("mcp__plugin_vagaa-media_media__" + t), t)
+        post_hud_pat = re.compile(hooks["PostToolUse"][1]["matcher"])
+        for t in (
+            "video_submit",
+            "image_submit",
+            "image_edit",
+            "image_upscale",
+            "video_upscale",
+            "video_interpolate",
+            "character_swap",
+            "motion_animate",
+            "asset_upload",
+            "asset_again",
+            "storyboard_run",
+            "job_wait",
+            "jobs_list",
+            "image_status",
+            "workflow_status",
+        ):
+            self.assertIsNotNone(pre_pat.search("mcp__plugin_vagaa-media_media__" + t), f"pre:{t}")
+            self.assertIsNotNone(post_hud_pat.search("mcp__plugin_vagaa-media_media__" + t), f"post:{t}")
+
+    def test_install_apply_initializes_mode_trampoline_refresh_interval_and_first_frame(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp) / "cache"
+            cc_cfg = Path(tmp) / "claude-settings.json"
+            cc_cfg.write_text(json.dumps({"keep": True}), encoding="utf-8")
+
+            rep = cli.install_statusline(
+                clients=["claude"],
+                apply=True,
+                settings_override={"claude": cc_cfg},
+                cache_dir=cdir,
+            )
+            self.assertTrue(rep[0]["applied"])
+
+            # 1. hud-mode.env initialized to ribbon + auto_reveal=0
+            cfg = model.load_mode(cdir)
+            self.assertEqual(cfg["mode"], "ribbon")
+            self.assertFalse(cfg["auto_reveal"])
+            self.assertTrue((cdir / "hud-mode.env").is_file())
+
+            # 2. Versionless trampoline exists, regular file, 0700, non-symlink
+            tramp = cli.trampoline_path(cdir)
+            self.assertTrue(tramp.is_file())
+            self.assertFalse(tramp.is_symlink())
+            self.assertEqual(stat.S_IMODE(os.lstat(tramp).st_mode), 0o700)
+
+            # 3. settings.json points to versionless trampoline with refreshInterval=2
+            sdoc = json.loads(cc_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(sdoc["statusLine"]["command"], str(tramp))
+            self.assertEqual(sdoc["statusLine"]["refreshInterval"], 2)
+
+            # 4. Immediate first frame visible (<1s, BEFORE any MCP call!) & fast warm hot path
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "VAGAA_HUD_CACHE_DIR": str(cdir),
+                "VAGAA_HUD_NO_SELF_WAKE": "1",
+            }
+            r0 = subprocess.run([str(tramp)], input="{}", text=True, capture_output=True, env=env, timeout=5)
+            self.assertEqual(r0.returncode, 0, r0.stderr)
+            self.assertIn("media 就绪", r0.stdout)
+            latencies = []
+            for _ in range(5):
+                t0 = time.perf_counter()
+                rw = subprocess.run([str(tramp)], input="{}", text=True, capture_output=True, env=env, timeout=5)
+                latencies.append((time.perf_counter() - t0) * 1000.0)
+                self.assertEqual(rw.returncode, 0)
+                self.assertIn("media 就绪", rw.stdout)
+            latencies.sort()
+            self.assertLess(latencies[2], 80.0, f"median trampoline hot path too slow: {latencies}")
+
+            # 5. Existing user preference in hud-mode.env is preserved on re-install
+            model.save_mode(mode="mini", auto_reveal=True, cache_dir=cdir)
+            cli.install_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_cfg}, cache_dir=cdir)
+            cfg2 = model.load_mode(cdir)
+            self.assertEqual(cfg2["mode"], "mini")
+            self.assertTrue(cfg2["auto_reveal"])
+
+    def test_cross_version_upgrade_no_nesting_and_sessionstart_trampoline_self_heal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "cache"
+            cc_cfg = base / "claude-settings.json"
+            old_versioned = "/Users/example/.claude/plugins/cache/claude-kit/vagaa-media/0.5.2/scripts/vagaa-hud-line"
+            cc_cfg.write_text(
+                json.dumps({"statusLine": {"type": "command", "command": f"VAGAA_HUD_WRAP_CMD='git-branch' {old_versioned}"}}),
+                encoding="utf-8",
+            )
+
+            # Installing over historical 0.5.2 path MUST NOT double-wrap 0.5.2 into VAGAA_HUD_WRAP_CMD!
+            cli.install_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_cfg}, cache_dir=cdir)
+            cmd = json.loads(cc_cfg.read_text(encoding="utf-8"))["statusLine"]["command"]
+            self.assertNotIn("0.5.2", cmd)
+            self.assertIn("VAGAA_HUD_WRAP_CMD=git-branch", cmd)
+            self.assertIn(str(cli.trampoline_path(cdir)), cmd)
+
+            # Simulate SessionStart from a newer plugin checkout (0.5.6 copy) -> current-plugin-root auto-heals!
+            fake_new_root = base / "vagaa-media-0.5.6"
+            (fake_new_root / "scripts").mkdir(parents=True)
+            (fake_new_root / "hud").mkdir(parents=True)
+            for fn in ("hud-wake.sh", "vagaa-hud-line"):
+                src = PLUGIN_ROOT / "scripts" / fn
+                dst = fake_new_root / "scripts" / fn
+                dst.write_bytes(src.read_bytes())
+                dst.chmod(0o755)
+            for p in (PLUGIN_ROOT / "hud").glob("*.py"):
+                (fake_new_root / "hud" / p.name).write_bytes(p.read_bytes())
+
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": tmp,
+                "VAGAA_HUD_CACHE_DIR": str(cdir),
+            }
+            r_wake = subprocess.run(
+                ["/bin/bash", str(fake_new_root / "scripts" / "hud-wake.sh"), "wake"],
+                input="{}",
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=10,
+            )
+            self.assertEqual(r_wake.returncode, 0, r_wake.stderr)
+            self.assertEqual(r_wake.stdout.strip(), "")
+            healed = cli.current_root_path(cdir).read_text(encoding="utf-8").strip()
+            self.assertEqual(Path(healed).resolve(), fake_new_root.resolve())
+
+    def test_persistent_idle_300s_sticky_completion_60s_crash_fallback_and_health_states(self):
+        line_script = str(PLUGIN_ROOT / "scripts" / "vagaa-hud-line")
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp) / "cache"
+            cfg = model.save_mode(mode="ribbon", auto_reveal=False, cache_dir=cdir)
+            sc = "scope-life"
+            model.set_active_scope_id(sc, cache_dir=cdir)
+            sdir = model.scope_dir(cdir, sc, create=True)
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "VAGAA_HUD_CACHE_DIR": str(cdir),
+                "VAGAA_HUD_NO_SELF_WAKE": "1",
+            }
+
+            # 1. Active running job -> 15s stale -> 60s crash fallback to persistent idle (NOT blank!)
+            active_snap = model.build_snapshot(
+                [model.project_job_row({"job_id": "img-9a2f", "service": "image", "preset": "qi21-edit", "status": "running", "progress": 0.45, "eta_s": 18, "node": "PRO6000"})],
+                scope=sc,
+            )
+            render.write_rendered_artifacts(active_snap, cache_dir=cdir, scope=sc, mode_cfg=cfg)
+            r_live = subprocess.run([line_script], input="{}", text=True, capture_output=True, env=env, timeout=5)
+            self.assertIn("改图", r_live.stdout)
+            self.assertIn("45%", r_live.stdout)
+
+            t_stale = time.time() - 30
+            os.utime(sdir / "statusline-ribbon.ansi", (t_stale, t_stale))
+            r_stale = subprocess.run([line_script], input="{}", text=True, capture_output=True, env=env, timeout=5)
+            self.assertIn("上次状态", r_stale.stdout)
+
+            t_dead = time.time() - 120
+            os.utime(sdir / "statusline-ribbon.ansi", (t_dead, t_dead))
+            r_dead = subprocess.run([line_script], input="{}", text=True, capture_output=True, env=env, timeout=5)
+            self.assertIn("media 就绪", r_dead.stdout)
+            self.assertNotIn("45%", r_dead.stdout)
+
+            # 2. Sticky completion stays visible for 300s (e.g. age=120s), then returns to idle at age=360s
+            done_snap = model.build_snapshot(
+                [model.project_job_row({"job_id": "img-9a2f", "service": "image", "preset": "qi21-edit", "status": "completed", "progress": 1.0, "asset_id": "as-9f31c8a2"})],
+                scope=sc,
+            )
+            render.write_rendered_artifacts(done_snap, cache_dir=cdir, scope=sc, mode_cfg=cfg)
+            t_120 = time.time() - 120
+            os.utime(sdir / "statusline-ribbon.ansi", (t_120, t_120))
+            r_sticky = subprocess.run([line_script], input="{}", text=True, capture_output=True, env=env, timeout=5)
+            self.assertIn("as-9f31c8a2", r_sticky.stdout)
+
+            t_360 = time.time() - 360
+            os.utime(sdir / "statusline-ribbon.ansi", (t_360, t_360))
+            r_idle_after = subprocess.run([line_script], input="{}", text=True, capture_output=True, env=env, timeout=5)
+            self.assertIn("media 就绪", r_idle_after.stdout)
+
+            # 3. Short-lived asset_upload receipt without job_id renders cleanly
+            syncd.ingest_tool_event(
+                {
+                    "tool_name": "mcp__plugin_vagaa-media_media__asset_upload",
+                    "tool_response": {"structuredContent": {"asset_id": "as-upload001", "filename": "poster.png", "width": 1664, "height": 2496, "private": True}},
+                },
+                cache_dir=cdir,
+                scope=sc,
+            )
+            r_up = subprocess.run([line_script], input="{}", text=True, capture_output=True, env=env, timeout=5)
+            self.assertIn("已上传", r_up.stdout)
+            self.assertIn("as-upload001", r_up.stdout)
+            self.assertIn("🔒", r_up.stdout)
+
+            # 4. Explicit health states render visibly instead of disappearing
+            for h_state, needle in (
+                (model.HEALTH_NO_CREDENTIALS, "未配凭据"),
+                (model.HEALTH_AUTH_FAILED, "鉴权失败"),
+                (model.HEALTH_FORBIDDEN, "权限不足"),
+                (model.HEALTH_OFFLINE, "网关离线"),
+            ):
+                syncd.publish_health_state(cache_dir=cdir, scope=sc, health=h_state)
+                r_h = subprocess.run([line_script], input="{}", text=True, capture_output=True, env=env, timeout=5)
+                self.assertIn(needle, r_h.stdout, h_state)
+
+    def test_syncd_1800s_default_parent_pid_exit_queue_protection_and_demo_isolation(self):
+        self.assertEqual(syncd.DEFAULT_IDLE_EXIT_S, 1800.0)
+
+        # Demo isolation: running `vagaa-hud demo` MUST NOT overwrite real active-scope!
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp) / "cache"
+            model.set_active_scope_id("real12345678", cache_dir=cdir)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_demo = cli.main(["--cache-dir", str(cdir), "demo"])
+            self.assertEqual(rc_demo, 0)
+            self.assertIn("scope=demo", buf.getvalue())
+            self.assertEqual(model.load_active_scope_id(cdir), "real12345678")
+            self.assertIsNotNone(model.load_snapshot(cdir, scope="demo"))
+
+        # Queue truncation protection: active job outside 20-item jobs_list window is probed/preserved!
+        probed_ids = []
+
+        class TruncatingMcp(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or "0")
+                req = json.loads(self.rfile.read(n).decode("utf-8"))
+                method = req.get("method")
+                if method == "initialize":
+                    body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2025-06-18"}}).encode()
+                    self.send_response(200)
+                    self.send_header("Mcp-Session-Id", "sess-trunc")
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif method == "notifications/initialized":
+                    self.send_response(202)
+                    self.end_headers()
+                elif method == "tools/call":
+                    tool = req["params"]["name"]
+                    if tool == "jobs_list":
+                        # 20 other completed jobs pushing img-tracked-99 outside limit=20
+                        jobs = [{"job_id": f"img-other-{i:02d}", "service": "image", "status": "completed", "progress": 1.0, "updated_at": 5000 + i} for i in range(20)]
+                        res = {"structuredContent": {"jobs": jobs}}
+                    elif tool == "image_status":
+                        jid = req["params"]["arguments"]["job_id"]
+                        probed_ids.append(jid)
+                        res = {"structuredContent": {"job_id": jid, "service": "image", "preset": "qi21-edit", "status": "running", "progress": 0.72, "eta_s": 12}}
+                    else:
+                        res = {"structuredContent": {}}
+                    body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), TruncatingMcp)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cdir = Path(tmp) / "cache"
+                url = f"http://127.0.0.1:{port}/mcp"
+                tok = "tok-trunc-test"
+                sc = model.compute_scope_id(url, tok)
+                model.set_active_scope_id(sc, cache_dir=cdir)
+                syncd.ingest_tool_event(
+                    {"tool_name": "mcp__media__image_edit", "tool_response": {"job_id": "img-tracked-99", "status": "running", "progress": 0.1}},
+                    cache_dir=cdir,
+                    scope=sc,
+                )
+                rc = syncd.run_syncd(url=url, token=tok, cache_dir=cdir, once=True)
+                self.assertEqual(rc, 0)
+                self.assertIn("img-tracked-99", probed_ids)
+                snap = model.load_snapshot(cdir, scope=sc)
+                by_id = {it["id"]: it for it in snap["items"]}
+                self.assertIn("img-tracked-99", by_id)
+                self.assertEqual(by_id["img-tracked-99"]["progress"], 72)
+
+                # Dead parent_pid causes run_syncd to exit immediately without waiting idle_exit_s
+                t0 = time.monotonic()
+                rc_pp = syncd.run_syncd(url=url, token=tok, cache_dir=cdir, idle_exit_s=1800.0, once=False, parent_pid=999999)
+                self.assertEqual(rc_pp, 0)
+                self.assertLess(time.monotonic() - t0, 3.0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_sema_zero_hook_self_wake_and_doctor_and_auth(self):
+        class LiveMcp(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or "0")
+                req = json.loads(self.rfile.read(n).decode("utf-8"))
+                m = req.get("method")
+                if m == "initialize":
+                    body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2025-06-18"}}).encode()
+                    self.send_response(200)
+                    self.send_header("Mcp-Session-Id", "sess-sema")
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif m == "notifications/initialized":
+                    self.send_response(202)
+                    self.end_headers()
+                else:
+                    body = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {
+                                "structuredContent": {
+                                    "jobs": [{"job_id": "img-sema-7", "service": "image", "preset": "qi21-edit", "status": "running", "progress": 0.55, "eta_s": 14}]
+                                }
+                            },
+                        }
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), LiveMcp)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                cdir = base / "cache"
+                cfg_dir = base / "cfg"
+                cc_cfg = base / "claude-settings.json"
+                cc_cfg.write_text("{}", encoding="utf-8")
+
+                # 1. Install + auth via stdin (no --token argv!)
+                cli.install_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_cfg}, cache_dir=cdir)
+                url = f"http://127.0.0.1:{port}/mcp"
+                tok = "tok-sema-self-wake-secret"
+                auth_res = subprocess.run(
+                    [str(PLUGIN_ROOT / "scripts" / "vagaa-hud"), "--cache-dir", str(cdir), "auth", "--credentials-stdin", "--config-dir", str(cfg_dir), "--no-keychain"],
+                    input=json.dumps({"url": url, "token": tok}),
+                    text=True,
+                    capture_output=True,
+                    env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": tmp, "VAGAA_MEDIA_DISABLE_KEYCHAIN": "1"},
+                    timeout=10,
+                )
+                self.assertEqual(auth_res.returncode, 0, auth_res.stderr)
+                self.assertNotIn(tok, auth_res.stdout)
+                self.assertNotIn(tok, auth_res.stderr)
+
+                # 2. doctor reports ok when wired & credentials stored
+                diag = cli.run_doctor(cache_dir=cdir, config_dir=cfg_dir, settings_override={"claude": cc_cfg, "sema": cc_cfg})
+                self.assertTrue(diag["ok"], diag["issues"])
+                self.assertTrue(diag["trampoline"]["ok"])
+                self.assertTrue(diag["idle_bootstrap_ready"])
+                self.assertTrue(diag["stored_credentials"])
+
+                # 3. Sema zero-hook self-wake: running vagaa-hud-line WITHOUT any Pre/PostToolUse hook
+                # returns immediately with idle frame and spawns background wake that pulls live job!
+                env_sema = {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "HOME": tmp,
+                    "VAGAA_HUD_CACHE_DIR": str(cdir),
+                    "VAGAA_MEDIA_CONFIG_DIR": str(cfg_dir),
+                    "VAGAA_MEDIA_DISABLE_KEYCHAIN": "1",
+                    "VAGAA_MEDIA_DISABLE_HOST_SETTINGS": "1",
+                }
+                r1 = subprocess.run([str(cli.trampoline_path(cdir))], input="{}", text=True, capture_output=True, env=env_sema, timeout=5)
+                self.assertEqual(r1.returncode, 0, r1.stderr)
+                self.assertIn("media 就绪", r1.stdout)
+
+                # Wait briefly for background syncd to finish first poll
+                deadline = time.monotonic() + 5.0
+                got_live = False
+                while time.monotonic() < deadline:
+                    snap = model.load_snapshot(cdir)
+                    if snap and any(it["id"] == "img-sema-7" for it in snap.get("items") or []):
+                        got_live = True
+                        break
+                    time.sleep(0.15)
+                self.assertTrue(got_live, "Sema zero-hook self-wake did not populate snapshot from loopback MCP")
+
+                # Stop background syncd cleanly via HUD_MODE=off so no daemon lingers after test
+                model.save_mode(mode="off", cache_dir=cdir)
+                sc = model.load_active_scope_id(cdir)
+                if sc:
+                    syncd.bump_wake_seq(cdir, sc)
+                time.sleep(0.5)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

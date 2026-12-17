@@ -100,9 +100,9 @@ except (OSError, ValueError, KeyError, TypeError) as exc:
     print(f"!! failed reading PostToolUse from hooks.json: {exc}", file=sys.stderr)
     raise SystemExit(2)
 
-if not isinstance(post_groups, list) or len(post_groups) != 1 or not isinstance(post_groups[0], dict):
+if not isinstance(post_groups, list) or len(post_groups) not in (1, 2) or not all(isinstance(g, dict) for g in post_groups):
     print(
-        f"!! hooks.json PostToolUse must contain exactly 1 matcher group, got {type(post_groups).__name__} len={len(post_groups) if isinstance(post_groups, list) else 'n/a'}",
+        f"!! hooks.json PostToolUse must contain 1 or 2 matcher groups, got {type(post_groups).__name__} len={len(post_groups) if isinstance(post_groups, list) else 'n/a'}",
         file=sys.stderr,
     )
     raise SystemExit(2)
@@ -121,6 +121,9 @@ if not isinstance(post_hooks, list) or not post_hooks:
 EXPECTED_NOTIFY_CMD_RE = re.compile(
     r'^bash[ ]+"\$\{CLAUDE_PLUGIN_ROOT\}/scripts/asset-notify\.sh"\Z'
 )
+EXPECTED_HUD_POST_CMD_RE = re.compile(
+    r'^bash[ ]+"\$\{CLAUDE_PLUGIN_ROOT\}/scripts/hud-wake\.sh"[ ]+post\Z'
+)
 
 
 def _invokes_asset_notify(h: object) -> bool:
@@ -134,12 +137,39 @@ def _invokes_asset_notify(h: object) -> bool:
     return bool(EXPECTED_NOTIFY_CMD_RE.match(cmd))
 
 
+def _invokes_hud_wake_post(h: object) -> bool:
+    if not isinstance(h, dict) or h.get("type") != "command":
+        return False
+    if "args" in h:
+        return False
+    cmd = h.get("command")
+    if not isinstance(cmd, str):
+        return False
+    return bool(EXPECTED_HUD_POST_CMD_RE.match(cmd))
+
+
 if not any(_invokes_asset_notify(h) for h in post_hooks):
     print(
         '!! hooks.json PostToolUse[0].hooks must invoke bash "${CLAUDE_PLUGIN_ROOT}/scripts/asset-notify.sh"',
         file=sys.stderr,
     )
     raise SystemExit(2)
+
+if len(post_groups) == 2:
+    hud_group = post_groups[1]
+    hud_matcher = hud_group.get("matcher")
+    if not isinstance(hud_matcher, str) or not re.match(
+        r"^\^mcp__\(plugin_vagaa-media_media\|media\)__\(([a-z0-9_|]+)\)\$\Z", hud_matcher
+    ):
+        print(f"!! hooks.json PostToolUse[1] has invalid matcher format: {hud_matcher!r}", file=sys.stderr)
+        raise SystemExit(2)
+    hud_hooks = hud_group.get("hooks")
+    if not isinstance(hud_hooks, list) or not hud_hooks or not all(_invokes_hud_wake_post(h) for h in hud_hooks):
+        print(
+            '!! hooks.json PostToolUse[1].hooks must exclusively invoke bash "${CLAUDE_PLUGIN_ROOT}/scripts/hud-wake.sh" post',
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
 
 m = re.match(r"^\^mcp__\(plugin_vagaa-media_media\|media\)__\(([a-z0-9_|]+)\)\$\Z", matcher)
 if not m:

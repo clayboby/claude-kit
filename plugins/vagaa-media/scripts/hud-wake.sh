@@ -97,20 +97,22 @@ $_scrub_list
 EOF
 unset -v _scrub_sentinel _scrub_list _scrub_n
 
-# Opt-in check FIRST: exit silently with zero Python spawned when disabled/uninitialized
+# Opt-in check FIRST: unified default HUD_MODE=ribbon (only explicit HUD_MODE=off disables!)
 CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/vagaa-media}"
 MODE_FILE="$CACHE_DIR/hud-mode.env"
-HUD_MODE=""
+HUD_MODE="ribbon"
 if [ -f "$MODE_FILE" ] && [ ! -L "$MODE_FILE" ]; then
   while IFS='=' builtin read -r _mk _mv; do
     if [ "$_mk" = "HUD_MODE" ]; then
-      HUD_MODE="$_mv"
+      case "$_mv" in
+        off|mini|ribbon|drawer) HUD_MODE="$_mv" ;;
+      esac
       break
     fi
   done < "$MODE_FILE" 2>/dev/null || true
 fi
 unset -v _mk _mv
-if [ -z "$HUD_MODE" ] || [ "$HUD_MODE" = "off" ]; then
+if [ "$HUD_MODE" = "off" ]; then
   unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok _has_claude _has_sema _has_agy
   exit 0
 fi
@@ -131,6 +133,22 @@ SCRIPT_DIR="$(cd "$_script_dir_raw" && pwd -P)"
 PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 unset -v _script_src _script_dir_raw
 
+# Explicit CLI mode arg: `post` (PostToolUse — NEVER activates or steals active-scope,
+# even on empty/oversized/malformed stdin!) vs `wake` (SessionStart / PreToolUse).
+EXPLICIT_EVENT="${1:-}"
+
+# Auto-heal versionless trampoline on foreground wake (SessionStart / PreToolUse)
+# whenever the user has already installed the trampoline in $CACHE_DIR/bin/.
+if [ "$EXPLICIT_EVENT" = "wake" ] && [ -f "$CACHE_DIR/bin/vagaa-hud-line" ] && [ ! -L "$CACHE_DIR/bin/vagaa-hud-line" ]; then
+  python3 -I -B -c '
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from hud import cli
+cli.ensure_trampoline(Path(sys.argv[2]), plugin_root=Path(sys.argv[1]))
+' "$PLUGIN_ROOT" "$CACHE_DIR" 2>/dev/null || true
+fi
+
 # Require a valid configured gateway URL to compute a strict non-secret scope id
 SCOPE_ID=""
 if [ -n "$URL" ]; then
@@ -150,10 +168,6 @@ if [ -z "$SCOPE_ID" ]; then
   unset -v URL token SCOPE_ID
   exit 0
 fi
-
-# Explicit CLI mode arg: `post` (PostToolUse — NEVER activates or steals active-scope,
-# even on empty/oversized/malformed stdin!) vs `wake` (SessionStart / PreToolUse).
-EXPLICIT_EVENT="${1:-}"
 
 # 1. PostToolUse ONLY projects into its own scope dir and NEVER switches active-scope!
 EVENT_KIND="post"
@@ -215,11 +229,13 @@ if [ "$EVENT_KIND" = "foreground" ] && [ -n "$URL" ] && [ -n "$token" ]; then
           | python3 -I -B -c '
 import json, subprocess, sys
 plugin_root = sys.argv[1]
+raw_ppid = sys.argv[2] if len(sys.argv) > 2 else ""
+parent_pid = int(raw_ppid) if raw_ppid.isdigit() and int(raw_ppid) > 1 else None
 url = sys.stdin.readline().rstrip("\n")
 tok = sys.stdin.readline().rstrip("\n")
 if not url or not tok:
     sys.exit(0)
-payload = json.dumps({"url": url, "token": tok, "activate": True}).encode("utf-8")
+payload = json.dumps({"url": url, "token": tok, "activate": True, "parent_pid": parent_pid}).encode("utf-8")
 runner = "import sys; sys.path.insert(0, sys.argv[1]); from hud import syncd; raise SystemExit(syncd.main_from_stdin())"
 proc = subprocess.Popen(
     [sys.executable, "-I", "-B", "-c", runner, plugin_root],
@@ -234,7 +250,7 @@ try:
     proc.stdin.close()
 except OSError:
     pass
-' "$PLUGIN_ROOT" 2>/dev/null || true
+' "$PLUGIN_ROOT" "${PPID:-}" 2>/dev/null || true
           ;;
       esac
       ;;

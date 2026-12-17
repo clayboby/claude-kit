@@ -116,9 +116,75 @@ def progress_bar(pct: int | None, width: int = 12) -> str:
     return ("━" * max(0, filled - 1)) + "╸" + ("┄" * (width - filled))
 
 
+def _service_label(item: dict[str, Any] | None) -> str:
+    if not isinstance(item, dict):
+        return ""
+    preset = str(item.get("preset") or "").lower()
+    svc = str(item.get("service") or "").lower()
+    if "upscale" in preset:
+        return "超分"
+    if "edit" in preset:
+        return "改图"
+    mapping = {
+        "image": "生图",
+        "video": "视频",
+        "music": "音乐",
+        "storyboard": "分镜",
+        "director": "导演",
+        "workflow": "改图" if "edit" in preset else "流程",
+        "tts": "配音",
+        "asset": "素材",
+    }
+    return mapping.get(svc, "")
+
+
+def _health_label(health: str) -> tuple[str, str]:
+    """Return (text, ansi_color) for non-ready gateway/credential health states."""
+    if health == model.HEALTH_NO_CREDENTIALS:
+        return ("◌ media 未配凭据", FG_CHAMPAGNE)
+    if health == model.HEALTH_AUTH_FAILED:
+        return ("✖ media 鉴权失败", FG_CORAL)
+    if health == model.HEALTH_FORBIDDEN:
+        return ("✖ media 权限不足", FG_CORAL)
+    if health == model.HEALTH_OFFLINE:
+        return ("◌ media 网关离线", FG_CORAL)
+    if health == model.HEALTH_WAITING:
+        return ("○ media 就绪 · 等待连接", FG_MUTED)
+    return ("○ media 就绪", FG_MUTED)
+
+
+def _snapshot_health(snapshot: dict[str, Any] | None) -> str:
+    if not isinstance(snapshot, dict):
+        return model.HEALTH_READY
+    h = snapshot.get("health")
+    if isinstance(h, str) and h in model.VALID_HEALTH_STATES:
+        return h
+    if snapshot.get("gateway_ok") is False:
+        return model.HEALTH_OFFLINE
+    return model.HEALTH_READY
+
+
+def _fresh_receipt(snapshot: dict[str, Any] | None, *, now: float | None = None) -> dict[str, Any] | None:
+    if not isinstance(snapshot, dict):
+        return None
+    r = snapshot.get("receipt")
+    if not isinstance(r, dict) or not r.get("asset_id"):
+        return None
+    ref_ts = float(snapshot.get("updated_at") or time.time()) if now is None else float(now)
+    r_ts = float(r.get("updated_at") or ref_ts)
+    if ref_ts - r_ts <= model.UPLOAD_RECEIPT_TTL_S:
+        return r
+    return None
+
+
 def _should_hide(snapshot: dict[str, Any] | None, *, mode: str, auto_reveal: bool) -> bool:
-    if mode == "off" or not snapshot:
+    if mode == "off":
         return True
+    if not snapshot:
+        return bool(auto_reveal)
+    health = _snapshot_health(snapshot)
+    if health not in (model.HEALTH_READY, model.HEALTH_WAITING):
+        return False
     counts = snapshot.get("counts") or {}
     in_flight = int(counts.get("running", 0)) + int(counts.get("queued", 0))
     failed = int(counts.get("failed", 0))
@@ -136,53 +202,114 @@ def _pick_primary(snapshot: dict[str, Any]) -> dict[str, Any] | None:
     return items[0] if items else None
 
 
+def render_idle_statusline(
+    snapshot: dict[str, Any] | None = None,
+    *,
+    health: str | None = None,
+    max_cols: int = 72,
+    color: bool = True,
+) -> str:
+    """Render persistent non-expiring idle/health capsule (never disappears on 60s silence)."""
+    eff_health = health if (health in model.VALID_HEALTH_STATES) else _snapshot_health(snapshot)
+    txt, col = _health_label(eff_health)
+    if eff_health == model.HEALTH_READY and isinstance(snapshot, dict):
+        completed = int((snapshot.get("counts") or {}).get("completed", 0))
+        if completed > 0:
+            txt = f"○ media 就绪 · {completed}完成"
+    plain = truncate_display(txt, max_cols)
+    return f"{col}{plain}{RST}" if color else plain
+
+
 def render_statusline(
     snapshot: dict[str, Any] | None,
     *,
-    mode: str = "mini",
-    auto_reveal: bool = True,
+    mode: str = model.DEFAULT_MODE,
+    auto_reveal: bool = model.DEFAULT_AUTO_REVEAL,
     max_cols: int = 72,
     stale: bool = False,
     color: bool = True,
+    now: float | None = None,
 ) -> str:
     """Render a single-line Quiet Cinema statusLine <= max_cols display columns."""
     if _should_hide(snapshot, mode=mode, auto_reveal=auto_reveal):
         return ""
-    assert snapshot is not None
+
+    def c(code: str, txt: str) -> str:
+        return f"{code}{txt}{RST}" if color else txt
+
+    if snapshot is None:
+        return render_idle_statusline(None, health=model.HEALTH_READY, max_cols=max_cols, color=color)
+
     counts = snapshot.get("counts") or {}
     running = int(counts.get("running", 0))
     queued = int(counts.get("queued", 0))
     completed = int(counts.get("completed", 0))
     failed = int(counts.get("failed", 0))
     primary = _pick_primary(snapshot)
+    health = _snapshot_health(snapshot)
+    ref_ts = float(snapshot.get("updated_at") or time.time()) if now is None else float(now)
 
-    def c(code: str, txt: str) -> str:
-        return f"{code}{txt}{RST}" if color else txt
+    # Explicit non-ready health state when no active jobs
+    if running == 0 and queued == 0 and failed == 0 and health != model.HEALTH_READY:
+        return render_idle_statusline(snapshot, health=health, max_cols=max_cols, color=color)
 
+    # Idle / Sticky completion / Short-lived upload receipt
     if running == 0 and queued == 0 and failed == 0:
-        if completed > 0:
-            plain = f"● {completed} 就绪 · media"
+        receipt = _fresh_receipt(snapshot, now=ref_ts)
+        primary_done_ts = float(primary.get("updated_at") or 0.0) if (primary and primary.get("status") in model.DONE_STATUSES) else 0.0
+        primary_done_fresh = bool(
+            primary
+            and primary.get("status") in model.DONE_STATUSES
+            and (primary_done_ts <= 0.0 or (ref_ts - primary_done_ts) <= model.COMPLETED_STICKY_S)
+        )
+        # Prefer upload receipt if newer than latest completed job (or no completed job)
+        if receipt is not None and (not primary_done_fresh or float(receipt.get("updated_at") or 0.0) >= primary_done_ts):
+            priv = " 🔒" if receipt.get("private") else ""
+            dim_s = f" ({receipt['width']}×{receipt['height']})" if (receipt.get("width") and receipt.get("height")) else ""
+            plain = f"● 已上传 → {receipt['asset_id']}{dim_s}{priv}"
+            if display_width(plain) > max_cols:
+                plain = f"● 已上传 → {receipt['asset_id']}{priv}"
             return c(FG_EMERALD, truncate_display(plain, max_cols))
-        return c(FG_MUTED, truncate_display("○ media 待命", max_cols))
+
+        if completed > 0:
+            if mode == "mini":
+                if primary_done_fresh and primary and primary.get("asset_id"):
+                    plain = f"● {completed} 就绪 · {primary['asset_id']}"
+                else:
+                    plain = f"● {completed} 就绪 · media"
+                return c(FG_EMERALD, truncate_display(plain, max_cols))
+            if primary_done_fresh and primary is not None:
+                lbl = _service_label(primary) or "任务"
+                sid = primary.get("short_id") or ""
+                aid = primary.get("asset_id") or ""
+                if aid:
+                    plain = f"● {lbl}完成 {sid} → {aid}"
+                else:
+                    plain = f"● {lbl}完成 {sid} · {completed} 就绪"
+                return c(FG_EMERALD, truncate_display(plain, max_cols))
+            return c(FG_MUTED, truncate_display(f"○ media 就绪 · {completed}完成", max_cols))
+        return c(FG_MUTED, truncate_display("○ media 就绪", max_cols))
 
     if failed > 0 and running == 0 and queued == 0:
         err_tag = ""
         if primary:
-            err_tag = f" {primary.get('short_id', '')}"
+            lbl = _service_label(primary)
+            err_tag = f" {lbl}" if lbl else ""
+            if primary.get("short_id"):
+                err_tag += f" {primary['short_id']}"
             if primary.get("error_short"):
-                err_tag += f" {primary['error_short']}"
+                err_tag += f" · {primary['error_short']}"
         stale_sfx = " · 上次状态" if stale else ""
-        plain = f"▲ {failed} 异常{err_tag}{stale_sfx}"
+        plain = f"✖ {failed} 异常{err_tag}{stale_sfx}"
         return c(FG_CORAL, truncate_display(plain, max_cols))
 
     # Active in-flight (running or queued)
-    lead_glyph = "◆" if running > 0 else "◇"
+    lead_glyph = "◐" if running > 0 else "◇"
     lead_color = FG_AMBER if running > 0 else FG_CHAMPAGNE
-    parts_plain: list[str] = []
-    parts_ansi: list[str] = []
 
     if mode in ("ribbon", "drawer") and primary is not None:
         sid = primary.get("short_id") or "JOB"
+        lbl = _service_label(primary)
         pct = primary.get("progress")
         if primary.get("shots_total"):
             metric = f"{primary.get('shots_done', 0)}/{primary['shots_total']}"
@@ -191,22 +318,24 @@ def render_statusline(
         else:
             metric = "排队" if primary.get("status") in model.QUEUED_STATUSES else "处理中"
         eta_str = "" if stale else (f" {format_eta(primary.get('eta_s'))}" if primary.get("eta_s") is not None else "")
-        bar_w = 10 if max_cols >= 60 else 6
+        bar_w = 8 if max_cols >= 62 else 6
         bar = progress_bar(pct, width=bar_w)
 
-        head = f"{lead_glyph} {sid}"
+        head = f"{lead_glyph} {lbl} {sid}" if lbl else f"{lead_glyph} {sid}"
         tail_bits: list[str] = []
         extra_in_flight = max(0, running + queued - 1)
         if extra_in_flight > 0:
             tail_bits.append(f"+{extra_in_flight}")
         if failed > 0:
-            tail_bits.append(f"▲{failed}")
+            tail_bits.append(f"✖{failed}")
+        if primary.get("node"):
+            tail_bits.append(str(primary["node"]))
         if primary.get("private"):
             tail_bits.append("🔒")
         if stale:
             tail_bits.append("上次状态")
 
-        # Progressive column shedding (preset/node -> bar -> tail)
+        # Progressive column shedding (with bar + node -> without node -> without bar)
         cand_plain = f"{head} {bar} {metric}{eta_str}" + (f" │ {' · '.join(tail_bits)}" if tail_bits else "")
         if display_width(cand_plain) <= max_cols:
             out = f"{c(lead_color, head)} {c(lead_color, bar)} {c(FG_INK, metric)}{c(FG_MUTED, eta_str)}"
@@ -214,8 +343,16 @@ def render_statusline(
                 out += c(FG_MUTED, " │ ") + c(FG_CHAMPAGNE, " · ".join(tail_bits))
             return out
 
+        short_tail = [b for b in tail_bits if b != str(primary.get("node") or "")]
+        cand2_plain = f"{head} {bar} {metric}{eta_str}" + (f" │ {' · '.join(short_tail)}" if short_tail else "")
+        if display_width(cand2_plain) <= max_cols:
+            out = f"{c(lead_color, head)} {c(lead_color, bar)} {c(FG_INK, metric)}{c(FG_MUTED, eta_str)}"
+            if short_tail:
+                out += c(FG_MUTED, " │ ") + c(FG_CHAMPAGNE, " · ".join(short_tail))
+            return out
+
         # Narrow fallback without progress bar
-        narrow_plain = f"{head} {metric}{eta_str}" + (f" {' '.join(tail_bits)}" if tail_bits else "")
+        narrow_plain = f"{lead_glyph} {sid} {metric}{eta_str}" + (f" {' '.join(short_tail)}" if short_tail else "")
         return c(lead_color, truncate_display(narrow_plain, max_cols))
 
     # Default `mini` (Micro / Whisper)
@@ -225,7 +362,7 @@ def render_statusline(
     if queued > 0:
         summary_bits.append(f"{queued} 排队")
     if failed > 0:
-        summary_bits.append(f"▲{failed}")
+        summary_bits.append(f"✖{failed}")
     left_plain = f"{lead_glyph} {' · '.join(summary_bits)}"
 
     right_bits: list[str] = []
@@ -259,15 +396,26 @@ def render_terminal_drawer(snapshot: dict[str, Any] | None, *, mode_cfg: dict[st
         return f"{code}{txt}{RST}" if color else txt
 
     lines: list[str] = []
-    mode = mode_cfg.get("mode", "mini")
-    auto_r = "开" if mode_cfg.get("auto_reveal", True) else "关"
+    mode = mode_cfg.get("mode", model.DEFAULT_MODE)
+    auto_r = "开" if mode_cfg.get("auto_reveal", model.DEFAULT_AUTO_REVEAL) else "关"
     hdr = f"◆ vagaa-media 暗房监视器  [{mode} · 自动显隐:{auto_r}]"
     lines.append(c(BOLD + FG_INK, hdr))
     lines.append(c(FG_MUTED, "─" * 64))
 
     if not snapshot:
-        lines.append(c(FG_MUTED, "尚无本地任务快照（可执行 `vagaa-hud demo` 预览，或等待媒体工具调用自动唤醒）。"))
+        lines.append(c(FG_MUTED, "○ media 就绪 — 尚无本地任务快照（可执行 `vagaa-hud demo` 预览，或等待媒体工具调用自动唤醒）。"))
         return "\n".join(lines)
+
+    health = _snapshot_health(snapshot)
+    if health != model.HEALTH_READY:
+        htxt, hcol = _health_label(health)
+        lines.append(c(hcol, f"  状态：{htxt}"))
+    receipt = _fresh_receipt(snapshot)
+    if receipt is not None:
+        r_dim = f" {receipt['width']}×{receipt['height']}" if (receipt.get("width") and receipt.get("height")) else ""
+        r_priv = " 🔒" if receipt.get("private") else ""
+        r_name = f" ({receipt['filename']})" if receipt.get("filename") else ""
+        lines.append(c(FG_EMERALD, f"  ● 最近上传：{receipt['asset_id']}{r_dim}{r_name}{r_priv}"))
 
     counts = snapshot.get("counts") or {}
     r_cnt = int(counts.get("running", 0))
@@ -379,8 +527,8 @@ def render_modui_bundle(
     snapshot: dict[str, Any] | None,
     *,
     surface: str = "terminal",
-    mode: str = "mini",
-    auto_reveal: bool = True,
+    mode: str = model.DEFAULT_MODE,
+    auto_reveal: bool = model.DEFAULT_AUTO_REVEAL,
 ) -> list[dict[str, Any]]:
     """Produce validated Sema 1.0.174 MOD_UI `{surface, site, tree}` entries.
 
@@ -390,9 +538,8 @@ def render_modui_bundle(
     """
     if surface not in ("terminal", "desktop"):
         raise ValueError(f"Unsupported MOD_UI surface: {surface!r}")
-    if _should_hide(snapshot, mode=mode, auto_reveal=auto_reveal):
+    if _should_hide(snapshot, mode=mode, auto_reveal=auto_reveal) or snapshot is None:
         return []
-    assert snapshot is not None
 
     counts = snapshot.get("counts") or {}
     running = int(counts.get("running", 0))
@@ -501,6 +648,49 @@ def render_modui_bundle(
     return out
 
 
+def _classify_statusline_state(snapshot: dict[str, Any] | None) -> str:
+    if not isinstance(snapshot, dict):
+        return "idle"
+    counts = snapshot.get("counts") or {}
+    in_flight = int(counts.get("running", 0)) + int(counts.get("queued", 0))
+    failed = int(counts.get("failed", 0))
+    completed = int(counts.get("completed", 0))
+    if in_flight > 0:
+        return "active"
+    if failed > 0:
+        return "failed"
+    health = _snapshot_health(snapshot)
+    if health != model.HEALTH_READY:
+        return "error"
+    if _fresh_receipt(snapshot) is not None or completed > 0:
+        return "done"
+    return "idle"
+
+
+def write_idle_bootstrap_artifacts(
+    cache_dir: Path | None = None,
+    *,
+    health: str = model.HEALTH_READY,
+    scope: str | None = None,
+    mode_cfg: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Immediately render and persist initial `statusline-idle.ansi` so HUD is visible within 1s of install."""
+    cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
+    mcfg = mode_cfg if mode_cfg is not None else model.load_mode(cdir)
+    mode = mcfg.get("mode", model.DEFAULT_MODE)
+    auto_reveal = bool(mcfg.get("auto_reveal", model.DEFAULT_AUTO_REVEAL))
+    if mode == "off" or (auto_reveal and health in (model.HEALTH_READY, model.HEALTH_WAITING)):
+        idle_ansi = ""
+    else:
+        idle_ansi = render_idle_statusline(None, health=health, max_cols=72, color=True)
+    model.atomic_write_text(cdir / "statusline-idle.ansi", (idle_ansi + "\n") if idle_ansi else "", mode=0o600)
+    sc = model.validate_scope_id(scope or model.load_active_scope_id(cdir))
+    if sc:
+        sdir = model.scope_dir(cdir, sc, create=True)
+        model.atomic_write_text(sdir / "statusline-idle.ansi", (idle_ansi + "\n") if idle_ansi else "", mode=0o600)
+    return {"idle": idle_ansi}
+
+
 def write_rendered_artifacts(
     snapshot: dict[str, Any] | None,
     *,
@@ -511,10 +701,12 @@ def write_rendered_artifacts(
     """Atomically write hud-snapshot.json, pre-rendered ANSI statusLines, and MOD_UI trees inside scopes/<scope>/."""
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
     mcfg = mode_cfg if mode_cfg is not None else model.load_mode(cdir)
-    auto_reveal = bool(mcfg.get("auto_reveal", True))
+    auto_reveal = bool(mcfg.get("auto_reveal", model.DEFAULT_AUTO_REVEAL))
+    mode = mcfg.get("mode", model.DEFAULT_MODE)
     sc = model.validate_scope_id(scope or (snapshot or {}).get("scope") or model.load_active_scope_id(cdir))
     if not sc:
-        return {"mini": "", "ribbon": "", "stale": "", "modui_bundle": {"schema_version": model.SCHEMA_VERSION, "terminal": [], "desktop": []}}
+        boot = write_idle_bootstrap_artifacts(cdir, mode_cfg=mcfg)
+        return {"mini": "", "ribbon": "", "stale": "", "idle": boot["idle"], "modui_bundle": {"schema_version": model.SCHEMA_VERSION, "terminal": [], "desktop": []}}
     sdir = model.scope_dir(cdir, sc, create=True)
 
     if snapshot is not None:
@@ -527,15 +719,27 @@ def write_rendered_artifacts(
     mini_ansi = render_statusline(snapshot, mode="mini", auto_reveal=auto_reveal, max_cols=72, stale=False, color=True)
     ribbon_ansi = render_statusline(snapshot, mode="ribbon", auto_reveal=auto_reveal, max_cols=72, stale=False, color=True)
     stale_ansi = render_statusline(snapshot, mode="mini", auto_reveal=auto_reveal, max_cols=72, stale=True, color=True)
+    health = _snapshot_health(snapshot)
+    if mode == "off" or (auto_reveal and health in (model.HEALTH_READY, model.HEALTH_WAITING)):
+        idle_ansi = ""
+    else:
+        idle_ansi = render_idle_statusline(snapshot, health=health, max_cols=72, color=True)
+    state_tag = _classify_statusline_state(snapshot)
 
     model.atomic_write_text(sdir / "statusline-mini.ansi", (mini_ansi + "\n") if mini_ansi else "", mode=0o600)
     model.atomic_write_text(sdir / "statusline-ribbon.ansi", (ribbon_ansi + "\n") if ribbon_ansi else "", mode=0o600)
     model.atomic_write_text(sdir / "statusline-stale.ansi", (stale_ansi + "\n") if stale_ansi else "", mode=0o600)
+    model.atomic_write_text(sdir / "statusline-idle.ansi", (idle_ansi + "\n") if idle_ansi else "", mode=0o600)
+    model.atomic_write_text(sdir / "statusline-state", state_tag + "\n", mode=0o600)
+
+    active_sc = model.load_active_scope_id(cdir)
+    if not active_sc or active_sc == sc:
+        model.atomic_write_text(cdir / "statusline-idle.ansi", (idle_ansi + "\n") if idle_ansi else "", mode=0o600)
 
     bundle = {
         "schema_version": model.SCHEMA_VERSION,
-        "terminal": render_modui_bundle(snapshot, surface="terminal", mode=mcfg.get("mode", "mini"), auto_reveal=auto_reveal),
-        "desktop": render_modui_bundle(snapshot, surface="desktop", mode=mcfg.get("mode", "mini"), auto_reveal=auto_reveal),
+        "terminal": render_modui_bundle(snapshot, surface="terminal", mode=mode, auto_reveal=auto_reveal),
+        "desktop": render_modui_bundle(snapshot, surface="desktop", mode=mode, auto_reveal=auto_reveal),
     }
     model.atomic_write_text(
         sdir / "modui-bundle.json",
@@ -546,5 +750,7 @@ def write_rendered_artifacts(
         "mini": mini_ansi,
         "ribbon": ribbon_ansi,
         "stale": stale_ansi,
+        "idle": idle_ansi,
+        "state": state_tag,
         "modui_bundle": bundle,
     }

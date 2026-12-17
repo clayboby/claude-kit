@@ -24,7 +24,23 @@ from typing import Any, Iterator
 from urllib.parse import urlsplit
 
 SCHEMA_VERSION = 1
+DEFAULT_MODE = "ribbon"
+DEFAULT_AUTO_REVEAL = False
 VALID_MODES = ("off", "mini", "ribbon", "drawer")
+HEALTH_READY = "ready"
+HEALTH_NO_CREDENTIALS = "no_credentials"
+HEALTH_AUTH_FAILED = "auth_failed"
+HEALTH_FORBIDDEN = "forbidden"
+HEALTH_OFFLINE = "offline"
+HEALTH_WAITING = "waiting"
+VALID_HEALTH_STATES = frozenset({
+    HEALTH_READY,
+    HEALTH_NO_CREDENTIALS,
+    HEALTH_AUTH_FAILED,
+    HEALTH_FORBIDDEN,
+    HEALTH_OFFLINE,
+    HEALTH_WAITING,
+})
 MODE_ALIASES = {
     "off": "off",
     "hide": "off",
@@ -54,6 +70,8 @@ MAX_SNAPSHOT_BYTES = 64 * 1024
 MAX_FLOOR_ENTRIES = 512
 STALE_AFTER_S = 15.0
 EXPIRE_AFTER_S = 60.0
+COMPLETED_STICKY_S = 300.0
+UPLOAD_RECEIPT_TTL_S = 300.0
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -518,6 +536,37 @@ def apply_redacted_floor(rows: list[dict[str, Any]], floor: dict[str, float]) ->
     return (out, updated_floor)
 
 
+def project_upload_receipt(raw: dict[str, Any], *, now: float | None = None) -> dict[str, Any] | None:
+    """Project a sanitized, secret-free short-lived asset_upload receipt (no job_id required)."""
+    if not isinstance(raw, dict):
+        return None
+    asset_id = sanitize_id(raw.get("asset_id"))
+    if not asset_id:
+        return None
+    ts = time.time() if now is None else float(now)
+    raw_ts = raw.get("updated_at")
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and math.isfinite(float(raw_ts)) and float(raw_ts) > 0:
+        ts = float(raw_ts)
+    fname_raw = raw.get("filename") or ""
+    fname = sanitize_text(os.path.basename(str(fname_raw)), 32) if isinstance(fname_raw, str) and fname_raw.strip() else ""
+    mime = sanitize_text(raw.get("mime") or "", 32)
+    w = raw.get("width")
+    h = raw.get("height")
+    sz = raw.get("size_bytes")
+    return {
+        "kind": "asset_upload",
+        "asset_id": asset_id,
+        "filename": fname,
+        "mime": mime,
+        "width": int(w) if isinstance(w, int) and not isinstance(w, bool) and w > 0 else None,
+        "height": int(h) if isinstance(h, int) and not isinstance(h, bool) and h > 0 else None,
+        "size_bytes": int(sz) if isinstance(sz, int) and not isinstance(sz, bool) and sz >= 0 else None,
+        "private": normalize_private(raw.get("private")),
+        "deduplicated": bool(raw.get("deduplicated", False)),
+        "updated_at": round(ts, 3),
+    }
+
+
 def build_snapshot(
     rows: list[dict[str, Any]],
     *,
@@ -529,6 +578,8 @@ def build_snapshot(
     stale_after_s: float = STALE_AFTER_S,
     expire_after_s: float = EXPIRE_AFTER_S,
     gateway_ok: bool = True,
+    health: str = HEALTH_READY,
+    receipt: dict[str, Any] | None = None,
     redacted_floor: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Deduplicate, enforce monotonic redaction watermarks & terminal stickiness, sort & count."""
@@ -605,13 +656,21 @@ def build_snapshot(
     ordered = sorted(by_id.values(), key=sort_key)
     omitted = max(0, len(ordered) - MAX_ITEMS)
 
-    return {
+    health_val = health if health in VALID_HEALTH_STATES else (HEALTH_READY if gateway_ok else HEALTH_OFFLINE)
+    clean_receipt: dict[str, Any] | None = None
+    if isinstance(receipt, dict):
+        proj_r = project_upload_receipt(receipt, now=ts)
+        if proj_r is not None and (ts - float(proj_r.get("updated_at") or 0.0)) <= UPLOAD_RECEIPT_TTL_S:
+            clean_receipt = proj_r
+
+    snap_doc: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "scope": validate_scope_id(scope),
         "generation": int(generation),
         "seq": int(seq),
         "source": sanitize_text(source, 24) or "poll",
         "gateway_ok": bool(gateway_ok),
+        "health": health_val,
         "updated_at": round(ts, 3),
         "stale_at": round(ts + stale_after_s, 3),
         "expires_at": round(ts + expire_after_s, 3),
@@ -619,13 +678,16 @@ def build_snapshot(
         "omitted": omitted,
         "items": ordered[:MAX_ITEMS],
     }
+    if clean_receipt is not None:
+        snap_doc["receipt"] = clean_receipt
+    return snap_doc
 
 
 def load_mode(cache_dir: Path | None = None) -> dict[str, Any]:
     cdir = cache_dir or default_cache_dir()
     raw = read_regular_file(cdir / "hud-mode.env", max_bytes=1024)
-    mode = "mini"
-    auto_reveal = True
+    mode = DEFAULT_MODE
+    auto_reveal = DEFAULT_AUTO_REVEAL
     theme = "dark"
     if raw:
         for line in raw.splitlines():

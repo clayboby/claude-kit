@@ -1,6 +1,8 @@
 #!/bin/sh
 # Ultra-fast POSIX statusLine reader for vagaa-media HUD (<10 ms warm, zero network, zero Python).
-# Reads only regular non-symlink pre-rendered files in ~/.cache/vagaa-media/scopes/<active-scope>/.
+# Reads only regular non-symlink pre-rendered files in ~/.cache/vagaa-media/.
+# Distinguishes live active progress (15s stale / 60s crash fallback to idle) from
+# sticky completions (300s) and persistent idle ready state (never blanks unless HUD_AUTO_REVEAL=1).
 # Preserves an existing user statusLine command when VAGAA_HUD_WRAP_CMD is set.
 set -eu
 
@@ -13,18 +15,36 @@ if [ -n "${VAGAA_HUD_WRAP_CMD:-}" ]; then
 *}"
 fi
 
+_file_mtime() {
+  if _m="$(stat -c %Y "$1" 2>/dev/null)"; then
+    printf '%s' "$_m"
+  elif _m="$(stat -f %m "$1" 2>/dev/null)"; then
+    printf '%s' "$_m"
+  fi
+}
+
 HUD_OUT=""
+HUD_MODE="ribbon"
+HUD_AUTO_REVEAL="0"
+NEED_SELF_WAKE="0"
+
 if [ -d "$CACHE_DIR" ] && [ ! -L "$CACHE_DIR" ]; then
   MODE_FILE="$CACHE_DIR/hud-mode.env"
-  HUD_MODE="mini"
   if [ -f "$MODE_FILE" ] && [ ! -L "$MODE_FILE" ]; then
     while IFS='=' read -r _k _v; do
-      if [ "$_k" = "HUD_MODE" ]; then
-        case "$_v" in
-          off|mini|ribbon|drawer) HUD_MODE="$_v" ;;
-        esac
-        break
-      fi
+      case "$_k" in
+        HUD_MODE)
+          case "$_v" in
+            off|mini|ribbon|drawer) HUD_MODE="$_v" ;;
+          esac
+          ;;
+        HUD_AUTO_REVEAL)
+          case "$_v" in
+            1|true|True|on) HUD_AUTO_REVEAL="1" ;;
+            0|false|False|off) HUD_AUTO_REVEAL="0" ;;
+          esac
+          ;;
+      esac
     done < "$MODE_FILE" 2>/dev/null || true
   fi
 
@@ -38,25 +58,41 @@ if [ -d "$CACHE_DIR" ] && [ ! -L "$CACHE_DIR" ]; then
       esac
     fi
 
+    IDLE_FILE=""
+    ROOT_IDLE="$CACHE_DIR/statusline-idle.ansi"
+    if [ -f "$ROOT_IDLE" ] && [ ! -L "$ROOT_IDLE" ]; then
+      IDLE_FILE="$ROOT_IDLE"
+    fi
+
+    NOW="$(date +%s 2>/dev/null || true)"
+    case "$NOW" in
+      ''|*[!0-9]*) NOW="" ;;
+    esac
+
+    TARGET_AGE=""
     if [ -n "$ACTIVE_SCOPE" ]; then
       SCOPES_BASE="$CACHE_DIR/scopes"
       SCOPE_DIR="$SCOPES_BASE/$ACTIVE_SCOPE"
       if [ -d "$SCOPES_BASE" ] && [ ! -L "$SCOPES_BASE" ] && [ -d "$SCOPE_DIR" ] && [ ! -L "$SCOPE_DIR" ]; then
+        if [ -f "$SCOPE_DIR/statusline-idle.ansi" ] && [ ! -L "$SCOPE_DIR/statusline-idle.ansi" ]; then
+          IDLE_FILE="$SCOPE_DIR/statusline-idle.ansi"
+        fi
         case "$HUD_MODE" in
           ribbon|drawer) TARGET="$SCOPE_DIR/statusline-ribbon.ansi" ;;
           *) TARGET="$SCOPE_DIR/statusline-mini.ansi" ;;
         esac
         STALE_TARGET="$SCOPE_DIR/statusline-stale.ansi"
+        STATE_FILE="$SCOPE_DIR/statusline-state"
+        STATE="active"
+        if [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ]; then
+          IFS= read -r _st < "$STATE_FILE" 2>/dev/null || true
+          case "$_st" in
+            active|done|failed|error|idle) STATE="$_st" ;;
+          esac
+        fi
 
         if [ -f "$TARGET" ] && [ ! -L "$TARGET" ]; then
-          # Probe GNU stat (-c %Y) first, then BSD/macOS stat (-f %m); never concatenate failed stdout.
-          MTIME=""
-          if _m="$(stat -c %Y "$TARGET" 2>/dev/null)"; then
-            MTIME="$_m"
-          elif _m="$(stat -f %m "$TARGET" 2>/dev/null)"; then
-            MTIME="$_m"
-          fi
-          NOW="$(date +%s 2>/dev/null || true)"
+          MTIME="$(_file_mtime "$TARGET")"
           case "$MTIME:$NOW" in
             *[!0-9:]*|:|*:|*:) MTIME="" ;;
           esac
@@ -65,10 +101,54 @@ if [ -d "$CACHE_DIR" ] && [ ! -L "$CACHE_DIR" ]; then
             if [ "$AGE" -lt 0 ]; then
               AGE=0
             fi
-            if [ "$AGE" -le 15 ]; then
-              IFS= read -r HUD_OUT < "$TARGET" 2>/dev/null || true
-            elif [ "$AGE" -le 60 ] && [ -f "$STALE_TARGET" ] && [ ! -L "$STALE_TARGET" ]; then
-              IFS= read -r HUD_OUT < "$STALE_TARGET" 2>/dev/null || true
+            TARGET_AGE="$AGE"
+            if [ "$STATE" = "done" ] || [ "$STATE" = "failed" ] || [ "$STATE" = "error" ]; then
+              if [ "$AGE" -le 300 ]; then
+                IFS= read -r HUD_OUT < "$TARGET" 2>/dev/null || true
+              fi
+            else
+              if [ "$AGE" -le 15 ]; then
+                IFS= read -r HUD_OUT < "$TARGET" 2>/dev/null || true
+              elif [ "$AGE" -le 60 ] && [ -f "$STALE_TARGET" ] && [ ! -L "$STALE_TARGET" ]; then
+                IFS= read -r HUD_OUT < "$STALE_TARGET" 2>/dev/null || true
+              fi
+            fi
+          fi
+        fi
+      fi
+    fi
+
+    # Persistent idle fallback: never disappears after 60s unless user explicitly enabled HUD_AUTO_REVEAL=1
+    if [ -z "$HUD_OUT" ] && [ "$HUD_AUTO_REVEAL" != "1" ] && [ -n "$IDLE_FILE" ]; then
+      IFS= read -r HUD_OUT < "$IDLE_FILE" 2>/dev/null || true
+    fi
+
+    # Non-blocking Sema zero-hook self-wake: if credentials are configured and cache is missing/stale (>45s),
+    # quietly trigger detached `vagaa-hud wake --daemon` (throttled to >=30s, never blocks hot path).
+    if [ "${VAGAA_HUD_NO_SELF_WAKE:-0}" != "1" ] && [ -n "$NOW" ]; then
+      if [ -z "$TARGET_AGE" ] || [ "$TARGET_AGE" -gt 45 ]; then
+        CFG_DIR="${VAGAA_MEDIA_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/vagaa-media}"
+        if [ -f "$CFG_DIR/endpoint.json" ] && [ ! -L "$CFG_DIR/endpoint.json" ]; then
+          STAMP="$CACHE_DIR/last-self-wake"
+          DO_WAKE="1"
+          if [ -f "$STAMP" ] && [ ! -L "$STAMP" ]; then
+            SMTIME="$(_file_mtime "$STAMP")"
+            case "$SMTIME" in
+              ''|*[!0-9]*) ;;
+              *)
+                SAGE=$((NOW - SMTIME))
+                if [ "$SAGE" -ge 0 ] && [ "$SAGE" -lt 30 ]; then
+                  DO_WAKE="0"
+                fi
+                ;;
+            esac
+          fi
+          if [ "$DO_WAKE" = "1" ]; then
+            SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
+            HUD_BIN="$SELF_DIR/vagaa-hud"
+            if [ -f "$HUD_BIN" ] && [ ! -L "$HUD_BIN" ] && [ -x "$HUD_BIN" ] && [ -O "$HUD_BIN" ]; then
+              : > "$STAMP" 2>/dev/null || true
+              VAGAA_HUD_CACHE_DIR="$CACHE_DIR" "$HUD_BIN" --cache-dir "$CACHE_DIR" wake --daemon >/dev/null 2>&1 &
             fi
           fi
         fi
