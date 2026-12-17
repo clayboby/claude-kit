@@ -10,6 +10,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import signal
 import stat
 import subprocess
 import sys
@@ -1703,10 +1705,12 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             class FlakyClient:
                 def __init__(self) -> None:
                     self.last_tool_error = ""
+                    self.last_tool_error_target = ""
                     self.injected_concurrent = False
 
                 def call_tool(self, name: str, arguments: dict) -> dict | None:
                     self.last_tool_error = ""
+                    self.last_tool_error_target = ""
                     if name == "jobs_list":
                         # Simulate a concurrent PostToolUse Hook arriving mid-poll!
                         if not self.injected_concurrent:
@@ -1721,6 +1725,7 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                         jid = arguments.get("job_id")
                         if jid == "image-gone-404":
                             self.last_tool_error = "not_found"
+                            self.last_tool_error_target = str(jid)
                             return None
                         self.last_tool_error = "transient"
                         return None
@@ -2100,16 +2105,19 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                 fcntl.flock(lock_fd_a, fcntl.LOCK_UN)
                 os.close(lock_fd_a)
 
-            # --- 2. M1-r3: Structured job-not-found error codes ONLY (never generic 404/not found prose) + probe ID match ---
-            self.assertTrue(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": "job_not_found: image-1"}]}))
-            self.assertTrue(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": '{"error_code":"not_found"}'}]}))
-            self.assertTrue(syncd._is_tool_not_found({"isError": True, "structuredContent": {"error_code": "run_not_found"}}))
-            # Generic 404, generic "not found", other *_not_found codes, JSON-RPC -32601 MUST NOT count as job-not-found!
-            self.assertFalse(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": "HTTP 404 from upstream proxy"}]}))
-            self.assertFalse(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": "model checkpoint not found"}]}))
-            self.assertFalse(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": "prompt_not_found: p1"}]}))
-            self.assertFalse(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": "Tool image_status not found"}]}))
-            self.assertFalse(syncd._is_explicit_job_not_found_payload({"code": -32601, "message": "Method not found"}))
+            # --- 2. M1-r3/r4: Structured task-specific not-found codes bound to target_id ONLY ---
+            self.assertTrue(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": "job_not_found: image-1"}]}, target_id="image-1"))
+            self.assertTrue(syncd._is_tool_not_found({"isError": True, "structuredContent": {"error_code": "run_not_found", "run_id": "run-1"}}, target_id="run-1"))
+            self.assertTrue(syncd._is_tool_not_found({"isError": True, "structuredContent": {"error_code": "chain_not_found", "chain_id": "chain-1"}}, target_id="chain-1"))
+            # Generic `not_found`, missing target attribution, mismatched target, generic 404, -32601 MUST NOT match!
+            self.assertFalse(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": '{"error_code":"not_found","job_id":"image-1"}'}]}, target_id="image-1"))
+            self.assertFalse(syncd._is_tool_not_found({"isError": True, "structuredContent": {"error_code": "job_not_found"}}, target_id="image-1"))
+            self.assertFalse(syncd._is_tool_not_found({"isError": True, "structuredContent": {"error_code": "job_not_found", "job_id": "image-other"}}, target_id="image-1"))
+            self.assertFalse(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": "HTTP 404 from upstream proxy"}]}, target_id="image-1"))
+            self.assertFalse(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": "model checkpoint not found"}]}, target_id="image-1"))
+            self.assertFalse(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": "prompt_not_found: p1"}]}, target_id="p1"))
+            self.assertFalse(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": "Tool image_status not found"}]}, target_id="image-1"))
+            self.assertFalse(syncd._is_explicit_job_not_found_payload({"code": -32601, "message": "Method not found"}, target_id="image-1"))
 
             cdir_m1 = base / "cache-m1-r3"
             sc_m1 = "scopem1r3000"
@@ -2252,6 +2260,296 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             # Cleanup by actual owner removes it cleanly
             self.assertTrue(companion._cleanup_companion_registry_if_owner(cdir_m6, "sec-new", scope_override=None))
             self.assertFalse(companion._registry_path(cdir_m6, None).exists())
+
+    def test_r4_h2_h4_m1_m11_comprehensive_regressions(self):
+        """R4 comprehensive HUD regressions:
+        - H2-derived: foreground `wake --daemon` activates in parent and spawns daemon with `activate=False`,
+          so a delayed A daemon starting AFTER B activated NEVER steals `active-scope` back to A.
+        - H4-derived: process-group TERM -> delayed KILL kills SIGTERM-ignoring grandchildren and
+          orphaned descendants in BOTH `vagaa-hud-line` and degraded trampoline (< 8192B, POSIX sh).
+        - M1: JSON-RPC strict `id == req_id` (JSON & SSE), reject generic `not_found` / unattributed /
+          wrong-target errors, drop ONLY on target-matched `job_not_found` / `run_not_found` / `chain_not_found`.
+        - M11: `poll_once` probing `director_status` accepts upstream `job_id` response.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # --- 1. H2-derived: wake --daemon parent activates & child receives activate=False ---
+            cdir_h2 = base / "cache-h2-r4"
+            cfg_a = base / "cfg-a"
+            cfg_b = base / "cfg-b"
+            creds.save_credentials_to_keychain("http://127.0.0.1:1/a/mcp", "tok-h2-a", config_dir=cfg_a, use_keychain=False)
+            creds.save_credentials_to_keychain("http://127.0.0.1:1/b/mcp", "tok-h2-b", config_dir=cfg_b, use_keychain=False)
+            scope_a = model.compute_scope_id("http://127.0.0.1:1/a/mcp", "tok-h2-a")
+            scope_b = model.compute_scope_id("http://127.0.0.1:1/b/mcp", "tok-h2-b")
+
+            captured_payloads: list[dict] = []
+
+            class _FakeStdin:
+                def __init__(self) -> None:
+                    self._buf = bytearray()
+
+                def write(self, data: bytes) -> int:
+                    self._buf.extend(data)
+                    return len(data)
+
+                def close(self) -> None:
+                    captured_payloads.append(json.loads(self._buf.decode("utf-8")))
+
+            class _FakeProc:
+                def __init__(self) -> None:
+                    self.stdin = _FakeStdin()
+
+            orig_popen = cli.subprocess.Popen
+            cli.subprocess.Popen = lambda *a, **kw: _FakeProc()  # type: ignore[assignment]
+            try:
+                rc_a = cli.main(["--cache-dir", str(cdir_h2), "wake", "--daemon", "--config-dir", str(cfg_a)])
+                self.assertEqual(rc_a, 0)
+            finally:
+                cli.subprocess.Popen = orig_popen  # type: ignore[assignment]
+
+            # Parent activated scope_a immediately AND passed activate=False to child daemon!
+            self.assertEqual(model.load_active_scope_id(cdir_h2), scope_a)
+            self.assertEqual(len(captured_payloads), 1)
+            self.assertFalse(captured_payloads[0]["activate"])
+
+            # Now B activates before delayed A daemon starts; delayed A daemon MUST exit cleanly without stealing B!
+            model.set_active_scope(cdir_h2, scope_b, activate=True)
+            self.assertEqual(model.load_active_scope_id(cdir_h2), scope_b)
+            rc_late_a = syncd.run_syncd(
+                url="http://127.0.0.1:1/a/mcp",
+                token="tok-h2-a",
+                cache_dir=cdir_h2,
+                once=True,
+                activate=captured_payloads[0]["activate"],
+            )
+            self.assertEqual(rc_late_a, 0)
+            self.assertEqual(model.load_active_scope_id(cdir_h2), scope_b)
+
+            # --- 2. H4-derived: Process-group TERM -> delayed KILL cleans SIGTERM-ignoring grandchildren ---
+            self.assertLess(len(cli._TRAMPOLINE_SCRIPT.encode("utf-8")), 8192)
+            syn = subprocess.run(["/bin/sh", "-n"], input=cli._TRAMPOLINE_SCRIPT, text=True, capture_output=True, timeout=5)
+            self.assertEqual(syn.returncode, 0, syn.stderr)
+
+            cdir_h4 = base / "cache-h4-r4"
+            cdir_h4.mkdir(mode=0o700)
+            tramp_h4 = cdir_h4 / "bin" / "vagaa-hud-line"
+            tramp_h4.parent.mkdir(parents=True, mode=0o700)
+            tramp_h4.write_text(cli._TRAMPOLINE_SCRIPT, encoding="utf-8")
+            os.chmod(tramp_h4, 0o700)
+
+            for label, script_path in (
+                ("normal", str(PLUGIN_ROOT / "scripts" / "vagaa-hud-line")),
+                ("degraded_trampoline", str(tramp_h4)),
+            ):
+                gpid_file = base / f"grandchild-{label}.pid"
+                # Spawn a nested grandchild that traps SIGTERM and sleeps 30s; write its PID to gpid_file
+                wrap_cmd = (
+                    f"sh -c 'trap \"\" TERM; echo $$ > {shlex.quote(str(gpid_file))}; sleep 30' & wait"
+                )
+                env_h4 = {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "HOME": tmp,
+                    "VAGAA_HUD_CACHE_DIR": str(cdir_h4),
+                    "VAGAA_HUD_WRAP_CMD": wrap_cmd,
+                    "VAGAA_HUD_WRAP_TIMEOUT_S": "1",
+                }
+                t0 = time.monotonic()
+                res_h4 = subprocess.run(
+                    ["/bin/sh", script_path],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    env=env_h4,
+                    timeout=8,
+                )
+                dt = time.monotonic() - t0
+                self.assertEqual(res_h4.returncode, 0, f"{label}: {res_h4.stderr}")
+                self.assertLess(dt, 5.5, f"{label} took too long: {dt:.2f}s")
+                self.assertTrue(gpid_file.is_file(), f"{label}: grandchild never started")
+                gpid = int(gpid_file.read_text(encoding="utf-8").strip())
+                # Grandchild trapping SIGTERM MUST be dead via delayed SIGKILL on process group!
+                time.sleep(0.15)
+                alive = True
+                try:
+                    os.kill(gpid, 0)
+                except ProcessLookupError:
+                    alive = False
+                except PermissionError:
+                    alive = True
+                if alive:
+                    try:
+                        os.kill(gpid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                self.assertFalse(alive, f"{label}: SIGTERM-ignoring grandchild pid={gpid} leaked!")
+
+            # Fast command leaving a SIGTERM-ignoring orphan grandchild MUST return output AND kill orphan!
+            opid_file = base / "orphan.pid"
+            orphan_cmd = (
+                f"echo fast-orphan-ok; (trap '' TERM; echo $$ > {shlex.quote(str(opid_file))}; sleep 30) &"
+            )
+            res_orp = subprocess.run(
+                ["/bin/sh", str(PLUGIN_ROOT / "scripts" / "vagaa-hud-line")],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env={
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "HOME": tmp,
+                    "VAGAA_HUD_CACHE_DIR": str(cdir_h4),
+                    "VAGAA_HUD_WRAP_CMD": orphan_cmd,
+                    "VAGAA_HUD_WRAP_TIMEOUT_S": "2",
+                },
+                timeout=8,
+            )
+            self.assertEqual(res_orp.returncode, 0, res_orp.stderr)
+            self.assertIn("fast-orphan-ok", res_orp.stdout)
+            if opid_file.is_file() and opid_file.read_text(encoding="utf-8").strip().isdigit():
+                opid = int(opid_file.read_text(encoding="utf-8").strip())
+                time.sleep(0.15)
+                o_alive = True
+                try:
+                    os.kill(opid, 0)
+                except ProcessLookupError:
+                    o_alive = False
+                except PermissionError:
+                    o_alive = True
+                if o_alive:
+                    try:
+                        os.kill(opid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                self.assertFalse(o_alive, f"SIGTERM-ignoring orphan pid={opid} leaked!")
+
+            # --- 3. M1 & M11: Real HTTP MCP client JSON-RPC id matching, target-bound not_found & director_status job_id ---
+            class StrictMcpHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    return
+
+                def do_POST(self):
+                    n = int(self.headers.get("Content-Length") or "0")
+                    req = json.loads(self.rfile.read(n).decode("utf-8"))
+                    m = req.get("method")
+                    rid = req.get("id")
+                    if m == "initialize":
+                        body = json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-06-18"}}).encode()
+                        self.send_response(200)
+                        self.send_header("Mcp-Session-Id", "sess-m1-r4")
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if m == "notifications/initialized":
+                        self.send_response(202)
+                        self.end_headers()
+                        return
+                    tname = req["params"]["name"]
+                    targs = req["params"]["arguments"]
+                    jid = targs.get("job_id") or targs.get("run_id") or ""
+
+                    if tname == "jobs_list":
+                        doc = {"jsonrpc": "2.0", "id": rid, "result": {"structuredContent": {"jobs": [{"job_id": "image-ok-1", "status": "completed", "progress": 1.0}]}}}
+                        body = json.dumps(doc).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+
+                    if jid == "image-wrong-rpc-id":
+                        # Mismatched JSON-RPC response id (rid + 999) with job_not_found -> MUST be rejected as transient!
+                        doc = {"jsonrpc": "2.0", "id": rid + 999, "result": {"isError": True, "structuredContent": {"error_code": "job_not_found", "job_id": jid}}}
+                    elif jid == "image-wrong-sse-id":
+                        # SSE stream with ONLY mismatched id -> MUST return None/transient!
+                        sse = f"event: message\ndata: {json.dumps({'jsonrpc': '2.0', 'id': rid + 888, 'result': {'isError': True, 'structuredContent': {'error_code': 'job_not_found', 'job_id': jid}}})}\n\n".encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Content-Length", str(len(sse)))
+                        self.end_headers()
+                        self.wfile.write(sse)
+                        return
+                    elif jid == "image-generic-nf":
+                        # Generic `not_found` even with job_id -> MUST NOT drop immediately!
+                        doc = {"jsonrpc": "2.0", "id": rid, "result": {"isError": True, "structuredContent": {"error_code": "not_found", "job_id": jid}}}
+                    elif jid == "image-unattributed-nf":
+                        # Task-specific code WITHOUT target attribution -> MUST NOT drop immediately!
+                        doc = {"jsonrpc": "2.0", "id": rid, "result": {"isError": True, "structuredContent": {"error_code": "job_not_found"}}}
+                    elif jid == "image-mismatch-target-nf":
+                        # Task-specific code referencing a DIFFERENT job_id -> MUST NOT drop immediately!
+                        doc = {"jsonrpc": "2.0", "id": rid, "result": {"isError": True, "structuredContent": {"error_code": "job_not_found", "job_id": "image-other-777"}}}
+                    elif jid == "chain-exact-gone":
+                        # Exact target-bound chain_not_found -> MUST drop immediately!
+                        doc = {"jsonrpc": "2.0", "id": rid, "result": {"isError": True, "structuredContent": {"error_code": "chain_not_found", "chain_id": jid}}}
+                    elif tname == "director_status" and jid == "director-r4-ok":
+                        # M11: director_status(run_id=...) returns `job_id`!
+                        doc = {"jsonrpc": "2.0", "id": rid, "result": {"structuredContent": {"job_id": jid, "status": "completed", "progress": 1.0}}}
+                    else:
+                        doc = {"jsonrpc": "2.0", "id": rid, "result": {"structuredContent": {}}}
+
+                    body = json.dumps(doc).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), StrictMcpHandler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                mcp_url = f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+                client = syncd.StreamableMcpClient(mcp_url, "tok-m1-r4")
+                cdir_m1r4 = base / "cache-m1-r4"
+                sc_m1r4 = "scopem1r4000"
+                model.set_active_scope_id(sc_m1r4, cache_dir=cdir_m1r4)
+                sdir_m1r4 = model.scope_dir(cdir_m1r4, sc_m1r4, create=True)
+
+                # Direct call_tool verification on all 5 reject cases + 1 drop case
+                for keep_id in (
+                    "image-wrong-rpc-id",
+                    "image-wrong-sse-id",
+                    "image-generic-nf",
+                    "image-unattributed-nf",
+                    "image-mismatch-target-nf",
+                ):
+                    self.assertIsNone(client.call_tool("image_status", {"job_id": keep_id}))
+                    self.assertEqual(client.last_tool_error, "transient", keep_id)
+                    self.assertEqual(client.last_tool_error_target, "", keep_id)
+
+                self.assertIsNone(client.call_tool("workflow_status", {"job_id": "chain-exact-gone"}))
+                self.assertEqual(client.last_tool_error, "not_found")
+                self.assertEqual(client.last_tool_error_target, "chain-exact-gone")
+
+                # Poll verification: retain generic/unattributed/wrong-id, drop exact chain_not_found, resolve director job_id!
+                for tid, tname_ev in (
+                    ("image-wrong-rpc-id", "mcp__media__image_submit"),
+                    ("image-generic-nf", "mcp__media__image_submit"),
+                    ("chain-exact-gone", "mcp__media__workflow_submit"),
+                    ("director-r4-ok", "mcp__media__director_start"),
+                ):
+                    syncd.ingest_tool_event(
+                        {"tool_name": tname_ev, "tool_response": {"job_id": tid, "status": "running", "progress": 0.3}},
+                        cache_dir=cdir_m1r4,
+                        scope=sc_m1r4,
+                    )
+
+                ok_p, snap_p, _ = syncd.poll_once(client, cache_dir=cdir_m1r4, scope=sc_m1r4)
+                self.assertTrue(ok_p)
+                assert snap_p is not None
+                tracked_p = model.load_tracked_active(sdir_m1r4)
+                self.assertIn("image-wrong-rpc-id", tracked_p)
+                self.assertIn("image-generic-nf", tracked_p)
+                self.assertNotIn("chain-exact-gone", tracked_p)
+                self.assertNotIn("director-r4-ok", tracked_p)
+                dir_items = [it for it in snap_p["items"] if it.get("id") == "director-r4-ok"]
+                self.assertEqual(len(dir_items), 1)
+                self.assertEqual(dir_items[0]["status"], "completed")
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

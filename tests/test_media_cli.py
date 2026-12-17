@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_ROOT = ROOT / "plugins" / "vagaa-media"
 sys.path.insert(0, str(PLUGIN_ROOT))
 
-from hud import creds, media_cli, model  # noqa: E402
+from hud import creds, media_cli, model, syncd  # noqa: E402
 
 
 def _make_png(width: int, height: int, rgb_fill: tuple[int, int, int]) -> bytes:
@@ -776,6 +776,7 @@ class MediaCliTests(unittest.TestCase):
                         "x_priv": self.headers.get("X-Private"),
                         "x_media_note": self.headers.get("X-Media-Note"),
                         "x_media_tags": self.headers.get("X-Media-Tags"),
+                        "x_tags": self.headers.get("X-Tags"),
                         "sha": sha,
                     }
                 )
@@ -869,7 +870,8 @@ class MediaCliTests(unittest.TestCase):
                 self.assertEqual(rec["x_media_priv"], "true")
                 self.assertEqual(rec["x_priv"], "true")
                 self.assertEqual(unquote(rec["x_media_note"]), "海报原图")
-                self.assertEqual(unquote(rec["x_media_tags"]), "poster,v2")
+                self.assertEqual(rec["x_media_tags"], "poster,v2")
+                self.assertEqual(rec["x_tags"], "poster,v2")
 
                 # HUD received zero-secret upload receipt and bumped wake.seq
                 scope = model.compute_scope_id(gw_url, secret)
@@ -1398,6 +1400,272 @@ class MediaCliTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_r4_h1_m11_m10_and_upload_tags_regressions(self):
+        """R4 comprehensive regressions:
+        - H1: stdin explicit null/empty/whitespace/non-str URL fails closed (never falls back to local gateway);
+          endpoint.json explicit generation=null/empty/invalid fails closed; legacy compat without generation
+          ONLY accepts `token` and unversioned `cfg-<dir_hash>`.
+        - M11: director_status accepts `job_id` / `run_id` / `id` (shared validator with syncd), still rejects
+          conflicting identity fields, and works under restricted director-only token scopes.
+        - M10: JPEG rejects duplicate SOF and incomplete SOS component coverage across multi-component frames.
+        - Tags: `--tags "a,b"` sends literal `a,b` in X-Tags / X-Media-Tags (comma never percent-encoded).
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg_dir = base / "cfg-h1-r4"
+            r1 = creds.save_credentials_to_keychain(
+                "https://gw-local.example.com/mcp",
+                "tok-local-r4",
+                config_dir=cfg_dir,
+                use_keychain=False,
+            )
+            gen1 = r1["generation"]
+
+            # --- 1. H1: stdin JSON explicit null/empty/whitespace/non-str URL MUST raise CredentialError ---
+            for bad_stdin in (
+                json.dumps({"url": None, "token": "tok-stdin-null"}),
+                json.dumps({"url": "", "token": "tok-stdin-empty"}),
+                json.dumps({"url": "   \t ", "token": "tok-stdin-ws"}),
+                json.dumps({"url": 12345, "token": "tok-stdin-int"}),
+                json.dumps({"media_mcp_url": None, "token": "tok-stdin-mnull"}),
+                json.dumps({"MEDIA_MCP_URL": "  ", "token": "tok-stdin-Mws"}),
+            ):
+                with self.assertRaises(creds.CredentialError, msg=f"explicit empty/null url must fail: {bad_stdin}"):
+                    creds.resolve_credentials(
+                        credentials_stdin=True,
+                        stdin_stream=io.StringIO(bad_stdin),
+                        config_dir=cfg_dir,
+                        allow_keychain=False,
+                        allow_host_settings=False,
+                    )
+
+            # Missing URL key in stdin JSON (token-only) STILL resolves configured local URL cleanly
+            self.assertEqual(
+                creds.resolve_credentials(
+                    credentials_stdin=True,
+                    stdin_stream=io.StringIO(json.dumps({"token": "tok-only-stdin"})),
+                    config_dir=cfg_dir,
+                    allow_keychain=False,
+                    allow_host_settings=False,
+                ),
+                ("https://gw-local.example.com/mcp", "tok-only-stdin", "stdin"),
+            )
+
+            # --- 2. H1: endpoint.json generation=null & legacy compat restrictions ---
+            ep_path = cfg_dir / "endpoint.json"
+            kc_backend = "macos-keychain" if sys.platform == "darwin" else "linux-secret-tool"
+            legacy_acct = creds.keychain_account_for_dir(cfg_dir)
+            bad_ep_docs = [
+                # Explicit generation: null MUST fail closed (never enter legacy compat!)
+                {"schema_version": 2, "url": "https://gw-local.example.com/mcp", "token_backend": "file-0600", "generation": None, "token_file": f"token.{gen1}"},
+                {"schema_version": 2, "url": "https://gw-local.example.com/mcp", "token_backend": "file-0600", "generation": None, "token_file": "token"},
+                {"schema_version": 2, "url": "https://gw-local.example.com/mcp", "token_backend": kc_backend, "generation": None, "keychain_service": creds.KEYCHAIN_SERVICE, "keychain_account": f"{legacy_acct}-{gen1}"},
+                {"schema_version": 2, "url": "https://gw-local.example.com/mcp", "token_backend": kc_backend, "generation": None, "keychain_service": creds.KEYCHAIN_SERVICE, "keychain_account": legacy_acct},
+                # Missing generation key (legacy compat) MUST reject generational token.<hex>, null token_file, and generational keychain account!
+                {"schema_version": 2, "url": "https://gw-local.example.com/mcp", "token_backend": "file-0600", "token_file": f"token.{gen1}"},
+                {"schema_version": 2, "url": "https://gw-local.example.com/mcp", "token_backend": "file-0600", "token_file": None},
+                {"schema_version": 2, "url": "https://gw-local.example.com/mcp", "token_backend": "file-0600", "token_file": ""},
+                {"schema_version": 2, "url": "https://gw-local.example.com/mcp", "token_backend": kc_backend, "keychain_service": creds.KEYCHAIN_SERVICE, "keychain_account": f"{legacy_acct}-{gen1}"},
+                {"schema_version": 2, "url": "https://gw-local.example.com/mcp", "token_backend": kc_backend, "keychain_service": creds.KEYCHAIN_SERVICE, "keychain_account": "cfg-000000000000"},
+                # Explicit null url field alongside valid alias MUST fail closed
+                {"schema_version": 2, "url": None, "media_mcp_url": "https://gw-local.example.com/mcp", "token_backend": "file-0600", "token_file": "token"},
+            ]
+            for bad_doc in bad_ep_docs:
+                model.atomic_write_text(ep_path, json.dumps(bad_doc) + "\n", mode=0o600)
+                cfg_res = creds.load_endpoint_config(cfg_dir)
+                self.assertIsNotNone(cfg_res)
+                self.assertFalse(cfg_res["valid"], f"should fail closed: {bad_doc}")
+                self.assertEqual(
+                    creds.resolve_credentials(config_dir=cfg_dir, allow_keychain=True, allow_host_settings=False),
+                    ("", "", "none"),
+                )
+
+            # Legacy schema v2 without generation key STILL accepts unversioned `cfg-<dir_hash>` and `token`
+            model.atomic_write_text(
+                ep_path,
+                json.dumps({
+                    "schema_version": 2,
+                    "url": "https://gw-local.example.com/mcp",
+                    "token_backend": kc_backend,
+                    "keychain_service": creds.KEYCHAIN_SERVICE,
+                    "keychain_account": legacy_acct,
+                }) + "\n",
+                mode=0o600,
+            )
+            kc_ok = creds.load_endpoint_config(cfg_dir)
+            self.assertIsNotNone(kc_ok)
+            self.assertTrue(kc_ok["valid"], kc_ok)
+            self.assertEqual(kc_ok["keychain_account"], legacy_acct)
+
+            # --- 3. M11: director_status accepts job_id / run_id / id, rejects conflicts, works under restricted scopes ---
+            self.assertTrue(media_cli._doc_matches_job_id({"job_id": "wf-dir-1"}, "wf-dir-1", tool_name="director_status"))
+            self.assertTrue(media_cli._doc_matches_job_id({"run_id": "wf-dir-1"}, "wf-dir-1", tool_name="director_status"))
+            self.assertTrue(media_cli._doc_matches_job_id({"id": "wf-dir-1"}, "wf-dir-1", tool_name="director_status"))
+            self.assertTrue(media_cli._doc_matches_job_id({"job_id": "wf-dir-1", "run_id": "wf-dir-1"}, "wf-dir-1", tool_name="director_status"))
+            self.assertFalse(media_cli._doc_matches_job_id({"job_id": "wf-dir-1", "run_id": "wf-other-2"}, "wf-dir-1", tool_name="director_status"))
+            self.assertFalse(media_cli._doc_matches_job_id({"job_id": "wf-other-2"}, "wf-dir-1", tool_name="director_status"))
+            # syncd & media_cli share exact same validation helper
+            self.assertTrue(syncd.status_doc_matches_target({"job_id": "director-9"}, "director-9", tool_name="director_status"))
+            self.assertFalse(syncd.status_doc_matches_target({"job_id": "director-9", "run_id": "director-0"}, "director-9", tool_name="director_status"))
+
+            dir_png = _make_png(8, 8, (10, 200, 30))
+            dir_sha = hashlib.sha256(dir_png).hexdigest()
+            captured_tags: list[dict[str, str | None]] = []
+
+            class DirectorAndTagsHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    return
+
+                def do_POST(self):
+                    n = int(self.headers.get("Content-Length") or "0")
+                    raw_body = self.rfile.read(n)
+                    if self.path.startswith("/v1/assets/upload"):
+                        captured_tags.append({
+                            "x_tags": self.headers.get("X-Tags"),
+                            "x_media_tags": self.headers.get("X-Media-Tags"),
+                        })
+                        resp = json.dumps({
+                            "asset_id": "as-tags0001",
+                            "mime": "image/png",
+                            "width": 8,
+                            "height": 8,
+                            "size_bytes": len(raw_body),
+                            "sha256": hashlib.sha256(raw_body).hexdigest(),
+                        }).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(resp)))
+                        self.end_headers()
+                        self.wfile.write(resp)
+                        return
+
+                    req = json.loads(raw_body.decode("utf-8"))
+                    m = req.get("method")
+                    if m == "initialize":
+                        body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2025-06-18"}}).encode()
+                        self.send_response(200)
+                        self.send_header("Mcp-Session-Id", "sess-dir-r4")
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if m == "notifications/initialized":
+                        self.send_response(202)
+                        self.end_headers()
+                        return
+                    tname = req["params"]["name"]
+                    targs = req["params"]["arguments"]
+                    # Simulate restricted director-only token: workflow_status & jobs_list are FORBIDDEN!
+                    if tname in ("workflow_status", "jobs_list"):
+                        body = json.dumps({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {"isError": True, "content": [{"type": "text", "text": "forbidden: scope workflow.raw required"}]},
+                        }).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if tname == "director_status" and targs.get("run_id") == "wf-dir-only-1":
+                        # Real media-mcp contract: director_status(run_id=...) returns `job_id`!
+                        sc = {"job_id": "wf-dir-only-1", "status": "completed", "final_asset_id": "as-dirfinal01"}
+                    else:
+                        sc = {}
+                    body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"structuredContent": sc}}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_GET(self):
+                    if self.path == "/assets/as-dirfinal01":
+                        self.send_response(200)
+                        self.send_header("Content-Type", "image/png")
+                        self.send_header("Content-Length", str(len(dir_png)))
+                        self.send_header("X-Media-SHA256", dir_sha)
+                        self.end_headers()
+                        self.wfile.write(dir_png)
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), DirectorAndTagsHandler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                gw_url = f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+                cfg_dir_tok = base / "cfg-dir-tok"
+                creds.save_credentials_to_keychain(gw_url, "tok-dir-scope", config_dir=cfg_dir_tok, use_keychain=False)
+
+                out_png = base / "fetched-dir.png"
+                rc_f, res_f = media_cli.fetch_asset("wf-dir-only-1", out_path=out_png, config_dir=cfg_dir_tok)
+                self.assertEqual(rc_f, 0, res_f)
+                self.assertEqual(res_f["asset_id"], "as-dirfinal01")
+                self.assertEqual(out_png.read_bytes(), dir_png)
+
+                # --- 4. Multi-tag upload `--tags "a,b"` & `" e2e-probe , overnight "` preserve literal comma ---
+                up_png = base / "tag-test.png"
+                up_png.write_bytes(dir_png)
+                rc_u1, res_u1 = media_cli.upload_file(up_png, tags="a,b", config_dir=cfg_dir_tok, notify_hud=False)
+                self.assertEqual(rc_u1, 0, res_u1)
+                rc_u2, res_u2 = media_cli.upload_file(up_png, tags=" e2e-probe , overnight ", config_dir=cfg_dir_tok, notify_hud=False)
+                self.assertEqual(rc_u2, 0, res_u2)
+                self.assertEqual(captured_tags[0], {"x_tags": "a,b", "x_media_tags": "a,b"})
+                self.assertEqual(captured_tags[1], {"x_tags": "e2e-probe,overnight", "x_media_tags": "e2e-probe,overnight"})
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # --- 5. M10 Low: JPEG rejects duplicate SOF and partial SOS component coverage ---
+            sof_3comp = (
+                b"\xff\xc0"
+                + struct.pack(">HBHHB", 17, 8, 16, 16, 3)
+                + b"\x01\x11\x00\x02\x11\x01\x03\x11\x01"
+            )
+            sos_c1 = b"\xff\xda" + struct.pack(">H", 8) + b"\x01\x01\x00\x00\x3f\x00" + b"\x11\x22"
+            sos_c2 = b"\xff\xda" + struct.pack(">H", 8) + b"\x01\x02\x00\x00\x3f\x00" + b"\x33\x44"
+            sos_c3 = b"\xff\xda" + struct.pack(">H", 8) + b"\x01\x03\x00\x00\x3f\x00" + b"\x55\x66"
+            sos_all3 = b"\xff\xda" + struct.pack(">H", 12) + b"\x03\x01\x00\x02\x11\x03\x11\x00\x3f\x00" + b"\xaa\xbb"
+
+            # Partial scan (only comp 1 of 3) -> MUST fail
+            p_partial1 = base / "partial-1of3.jpg"
+            p_partial1.write_bytes(b"\xff\xd8" + sof_3comp + sos_c1 + b"\xff\xd9")
+            r_p1 = media_cli.inspect_media_file(p_partial1)
+            self.assertFalse(r_p1["ok"], r_p1)
+            self.assertEqual(r_p1["error_code"], "corrupted_jpeg")
+
+            # Partial scan (comps 1 & 2 of 3, missing 3) -> MUST fail
+            p_partial2 = base / "partial-2of3.jpg"
+            p_partial2.write_bytes(b"\xff\xd8" + sof_3comp + sos_c1 + sos_c2 + b"\xff\xd9")
+            r_p2 = media_cli.inspect_media_file(p_partial2)
+            self.assertFalse(r_p2["ok"], r_p2)
+            self.assertEqual(r_p2["error_code"], "corrupted_jpeg")
+
+            # Duplicate SOF -> MUST fail
+            p_dupsof = base / "dup-sof.jpg"
+            p_dupsof.write_bytes(b"\xff\xd8" + sof_3comp + sof_3comp + sos_all3 + b"\xff\xd9")
+            r_ds = media_cli.inspect_media_file(p_dupsof)
+            self.assertFalse(r_ds["ok"], r_ds)
+            self.assertEqual(r_ds["error_code"], "corrupted_jpeg")
+
+            # Multi-scan covering ALL 3 components -> MUST pass
+            p_multi_ok = base / "multi-3of3.jpg"
+            p_multi_ok.write_bytes(b"\xff\xd8" + sof_3comp + sos_c1 + sos_c2 + sos_c3 + b"\xff\xd9")
+            r_mok = media_cli.inspect_media_file(p_multi_ok)
+            self.assertTrue(r_mok["ok"], r_mok)
+            self.assertEqual((r_mok["width"], r_mok["height"]), (16, 16))
+
+            # Single interleaved scan covering ALL 3 components -> MUST pass
+            p_inter_ok = base / "interleaved-3of3.jpg"
+            p_inter_ok.write_bytes(b"\xff\xd8" + sof_3comp + sos_all3 + b"\xff\xd9")
+            r_iok = media_cli.inspect_media_file(p_inter_ok)
+            self.assertTrue(r_iok["ok"], r_iok)
+            self.assertEqual((r_iok["width"], r_iok["height"]), (16, 16))
 
 
 if __name__ == "__main__":

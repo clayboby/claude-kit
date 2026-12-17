@@ -280,21 +280,36 @@ url = sys.stdin.readline().rstrip("\n")
 tok = sys.stdin.readline().rstrip("\n")
 if not url or not tok:
     sys.exit(0)
-payload = json.dumps({"url": url, "token": tok, "activate": True, "parent_pid": parent_pid}).encode("utf-8")
-runner = "import sys; sys.path.insert(0, sys.argv[1]); from hud import syncd; raise SystemExit(syncd.main_from_stdin())"
-proc = subprocess.Popen(
-    [sys.executable, "-I", "-B", "-c", runner, plugin_root],
-    stdin=subprocess.PIPE,
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-    start_new_session=True,
-    close_fds=True,
-)
-try:
-    proc.stdin.write(payload)
-    proc.stdin.close()
-except OSError:
-    pass
+sys.path.insert(0, plugin_root)
+from hud import model, syncd
+cdir = model.ensure_secure_dir(model.default_cache_dir())
+scope = model.compute_scope_id(url, tok)
+if not scope:
+    sys.exit(0)
+model.set_active_scope(cdir, scope, activate=True)
+if syncd.syncd_is_running(cdir, scope):
+    syncd.bump_wake_seq(cdir, scope)
+    sys.exit(0)
+sdir = model.scope_dir(cdir, scope, create=True)
+with model.publish_lock(sdir):
+    if syncd.syncd_is_running(cdir, scope):
+        syncd.bump_wake_seq_locked(sdir)
+        sys.exit(0)
+    payload = json.dumps({"url": url, "token": tok, "cache_dir": str(cdir), "activate": False, "parent_pid": parent_pid}).encode("utf-8")
+    runner = "import sys; sys.path.insert(0, sys.argv[1]); from hud import syncd; raise SystemExit(syncd.main_from_stdin())"
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-B", "-c", runner, plugin_root],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    try:
+        proc.stdin.write(payload)
+        proc.stdin.close()
+    except OSError:
+        pass
 ' "$PLUGIN_ROOT" "${PPID:-}" 2>/dev/null || true
           ;;
       esac

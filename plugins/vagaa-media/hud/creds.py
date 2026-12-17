@@ -415,20 +415,25 @@ def load_endpoint_config(config_dir: Path | None = None) -> dict[str, Any] | Non
     if not isinstance(doc, dict):
         return {"valid": False, "schema_version": 0, "error": "endpoint.json root must be a JSON object"}
 
-    clean_url = ""
-    for key in ("url", "media_mcp_url", "MEDIA_MCP_URL"):
-        cand = doc.get(key)
-        if isinstance(cand, str) and cand.strip():
-            try:
-                clean_url = validate_gateway_url(cand)
-                break
-            except CredentialError:
-                pass
-
     sv = doc.get("schema_version")
     is_v2_plus = (isinstance(sv, int) and not isinstance(sv, bool) and sv >= 2) or ("token_backend" in doc)
+    err_sv = sv if isinstance(sv, int) and not isinstance(sv, bool) else (2 if is_v2_plus else 0)
+
+    clean_url = ""
+    for key in ("url", "media_mcp_url", "MEDIA_MCP_URL"):
+        if key not in doc:
+            continue
+        try:
+            validated = validate_gateway_url(doc[key])
+        except CredentialError:
+            return {"valid": False, "schema_version": err_sv, "error": f"Invalid gateway URL in field {key!r}"}
+        if clean_url and not _urls_same_gateway(clean_url, validated):
+            return {"valid": False, "schema_version": err_sv, "error": "Conflicting gateway URLs in endpoint.json"}
+        if not clean_url:
+            clean_url = validated
+
     if not clean_url:
-        return {"valid": False, "schema_version": sv if isinstance(sv, int) else 0, "error": "Missing or invalid gateway URL"}
+        return {"valid": False, "schema_version": err_sv, "error": "Missing or invalid gateway URL"}
 
     if is_v2_plus:
         raw_backend = doc.get("token_backend")
@@ -441,9 +446,9 @@ def load_endpoint_config(config_dir: Path | None = None) -> dict[str, Any] | Non
                 "error": f"Unsupported or invalid token_backend: {raw_backend!r}",
             }
 
-        has_gen_field = "generation" in doc and doc.get("generation") is not None
-        raw_gen = doc.get("generation")
-        if has_gen_field:
+        # H1: Strictly distinguish absent `generation` key (legacy v2 compat) from explicit null/empty/invalid!
+        if "generation" in doc:
+            raw_gen = doc.get("generation")
             if not isinstance(raw_gen, str) or not _SAFE_GEN_RE.match(raw_gen):
                 return {
                     "valid": False,
@@ -457,6 +462,7 @@ def load_endpoint_config(config_dir: Path | None = None) -> dict[str, Any] | Non
             gen = ""
 
         if raw_backend == "file-0600":
+            has_tf = "token_file" in doc
             raw_tf = doc.get("token_file")
             if gen:
                 expected_tf = f"token.{gen}"
@@ -469,17 +475,17 @@ def load_endpoint_config(config_dir: Path | None = None) -> dict[str, Any] | Non
                         "error": f"token_file {raw_tf!r} does not match generation {gen!r}",
                     }
                 token_file = raw_tf
-            elif raw_tf is None:
+            elif not has_tf:
                 token_file = "token"
-            elif isinstance(raw_tf, str) and _SAFE_TOKEN_FILE_RE.match(raw_tf):
-                token_file = raw_tf
+            elif isinstance(raw_tf, str) and raw_tf == "token":
+                token_file = "token"
             else:
                 return {
                     "valid": False,
                     "schema_version": sv if isinstance(sv, int) else 2,
                     "url": clean_url,
                     "token_backend": raw_backend,
-                    "error": f"Invalid token_file in endpoint.json: {raw_tf!r}",
+                    "error": f"Legacy endpoint.json without generation only accepts token_file='token', got {raw_tf!r}",
                 }
             return {
                 "valid": True,
@@ -518,6 +524,16 @@ def load_endpoint_config(config_dir: Path | None = None) -> dict[str, Any] | Non
                     "token_backend": raw_backend,
                     "error": f"keychain_account {raw_acct!r} does not match generation {gen!r}",
                 }
+        else:
+            expected_legacy_acct = keychain_account_for_dir(cdir)
+            if raw_acct != expected_legacy_acct:
+                return {
+                    "valid": False,
+                    "schema_version": sv if isinstance(sv, int) else 2,
+                    "url": clean_url,
+                    "token_backend": raw_backend,
+                    "error": f"Legacy endpoint.json without generation only accepts keychain_account {expected_legacy_acct!r}, got {raw_acct!r}",
+                }
         return {
             "valid": True,
             "schema_version": sv if isinstance(sv, int) else 2,
@@ -530,15 +546,30 @@ def load_endpoint_config(config_dir: Path | None = None) -> dict[str, Any] | Non
         }
 
     # Legacy schema v1 (no token_backend field)
+    if "generation" in doc:
+        return {
+            "valid": False,
+            "schema_version": 1,
+            "url": clean_url,
+            "error": "Unexpected generation field in legacy schema v1 endpoint.json",
+        }
     raw_svc = doc.get("keychain_service")
     service = raw_svc if isinstance(raw_svc, str) and _SAFE_KC_LABEL_RE.match(raw_svc) else KEYCHAIN_SERVICE
     raw_acct = doc.get("keychain_account")
-    if isinstance(raw_acct, str) and _SAFE_KC_LABEL_RE.match(raw_acct):
+    expected_v1_acct = keychain_account_for_dir(cdir)
+    if "keychain_account" in doc:
+        if not isinstance(raw_acct, str) or raw_acct not in (expected_v1_acct, KEYCHAIN_ACCOUNT):
+            return {
+                "valid": False,
+                "schema_version": 1,
+                "url": clean_url,
+                "error": f"Invalid legacy schema v1 keychain_account: {raw_acct!r}",
+            }
         account = raw_acct
     elif sv == 1 and cdir.expanduser().resolve() == default_config_dir().expanduser().resolve():
         account = KEYCHAIN_ACCOUNT
     else:
-        account = keychain_account_for_dir(cdir)
+        account = expected_v1_acct
 
     return {
         "valid": True,
@@ -810,16 +841,14 @@ def _parse_stdin_credentials(stream: TextIO) -> tuple[str, str]:
             return ("", "")
         if not isinstance(doc, dict):
             return ("", "")
-        # H1: If stdin JSON explicitly provides ANY URL field that fails validation (or conflicts),
-        # fail closed immediately — NEVER blank it and fall back to local endpoint.json!
+        # H1: Strictly distinguish missing URL key from explicit null/empty/whitespace/non-str!
+        # Whenever ANY URL key is present in stdin JSON, validate it unconditionally (fail closed,
+        # NEVER skip validation and fall back to local endpoint.json!).
         clean_url = ""
         for uk in ("url", "media_mcp_url", "MEDIA_MCP_URL"):
-            if uk not in doc or doc[uk] is None:
+            if uk not in doc:
                 continue
-            cand = doc[uk]
-            if isinstance(cand, str) and not cand.strip():
-                continue
-            validated = validate_gateway_url(cand)
+            validated = validate_gateway_url(doc[uk])
             if clean_url and not _urls_same_gateway(clean_url, validated):
                 raise CredentialError("Conflicting gateway URLs provided in --credentials-stdin")
             if not clean_url:

@@ -31,7 +31,7 @@ _TRAMPOLINE_MAGIC = "# VAGAA_HUD_TRAMPOLINE_V2"
 _LEGACY_TRAMPOLINE_MAGIC = "# Versionless stable trampoline for vagaa-media HUD"
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
-_TRAMPOLINE_SCRIPT = """#!/bin/sh
+_TRAMPOLINE_SCRIPT = r"""#!/bin/sh
 # VAGAA_HUD_TRAMPOLINE_V2
 # Versionless stable trampoline for vagaa-media HUD (auto-updated on SessionStart).
 set -eu
@@ -90,26 +90,9 @@ _run_wrap_bounded() {
     fi
   fi
 
-  (
-    _fpid=""
-    _cpid=""
-    _kill_children() {
-      _sig="$1"
-      if [ -n "$_cpid" ]; then
-        if command -v pkill >/dev/null 2>&1; then
-          pkill "-$_sig" -P "$_cpid" 2>/dev/null || true
-        fi
-        kill "-$_sig" "$_cpid" 2>/dev/null || true
-      fi
-      if [ -n "$_fpid" ]; then
-        if command -v pkill >/dev/null 2>&1; then
-          pkill "-$_sig" -P "$_fpid" 2>/dev/null || true
-        fi
-        kill "-$_sig" "$_fpid" 2>/dev/null || true
-      fi
-    }
-    trap '_kill_children TERM; _kill_children KILL; [ -n "$_cpid" ] && wait "$_cpid" 2>/dev/null || true; [ -n "$_fpid" ] && wait "$_fpid" 2>/dev/null || true; exit 0' TERM INT
-
+  _sup_sh='
+    _wcmd="$1"; _wtmp="$2"; _wfifo="$3"; _has_stdin="$4"; _wdir="$5"
+    _fpid=""; _cpid=""
     if [ "$_has_stdin" = "1" ]; then
       (
         exec 0<&3 3<&-
@@ -120,7 +103,7 @@ _run_wrap_bounded() {
         fi
       ) >/dev/null 2>&1 &
       _fpid=$!
-      printf '%s\n' "$_fpid" >"$_wdir/fpid" 2>/dev/null || true
+      printf "%s\n" "$_fpid" >"$_wdir/fpid" 2>/dev/null || true
       (
         exec 3<&-
         ulimit -f 16 2>/dev/null || true
@@ -128,7 +111,7 @@ _run_wrap_bounded() {
         VAGAA_HUD_WRAP_DEPTH=1 exec sh -c "$_wcmd" <"$_wfifo" >"$_wtmp" 2>/dev/null
       ) >/dev/null 2>&1 &
       _cpid=$!
-      printf '%s\n' "$_cpid" >"$_wdir/cpid" 2>/dev/null || true
+      printf "%s\n" "$_cpid" >"$_wdir/cpid" 2>/dev/null || true
       exec 3<&-
     else
       (
@@ -137,56 +120,92 @@ _run_wrap_bounded() {
         VAGAA_HUD_WRAP_DEPTH=1 exec sh -c "$_wcmd" </dev/null >"$_wtmp" 2>/dev/null
       ) >/dev/null 2>&1 &
       _cpid=$!
-      printf '%s\n' "$_cpid" >"$_wdir/cpid" 2>/dev/null || true
+      printf "%s\n" "$_cpid" >"$_wdir/cpid" 2>/dev/null || true
     fi
-
     wait "$_cpid" 2>/dev/null || true
     if [ -n "$_fpid" ]; then
-      if command -v pkill >/dev/null 2>&1; then
-        pkill -TERM -P "$_fpid" 2>/dev/null || true
-      fi
       kill -TERM "$_fpid" 2>/dev/null || true
       kill -KILL "$_fpid" 2>/dev/null || true
       wait "$_fpid" 2>/dev/null || true
     fi
-  ) >/dev/null 2>&1 &
-  _wpid=$!
+  '
+
+  _self_pgid="$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ' || true)"
+  _wpgid=""
+  if command -v setsid >/dev/null 2>&1; then
+    set +m 2>/dev/null || true
+    setsid sh -c "$_sup_sh" _ "$_wcmd" "$_wtmp" "$_wfifo" "$_has_stdin" "$_wdir" </dev/null >/dev/null 2>&1 &
+    _wpid=$!
+    _wpgid="$_wpid"
+  else
+    set -m 2>/dev/null || true
+    sh -c "$_sup_sh" _ "$_wcmd" "$_wtmp" "$_wfifo" "$_has_stdin" "$_wdir" </dev/null >/dev/null 2>&1 &
+    _wpid=$!
+    set +m 2>/dev/null || true
+    _pg="$(ps -o pgid= -p "$_wpid" 2>/dev/null | tr -d ' ' || true)"
+    if [ "$_pg" = "$_wpid" ] && [ "$_pg" != "$_self_pgid" ]; then
+      _wpgid="$_wpid"
+    elif [ -z "$_pg" ] && [ "$_wpid" != "$_self_pgid" ] && kill -0 "-$_wpid" 2>/dev/null; then
+      _wpgid="$_wpid"
+    fi
+  fi
   if [ "$_has_stdin" = "1" ]; then
     exec 3<&-
   fi
+
+  _kill_all() {
+    _sig="$1"
+    if [ -n "$_wpgid" ]; then
+      kill "-$_sig" "-$_wpgid" 2>/dev/null || true
+      return 0
+    fi
+    _roots="$_wpid"
+    for _pf in "$_wdir/cpid" "$_wdir/fpid"; do
+      if [ -f "$_pf" ] && [ ! -L "$_pf" ]; then
+        IFS= read -r _tp <"$_pf" 2>/dev/null || true
+        case "$_tp" in ''|*[!0-9]*) ;; *) _roots="$_roots $_tp" ;; esac
+      fi
+    done
+    _pids="$(ps -eo pid=,ppid= 2>/dev/null | awk -v r="$_roots" '
+      BEGIN { n=split(r,a," "); for(i=1;i<=n;i++) if(a[i]!="") s[a[i]]=1 }
+      { k[$2+0]=k[$2+0] " " ($1+0) }
+      END {
+        c=1
+        while(c) { c=0; for(p in s) { m=split(k[p],b," "); for(i=1;i<=m;i++) if(b[i]!="" && !(b[i] in s)) { s[b[i]]=1; c=1 } } }
+        for(p in s) print p
+      }
+    ' 2>/dev/null || printf '%s\n' $_roots)"
+    for _p in $_pids; do
+      case "$_p" in ''|*[!0-9]*) ;; *) kill "-$_sig" "$_p" 2>/dev/null || true ;; esac
+    done
+  }
+
+  _any_alive() {
+    if [ -n "$_wpgid" ]; then
+      kill -0 "-$_wpgid" 2>/dev/null
+      return $?
+    fi
+    kill -0 "$_wpid" 2>/dev/null && return 0
+    for _pf in "$_wdir/cpid" "$_wdir/fpid"; do
+      if [ -f "$_pf" ] && [ ! -L "$_pf" ]; then
+        IFS= read -r _tp <"$_pf" 2>/dev/null || true
+        case "$_tp" in ''|*[!0-9]*) ;; *) kill -0 "$_tp" 2>/dev/null && return 0 ;; esac
+      fi
+    done
+    return 1
+  }
 
   (
     sleep "$_wtout" </dev/null >/dev/null 2>&1 &
     _spid=$!
     trap 'kill "$_spid" 2>/dev/null || true; exit 0' TERM INT
     wait "$_spid" 2>/dev/null || true
-    _kill_tree() {
-      _sig="$1"
-      for _pf in "$_wdir/cpid" "$_wdir/fpid"; do
-        if [ -f "$_pf" ] && [ ! -L "$_pf" ]; then
-          IFS= read -r _tp <"$_pf" 2>/dev/null || true
-          case "$_tp" in
-            ''|*[!0-9]*) ;;
-            *)
-              if command -v pkill >/dev/null 2>&1; then
-                pkill "-$_sig" -P "$_tp" 2>/dev/null || true
-              fi
-              kill "-$_sig" "$_tp" 2>/dev/null || true
-              ;;
-          esac
-        fi
-      done
-      if command -v pkill >/dev/null 2>&1; then
-        pkill "-$_sig" -P "$_wpid" 2>/dev/null || true
-      fi
-      kill "-$_sig" "$_wpid" 2>/dev/null || true
-    }
-    _kill_tree TERM
+    _kill_all TERM
     sleep 1 </dev/null >/dev/null 2>&1 &
     _spid=$!
     wait "$_spid" 2>/dev/null || true
-    if kill -0 "$_wpid" 2>/dev/null; then
-      _kill_tree KILL
+    if _any_alive; then
+      _kill_all KILL
     fi
   ) </dev/null >/dev/null 2>&1 &
   _kpid=$!
@@ -194,6 +213,22 @@ _run_wrap_bounded() {
   wait "$_wpid" 2>/dev/null || true
   kill -TERM "$_kpid" 2>/dev/null || true
   wait "$_kpid" 2>/dev/null || true
+
+  if _any_alive; then
+    _kill_all TERM
+    _g=0
+    while [ "$_g" -lt 10 ] && _any_alive; do
+      if sleep 0.1 </dev/null >/dev/null 2>&1; then
+        _g=$((_g + 1))
+      else
+        sleep 1 </dev/null >/dev/null 2>&1 || true
+        break
+      fi
+    done
+    if _any_alive; then
+      _kill_all KILL
+    fi
+  fi
 
   _wline=""
   if [ -f "$_wtmp" ] && [ ! -L "$_wtmp" ]; then
@@ -1047,7 +1082,9 @@ def main(argv: list[str] | None = None) -> int:
                         "url": mcp_url,
                         "token": token,
                         "cache_dir": str(cdir),
-                        "activate": activate_flag,
+                        # H2: Parent already completed foreground set_active_scope(); child daemon MUST start
+                        # with conditional activate=False so a slow-starting A daemon can NEVER reclaim active-scope after B!
+                        "activate": False,
                         "once": bool(args.once),
                         "parent_pid": args.parent_pid,
                     }
@@ -1073,7 +1110,7 @@ def main(argv: list[str] | None = None) -> int:
             token=token,
             cache_dir=cdir,
             once=bool(args.once),
-            activate=activate_flag,
+            activate=False,
             parent_pid=args.parent_pid,
         )
 

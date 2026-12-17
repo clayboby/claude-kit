@@ -111,17 +111,19 @@ def _is_scope_forbidden(raw_result: Any) -> bool:
     return False
 
 
-_EXPLICIT_JOB_NOT_FOUND_CODES = frozenset({"job_not_found", "run_not_found", "not_found"})
+_EXPLICIT_JOB_NOT_FOUND_CODES = frozenset({"job_not_found", "run_not_found", "chain_not_found"})
 _EXPLICIT_NOT_FOUND_PREFIX_RE = re.compile(
-    r"^(?:job_not_found|run_not_found|not_found)(?:\s*:|\Z)",
+    r"^(?:job_not_found|run_not_found|chain_not_found)(?:\s*:|\Z)",
     re.IGNORECASE,
 )
-_RUN_ID_PROBE_TOOLS = frozenset({"storyboard_status", "director_status"})
+_ERROR_TARGET_ID_KEYS = ("job_id", "run_id", "chain_id", "id", "target_id")
+_RUN_ID_PROBE_TOOLS = frozenset({"storyboard_status"})
 _JOB_ID_PROBE_TOOLS = frozenset({"image_status", "video_status", "music_status", "workflow_status"})
+_FLEX_ID_PROBE_TOOLS = frozenset({"director_status"})
 
 
-def _is_explicit_job_not_found_payload(obj: Any) -> bool:
-    """Return True ONLY on explicit structured job-not-found error codes (never generic 404 / 'not found' prose)."""
+def _has_explicit_job_not_found_code(obj: Any) -> bool:
+    """Return True ONLY on explicit task-specific not-found codes (job_not_found / run_not_found / chain_not_found)."""
     if isinstance(obj, dict):
         # JSON-RPC -32601 is "Method not found" (tool missing), NEVER job-not-found!
         if obj.get("code") == -32601:
@@ -135,10 +137,10 @@ def _is_explicit_job_not_found_payload(obj: Any) -> bool:
             if _EXPLICIT_NOT_FOUND_PREFIX_RE.match(err.strip()):
                 return True
         elif isinstance(err, dict):
-            if _is_explicit_job_not_found_payload(err):
+            if _has_explicit_job_not_found_code(err):
                 return True
         data = obj.get("data")
-        if isinstance(data, dict) and _is_explicit_job_not_found_payload(data):
+        if isinstance(data, dict) and _has_explicit_job_not_found_code(data):
             return True
         msg = obj.get("message")
         if isinstance(msg, str) and _EXPLICIT_NOT_FOUND_PREFIX_RE.match(msg.strip()):
@@ -153,30 +155,139 @@ def _is_explicit_job_not_found_payload(obj: Any) -> bool:
                 parsed = json.loads(stripped)
             except ValueError:
                 return False
-            return isinstance(parsed, dict) and _is_explicit_job_not_found_payload(parsed)
+            return isinstance(parsed, dict) and _has_explicit_job_not_found_code(parsed)
         return bool(_EXPLICIT_NOT_FOUND_PREFIX_RE.match(stripped))
     return False
 
 
-def _is_tool_not_found(raw_result: Any) -> bool:
-    """Return True ONLY when an MCP tool error carries an explicit job-not-found code."""
-    if not isinstance(raw_result, dict) or raw_result.get("isError") is not True:
+def _extract_error_structured_ids(obj: Any) -> tuple[bool, set[str]]:
+    """Collect all structured target IDs from an error payload (returns valid=False on non-str ID values)."""
+    ids: set[str] = set()
+    if isinstance(obj, dict):
+        for k in _ERROR_TARGET_ID_KEYS:
+            if k not in obj or obj.get(k) is None:
+                continue
+            v = obj.get(k)
+            if not isinstance(v, str):
+                return (False, set())
+            sv = v.strip()
+            if sv:
+                ids.add(sv)
+        for sub_k in ("error", "data", "structuredContent"):
+            sub = obj.get(sub_k)
+            if isinstance(sub, (dict, str)):
+                ok, sub_ids = _extract_error_structured_ids(sub)
+                if not ok:
+                    return (False, set())
+                ids.update(sub_ids)
+        content = obj.get("content")
+        if isinstance(content, list):
+            for blk in content:
+                if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                    ok, sub_ids = _extract_error_structured_ids(blk["text"])
+                    if not ok:
+                        return (False, set())
+                    ids.update(sub_ids)
+        return (True, ids)
+    if isinstance(obj, str):
+        stripped = obj.strip()
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                return (True, set())
+            if isinstance(parsed, dict):
+                return _extract_error_structured_ids(parsed)
+    return (True, set())
+
+
+def _error_text_mentions_target(obj: Any, target_id: str) -> bool:
+    """Return True if an error text/message explicitly names ``target_id`` as an exact standalone token."""
+    if not target_id:
         return False
-    if _is_explicit_job_not_found_payload(raw_result):
-        return True
-    sc = raw_result.get("structuredContent")
-    if isinstance(sc, dict) and _is_explicit_job_not_found_payload(sc):
-        return True
-    content = raw_result.get("content")
-    if isinstance(content, list):
-        for blk in content:
-            if isinstance(blk, dict) and isinstance(blk.get("text"), str) and _is_explicit_job_not_found_payload(blk["text"]):
+    pat = re.compile(r"(?<![A-Za-z0-9._-])" + re.escape(target_id) + r"(?![A-Za-z0-9._-])")
+    if isinstance(obj, str):
+        return bool(pat.search(obj))
+    if isinstance(obj, dict):
+        for k in ("message", "error", "detail", "text"):
+            v = obj.get(k)
+            if isinstance(v, str) and pat.search(v):
                 return True
+            if isinstance(v, dict) and _error_text_mentions_target(v, target_id):
+                return True
+        for sub_k in ("data", "structuredContent"):
+            sub = obj.get(sub_k)
+            if isinstance(sub, dict) and _error_text_mentions_target(sub, target_id):
+                return True
+        content = obj.get("content")
+        if isinstance(content, list):
+            for blk in content:
+                if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                    txt = blk["text"].strip()
+                    if txt.startswith("{"):
+                        try:
+                            parsed = json.loads(txt)
+                        except ValueError:
+                            parsed = None
+                        if isinstance(parsed, dict):
+                            if _error_text_mentions_target(parsed, target_id):
+                                return True
+                            continue
+                    if pat.search(txt):
+                        return True
     return False
 
 
-def _probe_doc_matches_target(doc: dict[str, Any], target_id: str, *, tool_name: str) -> bool:
-    """Verify a probe response matches `target_id` on its authoritative ID field with zero conflicting IDs."""
+def _is_explicit_job_not_found_payload(obj: Any, *, target_id: str = "") -> bool:
+    """Return True ONLY when ``obj`` carries a task-specific not-found code AND explicitly matches ``target_id``."""
+    clean_target = target_id.strip() if isinstance(target_id, str) else ""
+    if not clean_target or not _has_explicit_job_not_found_code(obj):
+        return False
+    ok_ids, found_ids = _extract_error_structured_ids(obj)
+    if not ok_ids:
+        return False
+    if found_ids:
+        return found_ids == {clean_target}
+    return _error_text_mentions_target(obj, clean_target)
+
+
+def _is_tool_not_found(raw_result: Any, *, target_id: str = "") -> bool:
+    """Return True ONLY when an MCP tool error carries a task-specific not-found code bound to ``target_id``."""
+    if not isinstance(raw_result, dict) or raw_result.get("isError") is not True:
+        return False
+    clean_target = target_id.strip() if isinstance(target_id, str) else ""
+    if not clean_target:
+        return False
+    has_code = _has_explicit_job_not_found_code(raw_result)
+    if not has_code:
+        sc = raw_result.get("structuredContent")
+        if isinstance(sc, dict) and _has_explicit_job_not_found_code(sc):
+            has_code = True
+    if not has_code:
+        content = raw_result.get("content")
+        if isinstance(content, list):
+            for blk in content:
+                if isinstance(blk, dict) and isinstance(blk.get("text"), str) and _has_explicit_job_not_found_code(blk["text"]):
+                    has_code = True
+                    break
+    if not has_code:
+        return False
+    ok_ids, found_ids = _extract_error_structured_ids(raw_result)
+    if not ok_ids:
+        return False
+    if found_ids:
+        return found_ids == {clean_target}
+    return _error_text_mentions_target(raw_result, clean_target)
+
+
+def status_doc_matches_target(doc: dict[str, Any], target_id: str, *, tool_name: str = "") -> bool:
+    """Strictly verify a status/list response matches ``target_id`` on its authoritative ID field
+    while rejecting ANY conflicting identity fields (``job_id``, ``run_id``, ``id``) in the same payload.
+
+    Per media-mcp contract, ``director_status(run_id)`` delegates to workflow status and returns
+    ``job_id`` (or ``run_id`` / ``id``), so ``director_status`` accepts ``job_id`` / ``run_id`` / ``id``
+    while still rejecting conflicting values across any present identity fields.
+    """
     present: dict[str, str] = {}
     for k in ("job_id", "run_id", "id"):
         if k not in doc or doc.get(k) is None:
@@ -193,7 +304,13 @@ def _probe_doc_matches_target(doc: dict[str, Any], target_id: str, *, tool_name:
         return (present.get("run_id") or present.get("id")) == target_id
     if tool_name in _JOB_ID_PROBE_TOOLS:
         return (present.get("job_id") or present.get("id")) == target_id
+    if tool_name in _FLEX_ID_PROBE_TOOLS:
+        return (present.get("job_id") or present.get("run_id") or present.get("id")) == target_id
     return next(iter(present.values())) == target_id
+
+
+def _probe_doc_matches_target(doc: dict[str, Any], target_id: str, *, tool_name: str) -> bool:
+    return status_doc_matches_target(doc, target_id, tool_name=tool_name)
 
 
 def unwrap_mcp_tool_payload(raw_result: Any) -> list[dict[str, Any]]:
@@ -236,6 +353,7 @@ class StreamableMcpClient:
         self._session_id: str | None = None
         self._req_id = 0
         self.last_tool_error: str = ""
+        self.last_tool_error_target: str = ""
 
     def _post(self, payload: dict[str, Any], *, expect_response: bool = True) -> tuple[int, dict[str, Any] | None]:
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -262,17 +380,25 @@ class StreamableMcpClient:
                 text = raw.decode("utf-8", errors="replace").strip()
                 if not text:
                     return (status, None)
+                req_id = payload.get("id")
                 if text.startswith("{"):
                     try:
                         doc = json.loads(text)
-                        return (status, doc if isinstance(doc, dict) else None)
                     except ValueError:
                         return (status, None)
+                    if not isinstance(doc, dict):
+                        return (status, None)
+                    if req_id is not None and (
+                        "id" not in doc or type(doc.get("id")) is not type(req_id) or doc.get("id") != req_id
+                    ):
+                        return (status, None)
+                    return (status, doc)
                 msgs = _parse_sse_json_messages(text)
-                req_id = payload.get("id")
-                for m in reversed(msgs):
-                    if req_id is None or m.get("id") == req_id:
-                        return (status, m)
+                if req_id is not None:
+                    for m in reversed(msgs):
+                        if "id" in m and type(m.get("id")) is type(req_id) and m.get("id") == req_id:
+                            return (status, m)
+                    return (status, None)
                 return (status, msgs[-1] if msgs else None)
         except urllib.error.HTTPError as exc:
             code = exc.code
@@ -325,6 +451,14 @@ class StreamableMcpClient:
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
         self.last_tool_error = ""
+        self.last_tool_error_target = ""
+        req_target = ""
+        if isinstance(arguments, dict):
+            for tk in ("job_id", "run_id", "chain_id"):
+                tv = arguments.get(tk)
+                if isinstance(tv, str) and tv.strip():
+                    req_target = tv.strip()
+                    break
         for attempt in range(2):
             if not self.ensure_initialized():
                 self.last_tool_error = "transient"
@@ -350,23 +484,29 @@ class StreamableMcpClient:
                 return None
             if "error" in doc:
                 err_obj = doc.get("error")
-                self.last_tool_error = "not_found" if _is_explicit_job_not_found_payload(err_obj) else "transient"
+                if req_target and _is_explicit_job_not_found_payload(err_obj, target_id=req_target):
+                    self.last_tool_error = "not_found"
+                    self.last_tool_error_target = req_target
+                else:
+                    self.last_tool_error = "transient"
                 return None
             res = doc.get("result")
             if _is_scope_forbidden(res):
                 raise PermanentAuthError(f"MCP {name} scope forbidden", status_code=403, is_token_invalid=False)
-            if _is_tool_not_found(res):
+            if req_target and _is_tool_not_found(res, target_id=req_target):
                 self.last_tool_error = "not_found"
+                self.last_tool_error_target = req_target
                 return None
             docs = unwrap_mcp_tool_payload(res)
             if docs:
                 first_doc = docs[0]
                 if (
                     first_doc.get("ok") is False
-                    and not (first_doc.get("job_id") or first_doc.get("run_id") or first_doc.get("id"))
-                    and _is_explicit_job_not_found_payload(first_doc)
+                    and req_target
+                    and _is_explicit_job_not_found_payload(first_doc, target_id=req_target)
                 ):
                     self.last_tool_error = "not_found"
+                    self.last_tool_error_target = req_target
                     return None
                 self.last_tool_error = ""
                 return first_doc
@@ -838,6 +978,7 @@ def poll_once(
         probe = _status_tool_for_item(it)
         probed_doc = None
         probe_err = ""
+        probe_err_target = ""
         probe_tool = ""
         if probe is not None:
             t_name, t_args = probe
@@ -845,11 +986,13 @@ def poll_once(
             try:
                 probed_doc = client.call_tool(t_name, t_args)
                 probe_err = str(getattr(client, "last_tool_error", "") or "")
+                probe_err_target = str(getattr(client, "last_tool_error_target", "") or "")
             except PermanentAuthError as exc:
                 if exc.is_token_invalid:
                     raise
                 probed_doc = None
                 probe_err = "transient"
+                probe_err_target = ""
         if isinstance(probed_doc, dict) and _probe_doc_matches_target(probed_doc, iid, tool_name=probe_tool):
             extra_rows = _extract_rows_from_doc(probed_doc, default_service=str(it.get("service") or ""), progress_unit="fraction")
             matched_rows = [r for r in extra_rows if r.get("id") == iid]
@@ -858,8 +1001,9 @@ def poll_once(
                 seen_ids.add(iid)
                 missing_counts[iid] = 0
                 continue
-        # M1: Only drop immediately on explicit structured job-not-found error; retain on transient/mismatched probe up to MAX_MISSING_POLLS!
-        if probe_err == "not_found":
+        # M1: Only drop immediately on explicit task-specific not-found error bound to THIS target `iid`;
+        # retain on generic not_found / unattributed / mismatched / transient errors up to MAX_MISSING_POLLS!
+        if probe_err == "not_found" and probe_err_target == iid:
             drop_tracked_ids.add(iid)
         else:
             next_misses = int(it.get("missing_polls") or 0) + 1

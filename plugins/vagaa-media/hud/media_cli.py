@@ -169,6 +169,7 @@ def _validate_jpeg_stream(path: Path) -> tuple[bool, int | None, int | None, int
             seen_sof = False
             seen_sos = False
             sof_components: set[int] = set()
+            scanned_components: set[int] = set()
             pending_marker: int | None = None
 
             while True:
@@ -196,6 +197,15 @@ def _validate_jpeg_stream(path: Path) -> tuple[bool, int | None, int | None, int
                         return (False, width, height, 0, "corrupted_jpeg", "JPEG missing required SOF frame header")
                     if not seen_sos:
                         return (False, width, height, 0, "corrupted_jpeg", "JPEG terminated at EOI before any SOS image scan")
+                    if scanned_components != sof_components:
+                        return (
+                            False,
+                            width,
+                            height,
+                            0,
+                            "corrupted_jpeg",
+                            "JPEG SOS scans do not cover all components declared in SOF",
+                        )
                     trailing = max(0, file_size - fh.tell())
                     return (True, width, height, trailing, "", "")
                 if marker == 0xD8:
@@ -215,6 +225,8 @@ def _validate_jpeg_stream(path: Path) -> tuple[bool, int | None, int | None, int
                     return (False, width, height, 0, "truncated_jpeg", "Truncated JPEG segment payload")
 
                 if marker in _JPEG_SOF_MARKERS:
+                    if seen_sof:
+                        return (False, width, height, 0, "corrupted_jpeg", "Unexpected duplicate JPEG SOF frame header")
                     payload = fh.read(payload_len)
                     if len(payload) < payload_len:
                         return (False, width, height, 0, "truncated_jpeg", "Truncated JPEG SOF segment")
@@ -236,8 +248,7 @@ def _validate_jpeg_stream(path: Path) -> tuple[bool, int | None, int | None, int
                         comps.add(comp_id)
                     sof_components = comps
                     seen_sof = True
-                    if width is None and height is None:
-                        width, height = int(w), int(h)
+                    width, height = int(w), int(h)
                 elif marker == 0xDA:  # SOS
                     if not seen_sof or not sof_components:
                         return (False, width, height, 0, "corrupted_jpeg", "JPEG SOS encountered before any valid SOF frame header")
@@ -306,6 +317,7 @@ def _validate_jpeg_stream(path: Path) -> tuple[bool, int | None, int | None, int
                             i = idx + 1
                     if entropy_bytes <= 0:
                         return (False, width, height, 0, "corrupted_jpeg", "JPEG SOS scan contains no entropy-coded image data")
+                    scanned_components.update(scan_comps)
     except OSError as exc:
         return (False, None, None, 0, "read_error", f"Failed reading JPEG stream: {exc.strerror or exc}")
 
@@ -531,9 +543,11 @@ def upload_file(
         headers["X-Media-Note"] = enc_note
         headers["X-Note"] = enc_note
     if tags:
-        enc_tags = quote(tags, safe="")
-        headers["X-Media-Tags"] = enc_tags
-        headers["X-Tags"] = enc_tags
+        tag_parts = [quote(t.strip(), safe="-_.:/") for t in tags.split(",") if t.strip()]
+        if tag_parts:
+            enc_tags = ",".join(tag_parts)
+            headers["X-Media-Tags"] = enc_tags
+            headers["X-Tags"] = enc_tags
 
     status = 0
     body = b""
@@ -634,38 +648,9 @@ def upload_file(
     return (0, result)
 
 
-_RUN_ID_STATUS_TOOLS = frozenset({"storyboard_status", "director_status"})
-_JOB_ID_STATUS_TOOLS = frozenset({"image_status", "video_status", "music_status", "workflow_status"})
-
-
 def _doc_matches_job_id(doc: dict[str, Any], job_id: str, *, tool_name: str = "") -> bool:
-    """Strictly verify a status/list response matches `job_id` via the tool's authoritative ID field
-    while rejecting ANY conflicting identity fields (`job_id`, `run_id`, `id`) in the same payload."""
-    present: dict[str, str] = {}
-    for k in ("job_id", "run_id", "id"):
-        if k not in doc or doc.get(k) is None:
-            continue
-        raw_v = doc.get(k)
-        if not isinstance(raw_v, str):
-            return False
-        s_v = raw_v.strip()
-        if s_v:
-            present[k] = s_v
-
-    if not present:
-        return False
-
-    # Reject any conflicting identity fields within the same response object
-    if len(set(present.values())) != 1:
-        return False
-
-    if tool_name in _RUN_ID_STATUS_TOOLS:
-        auth_val = present.get("run_id") or present.get("id")
-        return auth_val == job_id
-    if tool_name in _JOB_ID_STATUS_TOOLS:
-        auth_val = present.get("job_id") or present.get("id")
-        return auth_val == job_id
-    return next(iter(present.values())) == job_id
+    """Reuse canonical status/list identity matcher from ``hud.syncd``."""
+    return syncd.status_doc_matches_target(doc, job_id, tool_name=tool_name)
 
 
 def _extract_final_asset_id(doc: dict[str, Any], *, tool_name: str) -> str:
