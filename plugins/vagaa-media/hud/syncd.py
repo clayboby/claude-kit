@@ -484,13 +484,20 @@ class StreamableMcpClient:
                 self.last_tool_error = "not_found"
                 self.last_tool_error_target = req_target
                 return None
+            # M1-B (r6): Check outer result envelope BEFORE unwrapping structuredContent so outer ok:false is never lost
+            if isinstance(res, dict) and _is_tool_error_payload(res):
+                if req_target and _is_explicit_job_not_found_payload(res, target_id=req_target):
+                    self.last_tool_error = "not_found"
+                    self.last_tool_error_target = req_target
+                else:
+                    self.last_tool_error = "transient"
+                return None
             docs = unwrap_mcp_tool_payload(res)
             if docs:
                 first_doc = docs[0]
-                # M1-B: Any error envelope (`ok: false` / `error` / `isError: true`) OR status-probe
-                # response lacking a valid recognized `status` MUST NOT return as a success document!
+                # M1-A/M1-B (r6): Check full `res` for cross-payload ID conflicts whenever testing not_found!
                 if _is_tool_error_payload(first_doc):
-                    if req_target and _is_explicit_job_not_found_payload(first_doc, target_id=req_target):
+                    if req_target and _is_explicit_job_not_found_payload(res, target_id=req_target):
                         self.last_tool_error = "not_found"
                         self.last_tool_error_target = req_target
                     else:
@@ -499,7 +506,7 @@ class StreamableMcpClient:
                 if name in _STATUS_PROBE_TOOLS:
                     norm_st = model.normalize_status(first_doc.get("status") or first_doc.get("state"))
                     if norm_st == "unknown":
-                        if req_target and _is_explicit_job_not_found_payload(first_doc, target_id=req_target):
+                        if req_target and _is_explicit_job_not_found_payload(res, target_id=req_target):
                             self.last_tool_error = "not_found"
                             self.last_tool_error_target = req_target
                         else:
@@ -517,7 +524,7 @@ def _extract_rows_from_doc(doc: dict[str, Any], *, default_service: str = "", pr
     rows: list[dict[str, Any]] = []
     if isinstance(doc.get("jobs"), list):
         for raw in doc["jobs"]:
-            if not isinstance(raw, dict):
+            if not isinstance(raw, dict) or _is_tool_error_payload(raw):
                 continue
             try:
                 row = model.project_job_row(raw, progress_unit=progress_unit)
@@ -670,11 +677,15 @@ def _publish_merged(
                         merged_act["missing_polls"] = t_prev["missing_polls"]
                 known_active[iid] = merged_act
 
-        # M1-B: Never let an `unknown`-status projection overwrite or evict a tracked active job!
+        # M1-B / M3 (r6): Preserve redaction watermark BEFORE filtering `unknown`-status rows so
+        # a `redacted: true` update with an unrecognized status (e.g. `cancel_pending`) still redacts!
         filtered_new_rows: list[dict[str, Any]] = []
         for r in new_rows:
             rid = r.get("id")
             if rid and rid in known_active and rid not in drop_ids and r.get("status") == "unknown":
+                if r.get("redacted") is True:
+                    _, floor = model.apply_redacted_floor([r], floor)
+                    model.save_redacted_floor(sdir, floor)
                 keep_ids.add(rid)
                 continue
             filtered_new_rows.append(r)
