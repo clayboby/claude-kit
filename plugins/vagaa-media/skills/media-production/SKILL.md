@@ -1,7 +1,7 @@
 ---
 name: media-production
 description: MUST load FIRST before any media MCP tool—image, video, TTS, translate, OCR, align, search, review, settings, trash. 触发：画图、视频、配音、翻译、ocr、认字、align、对齐、查库、审片、回收站、trash、sora/可灵/runway/veo。纯代码/Git/SQL 不加载。
-verified_against: media-mcp 0.9.69 (2026-12-15)
+verified_against: media-mcp 0.9.71 (2026-12-18)
 shared_facts: ../_shared/cluster-facts.md
 shared_facts_sha256: c158c700baeffe0f0a10055125f2fbe371a9c1c4bed6138a6771479a1a70f015
 when_to_use: 出图、单镜视频、配音、翻译、ocr、align、查库、审片、回收站或点名外模时必须先加载；纯代码/Git/SQL 不加载。
@@ -23,7 +23,7 @@ Specialists (invoke by listed skill name; loading core does not load them): `ima
 - `asset_tag(asset_id, add=[...], remove=[...], starred=true, collection=...)`: star newly produced non-private finals (say "已收藏，不要就说"); never star drafts, reused/other-user works, or `private: true` works. Untagged drafts expire in 7 days.
 - `asset_set_in_library(asset_id, in_library=false|true)` hides/unhides your own work (not a `hidden` tag). `asset_again(asset_id)` re-runs with a new seed. `asset_feedback_get(asset_id)` reads human ratings (`rating="bad"|"none"`).
 - `asset_delete(asset_ids=[...], dry_run=true)` (scope `assets.delete_private`): ALWAYS run `dry_run=true` first, show per-id outcome + derived count, delete only confirmed IDs.
-- Uploads & presence: `asset_upload` deduplicates identical bytes (`deduplicated: true`); check `assets_presence(asset_ids)` before reusing old uploads (`present` | `in_bin` | `unknown`).
+- Uploads & CLI: `vagaa-media >= 0.5.6` provides `vagaa-upload`/`vagaa-fetch`/`vagaa-diff`; no CLI → `asset_upload(url=...)` or small-file `asset_upload(data_base64=..., filename=...)` (`deduplicated: true`). `image_review(source, reference_source=...)` compares edits; `assets_presence(asset_ids)` checks `present`|`in_bin`|`unknown`.
 
 ## 2. Video & Image Creation Loop
 - **Video:** `video_submit(prompt, preset="draft", seconds=5, seed=<int>, seeds=[...], prompt_id=..., rewrite="auto"|"off", sound=..., score=..., idempotency_key=...)`. Leave `seconds` out when user gave none (defaults 5 s; clamped values return `clamped_to` / `seconds_clamped` — report real length, never submit remainder). Poll `job_wait` (`video_status` one-shot). Review with `video_review(source=<as-…|job_id>, prompt=<brief>)` (8 frames suffices for draft; check `audio_check`). Re-submit approved text + **same seed** + explicit `private` on `fast` (or `quality` only on explicit request); `video_fetch(job_id)` gets `url`/`asset_url`. **First-frame i2v:** `video_submit(prompt=<plain text>, first_frame=<as-…|url>, preset="draft"|"fast", seed=...)` (omit `rewrite`; no `sound`/`score`/`seeds`/`n`/`prompt_id`/`image_url`) returns a `workflow-…` job — poll `job_wait` and deliver via `director_fetch(run_id)` (or `workflow_fetch(job_id)` when permitted; not `video_status`/`video_fetch`). Post passes: `video_upscale(source)` (2x SPAN), `video_interpolate(source, multiplier=2, model="fast")`, `video_audio_level(source)` (mixing rules in `music-and-sfx`).

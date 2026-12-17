@@ -1,7 +1,7 @@
 ---
 name: music-and-sfx
 description: MUST load BEFORE making BGM, SFX/ambience, vocal songs/covers (YuE2), beat cuts, or loudness mix (music_submit, beat_grid, beat_cut, video_audio_level). 触发：配乐、BGM、音效、写歌、唱出来、翻唱、卡点、混音。旁白(tts)或写代码不加载。
-verified_against: media-mcp 0.9.69 (2026-12-15)
+verified_against: media-mcp 0.9.71 (2026-12-18)
 shared_facts: ../_shared/cluster-facts.md
 shared_facts_sha256: c158c700baeffe0f0a10055125f2fbe371a9c1c4bed6138a6771479a1a70f015
 when_to_use: 背景音乐、音效、有人声歌曲/翻唱、节拍卡点或混音拉平时加载；人声旁白(tts)或写代码不加载。
@@ -38,6 +38,6 @@ Facts (limits, error codes): `../_shared/cluster-facts.md`. Spoken narration (`t
 | call | when | key parameters |
 |---|---|---|
 | `music_submit(mode="song", prompt=<style line>, lyrics=<[Verse]/[Chorus]...>, seed=<int>)` | new vocal song | `prompt` one line (language, genre, vocal, tempo, instruments); `lyrics` REQUIRED in `[Verse]`/`[Chorus]`/`[Bridge]`/`[Outro]` blocks (no `instrumental`/`bpm`/`key`); `quant="int8"|"bf16"`, `cot="full"|"melody"|"off"`; omit `seconds` unless asked (capped by token `max_seconds`) |
-| `asset_upload(data_base64=..., filename=...)` | user's audio file | mp3/wav/m4a/flac ≤ 30 MiB, ≤ 240 s (no DRM links) → `as-…` |
+| `vagaa-upload` / `asset_upload` | user's audio file | `vagaa-media >= 0.5.6`: `vagaa-upload`; no CLI: `asset_upload(url=...)` or small-file `asset_upload(data_base64=..., filename=...)` (mp3/wav/m4a/flac ≤30 MiB, ≤240 s) → `as-…` |
 | `music_submit(mode="cover", source=<asset_id>, prompt=<style line>, lyrics=<blocks>)` | re-sing existing song | `cot="melody"|"full"`, `denoise=true` for phone recordings; match original syllable rhythm |
 - Wait with `job_wait(job_id, timeout_s=55)` → deliver `asset_id` + `music_fetch(job_id)` FLAC URL (−14 LUFS normalised; `asset_get` has `params.loudness`/`abc`/`source_asset_id`; let the user judge vocal accuracy by ear).
