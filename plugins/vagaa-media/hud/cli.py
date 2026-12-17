@@ -153,30 +153,45 @@ _run_wrap_bounded() {
     exec 3<&-
   fi
 
+  _collect_pids() {
+    _roots="$_wpid"
+    for _pf in "$_wdir/cpid" "$_wdir/fpid" "$_wdir/pids"; do
+      if [ -f "$_pf" ] && [ ! -L "$_pf" ]; then
+        while IFS= read -r _tp || [ -n "$_tp" ]; do
+          case "$_tp" in ''|*[!0-9]*) ;; *) _roots="$_roots $_tp" ;; esac
+        done <"$_pf" 2>/dev/null || true
+      fi
+    done
+    _pids="$(ps -eo pid=,ppid= 2>/dev/null | awk -v r="$_roots" '
+      BEGIN { n=split(r,a," "); for(i=1;i<=n;i++) if(a[i]+0>1) s[a[i]+0]=1 }
+      { k[$2+0]=k[$2+0] " " ($1+0) }
+      END {
+        c=1
+        while(c) { c=0; for(p in s) { m=split(k[p],b," "); for(i=1;i<=m;i++) if(b[i]!="" && !(b[i] in s)) { s[b[i]]=1; c=1 } } }
+        for(p in s) if(p>1) print p
+      }
+    ' 2>/dev/null || printf '%s\n' $_roots)"
+    if [ -n "$_pids" ]; then
+      printf '%s\n' $_pids >"$_wdir/pids.tmp" 2>/dev/null && mv -f "$_wdir/pids.tmp" "$_wdir/pids" 2>/dev/null || true
+    fi
+  }
+
   _kill_all() {
     _sig="$1"
     if [ -n "$_wpgid" ]; then
       kill "-$_sig" "-$_wpgid" 2>/dev/null || true
       return 0
     fi
-    _roots="$_wpid"
-    for _pf in "$_wdir/cpid" "$_wdir/fpid"; do
-      if [ -f "$_pf" ] && [ ! -L "$_pf" ]; then
-        IFS= read -r _tp <"$_pf" 2>/dev/null || true
-        case "$_tp" in ''|*[!0-9]*) ;; *) _roots="$_roots $_tp" ;; esac
-      fi
-    done
-    _pids="$(ps -eo pid=,ppid= 2>/dev/null | awk -v r="$_roots" '
-      BEGIN { n=split(r,a," "); for(i=1;i<=n;i++) if(a[i]!="") s[a[i]]=1 }
-      { k[$2+0]=k[$2+0] " " ($1+0) }
-      END {
-        c=1
-        while(c) { c=0; for(p in s) { m=split(k[p],b," "); for(i=1;i<=m;i++) if(b[i]!="" && !(b[i] in s)) { s[b[i]]=1; c=1 } } }
-        for(p in s) print p
-      }
-    ' 2>/dev/null || printf '%s\n' $_roots)"
+    _collect_pids
     for _p in $_pids; do
-      case "$_p" in ''|*[!0-9]*) ;; *) kill "-$_sig" "$_p" 2>/dev/null || true ;; esac
+      case "$_p" in
+        ''|*[!0-9]*) ;;
+        *)
+          if [ "$_p" -gt 1 ] && [ "$_p" != "$$" ] && kill -0 "$_p" 2>/dev/null; then
+            kill "-$_sig" "$_p" 2>/dev/null || true
+          fi
+          ;;
+      esac
     done
   }
 
@@ -185,12 +200,16 @@ _run_wrap_bounded() {
       kill -0 "-$_wpgid" 2>/dev/null
       return $?
     fi
-    kill -0 "$_wpid" 2>/dev/null && return 0
-    for _pf in "$_wdir/cpid" "$_wdir/fpid"; do
-      if [ -f "$_pf" ] && [ ! -L "$_pf" ]; then
-        IFS= read -r _tp <"$_pf" 2>/dev/null || true
-        case "$_tp" in ''|*[!0-9]*) ;; *) kill -0 "$_tp" 2>/dev/null && return 0 ;; esac
-      fi
+    _collect_pids
+    for _p in $_pids; do
+      case "$_p" in
+        ''|*[!0-9]*) ;;
+        *)
+          if [ "$_p" -gt 1 ] && [ "$_p" != "$$" ] && kill -0 "$_p" 2>/dev/null; then
+            return 0
+          fi
+          ;;
+      esac
     done
     return 1
   }

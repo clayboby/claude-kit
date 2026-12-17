@@ -856,13 +856,25 @@ def _parse_stdin_credentials(stream: TextIO) -> tuple[str, str]:
         raw_tok = doc.get("token") or doc.get("media_mcp_token") or doc.get("MEDIA_MCP_TOKEN") or ""
         return (clean_url, validate_token(raw_tok))
 
-    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
-    if len(lines) >= 2:
-        # H1: Line 1 is explicitly the URL; invalid URL MUST fail closed, never fall back to local URL!
-        clean_url = validate_gateway_url(lines[0])
-        return (clean_url, validate_token(lines[1]))
-    if len(lines) == 1:
-        return ("", validate_token(lines[0]))
+    # H1: Preserve exact original line positions before any stripping!
+    # NEVER call raw.strip() or drop blank lines before splitting: an empty/whitespace first line
+    # in 2-line stdin format (e.g. "\ntoken\n" or "  \ntoken\n") MUST fail closed with CredentialError
+    # rather than collapsing into single-line token-only and falling back to the local gateway!
+    raw_lines = raw.splitlines()
+    if len(raw_lines) >= 2:
+        line0 = raw_lines[0].strip()
+        if not line0:
+            raise CredentialError("empty URL in 2-line stdin credentials")
+        clean_url = validate_gateway_url(line0)
+        line1 = raw_lines[1].strip()
+        if not line1:
+            raise CredentialError("empty token in 2-line stdin credentials")
+        clean_tok = validate_token(line1)
+        if not clean_tok:
+            raise CredentialError("invalid token in 2-line stdin credentials")
+        return (clean_url, clean_tok)
+    if len(raw_lines) == 1:
+        return ("", validate_token(raw_lines[0].strip()))
     return ("", "")
 
 

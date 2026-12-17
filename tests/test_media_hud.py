@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -2105,8 +2106,9 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                 fcntl.flock(lock_fd_a, fcntl.LOCK_UN)
                 os.close(lock_fd_a)
 
-            # --- 2. M1-r3/r4: Structured task-specific not-found codes bound to target_id ONLY ---
-            self.assertTrue(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": "job_not_found: image-1"}]}, target_id="image-1"))
+            # --- 2. M1-r3/r4/r5: Single structured error object binding task-specific not-found code + target_id ---
+            self.assertTrue(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": '{"error_code":"job_not_found","job_id":"image-1"}'}]}, target_id="image-1"))
+            self.assertFalse(syncd._is_tool_not_found({"isError": True, "content": [{"type": "text", "text": "job_not_found: image-1"}]}, target_id="image-1"))
             self.assertTrue(syncd._is_tool_not_found({"isError": True, "structuredContent": {"error_code": "run_not_found", "run_id": "run-1"}}, target_id="run-1"))
             self.assertTrue(syncd._is_tool_not_found({"isError": True, "structuredContent": {"error_code": "chain_not_found", "chain_id": "chain-1"}}, target_id="chain-1"))
             # Generic `not_found`, missing target attribution, mismatched target, generic 404, -32601 MUST NOT match!
@@ -2547,6 +2549,284 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                 dir_items = [it for it in snap_p["items"] if it.get("id") == "director-r4-ok"]
                 self.assertEqual(len(dir_items), 1)
                 self.assertEqual(dir_items[0]["status"], "completed")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_r5_h4_non_pgid_fallback_and_m1a_m1b_regressions(self):
+        """R5 comprehensive HUD regressions:
+        - H4-derived: When no independent process group is available (recursive fallback path),
+          snapshot all descendants BEFORE SIGTERM, check alive across the full saved PID set
+          (catching reparented grandchildren after root/parent exits on TERM), merge any new
+          descendants, and SIGKILL all surviving PIDs. Verified for BOTH vagaa-hud-line and
+          degraded trampoline (< 8192B, /bin/sh -n clean).
+        - M1-A: Require a SINGLE explicit structured error object carrying BOTH task-specific
+          not-found code AND structured target ID (reject free-text mentions & split objects).
+        - M1-B: Any error envelope (`ok: false` / `error` / `isError: true`) or probe missing a
+          valid `status` stays `transient` and preserves tracked active jobs (never projected as
+          `status="unknown"` and evicted!).
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # --- 1. H4-derived: Forced non-pgid recursive fallback path (reparented SIGTERM-ignoring grandchild) ---
+            self.assertLess(len(cli._TRAMPOLINE_SCRIPT.encode("utf-8")), 8192)
+            for script_label, script_text in (
+                ("trampoline", cli._TRAMPOLINE_SCRIPT),
+                ("vagaa-hud-line", (PLUGIN_ROOT / "scripts" / "vagaa-hud-line").read_text(encoding="utf-8")),
+            ):
+                syn = subprocess.run(["/bin/sh", "-n"], input=script_text, text=True, capture_output=True, timeout=5)
+                self.assertEqual(syn.returncode, 0, f"{script_label}: {syn.stderr}")
+
+            # Build a restricted PATH with NO setsid and a `ps` wrapper that forces `_wpgid=""`
+            # (simulating an environment where neither setsid nor set -m yields a separate pgid)
+            # while passing `ps -eo pid=,ppid=` straight through to real /bin/ps!
+            fake_bin = base / "no-pgid-bin"
+            fake_bin.mkdir(mode=0o700)
+            real_ps = shutil.which("ps") or "/bin/ps"
+            for tool_name in (
+                "sh", "awk", "sleep", "mktemp", "mkfifo", "chmod", "head",
+                "dd", "tr", "mv", "rm", "date", "stat", "cat", "dirname", "kill", "echo",
+            ):
+                real_path = shutil.which(tool_name)
+                if real_path:
+                    (fake_bin / tool_name).symlink_to(real_path)
+            ps_wrapper = fake_bin / "ps"
+            ps_wrapper.write_text(
+                f"#!/bin/sh\n"
+                f"case \"$*\" in\n"
+                f"  *-o*pgid=*) echo 1; exit 0 ;;\n"
+                f"  *) exec {shlex.quote(real_ps)} \"$@\" ;;\n"
+                f"esac\n",
+                encoding="utf-8",
+            )
+            os.chmod(ps_wrapper, 0o700)
+
+            cdir_h4 = base / "cache-h4-r5"
+            cdir_h4.mkdir(mode=0o700)
+            tramp_h4 = cdir_h4 / "bin" / "vagaa-hud-line"
+            tramp_h4.parent.mkdir(parents=True, mode=0o700)
+            tramp_h4.write_text(cli._TRAMPOLINE_SCRIPT, encoding="utf-8")
+            os.chmod(tramp_h4, 0o700)
+
+            for label, script_path in (
+                ("normal_fallback", str(PLUGIN_ROOT / "scripts" / "vagaa-hud-line")),
+                ("trampoline_fallback", str(tramp_h4)),
+            ):
+                gpid_file = base / f"r5-gc-{label}.pid"
+                ggpid_file = base / f"r5-ggc-{label}.pid"
+                # Parent exits on TERM (reparenting grandchild to PID 1); grandchild ignores TERM and spawns sleep 30!
+                wrap_cmd = (
+                    f"sh -c 'trap \"\" TERM; echo $$ > {shlex.quote(str(gpid_file))}; "
+                    f"sleep 30 & echo $! > {shlex.quote(str(ggpid_file))}; wait' & wait"
+                )
+                env_h4 = {
+                    "PATH": str(fake_bin),
+                    "HOME": tmp,
+                    "VAGAA_HUD_CACHE_DIR": str(cdir_h4),
+                    "VAGAA_HUD_WRAP_CMD": wrap_cmd,
+                    "VAGAA_HUD_WRAP_TIMEOUT_S": "1",
+                }
+                t0 = time.monotonic()
+                res_h4 = subprocess.run(
+                    ["/bin/sh", script_path],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    env=env_h4,
+                    timeout=10,
+                )
+                dt = time.monotonic() - t0
+                self.assertEqual(res_h4.returncode, 0, f"{label}: {res_h4.stderr}")
+                self.assertLess(dt, 6.0, f"{label} took too long: {dt:.2f}s")
+                self.assertTrue(gpid_file.is_file(), f"{label}: grandchild never started")
+                self.assertTrue(ggpid_file.is_file(), f"{label}: great-grandchild never started")
+                time.sleep(0.15)
+                for pkind, pfile in (("grandchild", gpid_file), ("great-grandchild", ggpid_file)):
+                    pid = int(pfile.read_text(encoding="utf-8").strip())
+                    alive = True
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                    except PermissionError:
+                        alive = True
+                    if alive:
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                    self.assertFalse(alive, f"{label}: reparented {pkind} pid={pid} leaked in non-pgid fallback!")
+
+            # --- 2. M1-A: Single explicit structured error object required (no free-text, no split objects) ---
+            # Valid single structured error objects -> True
+            self.assertTrue(syncd._is_tool_not_found(
+                {"isError": True, "structuredContent": {"error_code": "job_not_found", "job_id": "img-r5-1"}},
+                target_id="img-r5-1",
+            ))
+            self.assertTrue(syncd._is_tool_not_found(
+                {"isError": True, "content": [{"type": "text", "text": json.dumps({"error_code": "run_not_found", "run_id": "run-r5-1"})}]},
+                target_id="run-r5-1",
+            ))
+            self.assertTrue(syncd._is_explicit_job_not_found_payload(
+                {"code": -32000, "message": "missing", "data": {"error_code": "chain_not_found", "chain_id": "chain-r5-1"}},
+                target_id="chain-r5-1",
+            ))
+            self.assertTrue(syncd._is_explicit_job_not_found_payload(
+                {"ok": False, "error": {"code": "job_not_found", "job_id": "img-r5-1"}},
+                target_id="img-r5-1",
+            ))
+
+            # Reject free text mentioning target_id AND split code/ID across separate dicts/blocks!
+            for bad_nf in (
+                {"isError": True, "content": [{"type": "text", "text": "job_not_found: parent img-r5-1 missing child img-other"}]},
+                {"isError": True, "structuredContent": {"error_code": "job_not_found", "message": "while inspecting img-r5-1, subjob missing"}},
+                {"isError": True, "structuredContent": {"job_id": "img-r5-1", "error": {"code": "job_not_found"}}},
+                {"isError": True, "content": [
+                    {"type": "text", "text": json.dumps({"error_code": "job_not_found"})},
+                    {"type": "text", "text": json.dumps({"job_id": "img-r5-1"})},
+                ]},
+                {"isError": True, "structuredContent": {"error_code": "job_not_found", "job_id": "img-r5-1"},
+                 "content": [{"type": "text", "text": json.dumps({"job_id": "img-conflict"})}]},
+            ):
+                self.assertFalse(syncd._is_tool_not_found(bad_nf, target_id="img-r5-1"), f"must reject: {bad_nf}")
+
+            self.assertFalse(syncd._is_explicit_job_not_found_payload(
+                {"code": -32000, "message": "job_not_found: img-r5-1", "data": {"job_id": "img-r5-1"}},
+                target_id="img-r5-1",
+            ))
+            self.assertFalse(syncd._is_explicit_job_not_found_payload(
+                {"code": -32601, "message": "Method not found", "data": {"error_code": "job_not_found", "job_id": "img-r5-1"}},
+                target_id="img-r5-1",
+            ))
+
+            # --- 3. M1-B: Ordinary error envelopes & missing-status probes MUST stay transient & preserve active jobs ---
+            class M1BProbeHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    return
+
+                def do_POST(self):
+                    n = int(self.headers.get("Content-Length") or "0")
+                    req = json.loads(self.rfile.read(n).decode("utf-8"))
+                    m = req.get("method")
+                    rid = req.get("id")
+                    if m == "initialize":
+                        body = json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-06-18"}}).encode()
+                        self.send_response(200)
+                        self.send_header("Mcp-Session-Id", "sess-m1b-r5")
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if m == "notifications/initialized":
+                        self.send_response(202)
+                        self.end_headers()
+                        return
+                    tname = req["params"]["name"]
+                    targs = req["params"]["arguments"]
+                    jid = targs.get("job_id") or targs.get("run_id") or ""
+                    if tname == "jobs_list":
+                        sc: dict = {"jobs": [{"job_id": "image-other-done", "status": "completed", "progress": 1.0}]}
+                    elif jid == "image-m1b-okfalse":
+                        # Ordinary ok:false error WITH matching job_id -> MUST be transient, NEVER status="unknown"!
+                        sc = {"ok": False, "job_id": jid, "error_code": "backend_busy", "error": "try again"}
+                    elif jid == "image-m1b-errfield":
+                        # Error field without valid status -> MUST be transient!
+                        sc = {"job_id": jid, "error": "temporary db lock"}
+                    elif jid == "image-m1b-nostatus":
+                        # Missing status field -> MUST be transient, NEVER projected to unknown!
+                        sc = {"job_id": jid, "service": "image"}
+                    elif jid == "image-m1b-badstatus":
+                        # Unrecognized status -> normalizes to unknown -> MUST be transient!
+                        sc = {"job_id": jid, "status": "mysterious_state"}
+                    elif jid == "image-m1b-realfail":
+                        # Legitimate terminal failed job -> MUST succeed and transition to failed!
+                        sc = {"job_id": jid, "status": "failed", "error": "CUDA out of memory"}
+                    else:
+                        sc = {}
+                    body = json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"structuredContent": sc}}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), M1BProbeHandler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                mcp_url = f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+                client = syncd.StreamableMcpClient(mcp_url, "tok-m1b-r5")
+                cdir_m1b = base / "cache-m1b-r5"
+                sc_m1b = "scopem1br500"
+                model.set_active_scope_id(sc_m1b, cache_dir=cdir_m1b)
+                sdir_m1b = model.scope_dir(cdir_m1b, sc_m1b, create=True)
+
+                # Direct call_tool verification: all 4 bad/error responses return None + transient
+                transient_ids = (
+                    "image-m1b-okfalse",
+                    "image-m1b-errfield",
+                    "image-m1b-nostatus",
+                    "image-m1b-badstatus",
+                )
+                for tid in transient_ids:
+                    self.assertIsNone(client.call_tool("image_status", {"job_id": tid}), tid)
+                    self.assertEqual(client.last_tool_error, "transient", tid)
+                    self.assertEqual(client.last_tool_error_target, "", tid)
+
+                # Legitimate failed job still returns normally
+                fail_doc = client.call_tool("image_status", {"job_id": "image-m1b-realfail"})
+                self.assertIsNotNone(fail_doc)
+                assert fail_doc is not None
+                self.assertEqual(fail_doc["status"], "failed")
+
+                # Poll verification: seed all 4 transient jobs (exact MAX_PROBES_PER_POLL=4)
+                for tid in transient_ids:
+                    syncd.ingest_tool_event(
+                        {"tool_name": "mcp__media__image_submit", "tool_response": {"job_id": tid, "status": "running", "progress": 0.4}},
+                        cache_dir=cdir_m1b,
+                        scope=sc_m1b,
+                    )
+                ok_p, snap_p, _ = syncd.poll_once(client, cache_dir=cdir_m1b, scope=sc_m1b)
+                self.assertTrue(ok_p)
+                assert snap_p is not None
+                tracked_after = model.load_tracked_active(sdir_m1b)
+                for tid in transient_ids:
+                    self.assertIn(tid, tracked_after, f"M1-B regression: {tid} was evicted from tracked_active!")
+                    self.assertEqual(tracked_after[tid]["status"], "running", tid)
+                    self.assertEqual(tracked_after[tid].get("missing_polls"), 1, tid)
+
+                # Direct _publish_merged defense-in-depth: incoming unknown row MUST NOT evict tracked active job
+                unknown_row = model.project_job_row({"job_id": "image-m1b-okfalse"})
+                assert unknown_row is not None
+                self.assertEqual(unknown_row["status"], "unknown")
+                syncd._publish_merged(
+                    [unknown_row],
+                    cache_dir=cdir_m1b,
+                    source="test:unknown-guard",
+                    scope=sc_m1b,
+                    replace_scope_list=True,
+                )
+                tracked_guard = model.load_tracked_active(sdir_m1b)
+                self.assertIn("image-m1b-okfalse", tracked_guard)
+                self.assertEqual(tracked_guard["image-m1b-okfalse"]["status"], "running")
+
+                # Legitimate failed job transitions out of tracked_active cleanly
+                syncd.ingest_tool_event(
+                    {"tool_name": "mcp__media__image_submit", "tool_response": {"job_id": "image-m1b-realfail", "status": "running", "progress": 0.2}},
+                    cache_dir=cdir_m1b,
+                    scope=sc_m1b,
+                )
+                # Poll once (realfail has last_probed_at=0 so it is probed first!)
+                ok_p2, snap_p2, _ = syncd.poll_once(client, cache_dir=cdir_m1b, scope=sc_m1b)
+                self.assertTrue(ok_p2)
+                assert snap_p2 is not None
+                tracked_after2 = model.load_tracked_active(sdir_m1b)
+                self.assertNotIn("image-m1b-realfail", tracked_after2)
+                rf_items = [it for it in snap_p2["items"] if it.get("id") == "image-m1b-realfail"]
+                self.assertEqual(len(rf_items), 1)
+                self.assertEqual(rf_items[0]["status"], "failed")
             finally:
                 srv.shutdown()
                 srv.server_close()

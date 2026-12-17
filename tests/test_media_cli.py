@@ -862,7 +862,15 @@ class MediaCliTests(unittest.TestCase):
                 self.assertEqual(rec["auth"], f"Bearer {secret}")
                 self.assertEqual(rec["content_type"], "application/octet-stream")
                 self.assertEqual(rec["content_length"], len(png_bytes))
-                self.assertEqual(rec["idem"], f"vagaa-sha256-{expected_sha[:40]}-p1")
+                expected_idem_1 = media_cli._compute_upload_idempotency_key(
+                    sha256=expected_sha,
+                    private=True,
+                    filename="春季海报_终版 v2.png",
+                    note="海报原图",
+                    normalized_tags=["poster", "v2"],
+                )
+                self.assertTrue(expected_idem_1.startswith("vagaa-u2-"))
+                self.assertEqual(rec["idem"], expected_idem_1)
                 self.assertEqual(rec["x_media_sha"], expected_sha)
                 self.assertEqual(rec["x_content_sha"], expected_sha)
                 self.assertEqual(unquote(rec["x_media_fn"]), "春季海报_终版 v2.png")
@@ -883,9 +891,21 @@ class MediaCliTests(unittest.TestCase):
                     if fp.is_file():
                         self.assertNotIn(secret, fp.read_text(encoding="utf-8", errors="replace"))
 
-                # 2. --id-only outputs bare asset_id with deterministic Idempotency-Key
+                # 2. --id-only outputs bare asset_id with deterministic Idempotency-Key for identical metadata
                 r2 = subprocess.run(
-                    [upload_bin, str(png_path), "--private", "--id-only", "--credentials-stdin", "--cache-dir", str(cdir)],
+                    [
+                        upload_bin,
+                        str(png_path),
+                        "--private",
+                        "--note",
+                        "海报原图",
+                        "--tags",
+                        "poster,v2",
+                        "--id-only",
+                        "--credentials-stdin",
+                        "--cache-dir",
+                        str(cdir),
+                    ],
                     input=stdin_creds,
                     capture_output=True,
                     text=True,
@@ -1666,6 +1686,214 @@ class MediaCliTests(unittest.TestCase):
             r_iok = media_cli.inspect_media_file(p_inter_ok)
             self.assertTrue(r_iok["ok"], r_iok)
             self.assertEqual((r_iok["width"], r_iok["height"]), (16, 16))
+
+    def test_r5_h1_twoline_stdin_complex_tags_and_idempotency_metadata(self):
+        """R5 regressions:
+        - H1: 2-line stdin preserves exact line positions; empty/whitespace line 0 (URL) or line 1 (token)
+          MUST fail closed with CredentialError (never collapse into 1-line token-only & bind local gateway).
+        - Low: Complex upload tags (CJK, spaces, +, #) use ASCII-escaped JSON array (zero %XX),
+          while simple pure-ASCII tags stay literal comma-separated `a,b`.
+        - Idempotency-Key: Deterministic SHA-256 over (sha256, private, filename, note, normalized_tags)
+          prevents 409 idempotency_conflict when re-uploading the same file with changed metadata.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg_dir = base / "cfg-r5"
+            creds.save_credentials_to_keychain(
+                "https://gw-local-r5.example.com/mcp",
+                "tok-local-r5",
+                config_dir=cfg_dir,
+                use_keychain=False,
+            )
+
+            # --- 1. H1: Empty URL / empty token in 2-line stdin MUST raise CredentialError ---
+            for bad_2line in (
+                "\ntok-sneaky-1\n",
+                "   \t\ntok-sneaky-2\n",
+                "\r\ntok-sneaky-3",
+                "\n\ntok-sneaky-4\n",
+                "https://gw-remote.example.com/mcp\n\n",
+                "https://gw-remote.example.com/mcp\n   \n",
+                "https://gw-remote.example.com/mcp\n\ntok-after-blank\n",
+            ):
+                with self.assertRaises(creds.CredentialError, msg=f"2-line blank field must fail closed: {bad_2line!r}"):
+                    creds.resolve_credentials(
+                        credentials_stdin=True,
+                        stdin_stream=io.StringIO(bad_2line),
+                        config_dir=cfg_dir,
+                        allow_keychain=False,
+                        allow_host_settings=False,
+                    )
+
+            # Genuine single-line token-only stdin STILL resolves local URL cleanly
+            for good_1line in ("tok-single-line-1", "tok-single-line-2\n", "  tok-single-line-3 \r\n"):
+                u, t, src = creds.resolve_credentials(
+                    credentials_stdin=True,
+                    stdin_stream=io.StringIO(good_1line),
+                    config_dir=cfg_dir,
+                    allow_keychain=False,
+                    allow_host_settings=False,
+                )
+                self.assertEqual((u, t, src), ("https://gw-local-r5.example.com/mcp", good_1line.strip(), "stdin"))
+
+            # Genuine valid 2-line stdin binds explicitly to line-0 URL
+            self.assertEqual(
+                creds.resolve_credentials(
+                    credentials_stdin=True,
+                    stdin_stream=io.StringIO("https://gw-remote.example.com/mcp\ntok-remote-2line\n"),
+                    config_dir=cfg_dir,
+                    allow_keychain=False,
+                    allow_host_settings=False,
+                ),
+                ("https://gw-remote.example.com/mcp", "tok-remote-2line", "stdin"),
+            )
+
+            # CLI `vagaa-hud auth --credentials-stdin` rejects empty-line-0 2-line stdin with exit 2
+            hud_bin = str(PLUGIN_ROOT / "scripts" / "vagaa-hud")
+            r_auth = subprocess.run(
+                [hud_bin, "auth", "--credentials-stdin", "--config-dir", str(cfg_dir), "--no-keychain"],
+                input="\ntok-empty-url-line\n",
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_auth.returncode, 2, r_auth.stderr + r_auth.stdout)
+
+            # --- 2 & 3. Complex tags JSON array (zero %XX) + strict server Idempotency-Key conflict check ---
+            seen_idem_meta: dict[str, tuple[str, str, str, str]] = {}
+            captured_uploads: list[dict[str, str | None]] = []
+
+            class StrictIdemTagsHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    return
+
+                def do_POST(self):
+                    n = int(self.headers.get("Content-Length") or "0")
+                    raw_body = self.rfile.read(n)
+                    idem = self.headers.get("Idempotency-Key") or ""
+                    x_tags = self.headers.get("X-Tags")
+                    x_media_tags = self.headers.get("X-Media-Tags")
+                    x_note = self.headers.get("X-Note") or ""
+                    x_fn = self.headers.get("X-Filename") or ""
+                    x_priv = self.headers.get("X-Private") or ""
+                    captured_uploads.append({
+                        "idem": idem,
+                        "x_tags": x_tags,
+                        "x_media_tags": x_media_tags,
+                        "x_note": x_note,
+                        "x_fn": x_fn,
+                        "x_priv": x_priv,
+                    })
+                    # Mirror media-mcp upload_api.py: JSON array or comma split, NO percent-decoding!
+                    if x_tags is not None:
+                        if x_tags.startswith("["):
+                            parsed_tags = json.loads(x_tags)
+                        else:
+                            parsed_tags = [t.strip() for t in x_tags.split(",") if t.strip()]
+                        for t in parsed_tags:
+                            if "%" in t:
+                                err = json.dumps({"error": {"code": "invalid_argument", "message": f"bad tag {t}"}}).encode()
+                                self.send_response(400)
+                                self.send_header("Content-Type", "application/json")
+                                self.send_header("Content-Length", str(len(err)))
+                                self.end_headers()
+                                self.wfile.write(err)
+                                return
+                        dedup_tags: list[str] = []
+                        for t in parsed_tags:
+                            tl = t.strip().lower()
+                            if tl and tl not in dedup_tags:
+                                dedup_tags.append(tl)
+                        norm_tags_sig = json.dumps(dedup_tags)
+                    else:
+                        norm_tags_sig = "[]"
+
+                    meta_sig = (x_priv, x_fn, x_note, norm_tags_sig)
+                    replay = False
+                    if idem in seen_idem_meta:
+                        if seen_idem_meta[idem] != meta_sig:
+                            err = json.dumps({"error": {"code": "idempotency_conflict", "message": "conflict"}}).encode()
+                            self.send_response(409)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(err)))
+                            self.end_headers()
+                            self.wfile.write(err)
+                            return
+                        replay = True
+                    else:
+                        seen_idem_meta[idem] = meta_sig
+
+                    resp = json.dumps({
+                        "asset_id": "as-r5upload01",
+                        "mime": "image/png",
+                        "width": 8,
+                        "height": 8,
+                        "size_bytes": len(raw_body),
+                        "sha256": hashlib.sha256(raw_body).hexdigest(),
+                        "idempotent_replay": replay,
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), StrictIdemTagsHandler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                gw_url = f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+                cfg_up = base / "cfg-up-r5"
+                creds.save_credentials_to_keychain(gw_url, "tok-up-r5", config_dir=cfg_up, use_keychain=False)
+
+                same_png = _make_png(8, 8, (99, 120, 210))
+                f1 = base / "sample-a.png"
+                f2 = base / "sample-b.png"
+                f1.write_bytes(same_png)
+                f2.write_bytes(same_png)
+
+                # Upload 1: complex CJK + space + '+' tags -> ASCII-escaped JSON array, zero %XX
+                rc1, r1 = media_cli.upload_file(f1, tags="参考图, shot 1+2, #hero", note="v1", config_dir=cfg_up, notify_hud=False)
+                self.assertEqual(rc1, 0, r1)
+                self.assertFalse(r1.get("idempotent_replay", False))
+                raw_hdr1 = captured_uploads[0]["x_tags"]
+                self.assertIsNotNone(raw_hdr1)
+                assert raw_hdr1 is not None
+                self.assertEqual(raw_hdr1, captured_uploads[0]["x_media_tags"])
+                self.assertTrue(raw_hdr1.isascii(), raw_hdr1)
+                self.assertNotIn("%", raw_hdr1)
+                self.assertTrue(raw_hdr1.startswith("["), raw_hdr1)
+                self.assertEqual(json.loads(raw_hdr1), ["参考图", "shot 1+2", "#hero"])
+
+                # Upload 2: identical file & metadata (with case/whitespace/dup tag normalization) -> exact same key & replay!
+                rc2, r2 = media_cli.upload_file(f1, tags=" 参考图 , SHOT 1+2 , #HERO , 参考图 ", note=" v1 ", config_dir=cfg_up, notify_hud=False)
+                self.assertEqual(rc2, 0, r2)
+                self.assertTrue(r2.get("idempotent_replay"))
+                self.assertEqual(captured_uploads[1]["idem"], captured_uploads[0]["idem"])
+
+                # Upload 3: same file, DIFFERENT --tags (simple ASCII -> literal comma) -> NEW Idempotency-Key, NO 409!
+                rc3, r3 = media_cli.upload_file(f1, tags="alpha,beta", note="v1", config_dir=cfg_up, notify_hud=False)
+                self.assertEqual(rc3, 0, r3)
+                self.assertEqual(captured_uploads[2]["x_tags"], "alpha,beta")
+                self.assertNotEqual(captured_uploads[2]["idem"], captured_uploads[0]["idem"])
+
+                # Upload 4: same file & tags, DIFFERENT --note -> NEW Idempotency-Key, NO 409!
+                rc4, r4 = media_cli.upload_file(f1, tags="alpha,beta", note="v2", config_dir=cfg_up, notify_hud=False)
+                self.assertEqual(rc4, 0, r4)
+                self.assertNotEqual(captured_uploads[3]["idem"], captured_uploads[2]["idem"])
+
+                # Upload 5: same bytes & tags & note, DIFFERENT filename -> NEW Idempotency-Key, NO 409!
+                rc5, r5 = media_cli.upload_file(f2, tags="alpha,beta", note="v2", config_dir=cfg_up, notify_hud=False)
+                self.assertEqual(rc5, 0, r5)
+                self.assertNotEqual(captured_uploads[4]["idem"], captured_uploads[3]["idem"])
+
+                # Upload 6: same file & tags & note, DIFFERENT --private -> NEW Idempotency-Key, NO 409!
+                rc6, r6 = media_cli.upload_file(f1, tags="alpha,beta", note="v2", private=True, config_dir=cfg_up, notify_hud=False)
+                self.assertEqual(rc6, 0, r6)
+                self.assertNotEqual(captured_uploads[5]["idem"], captured_uploads[3]["idem"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

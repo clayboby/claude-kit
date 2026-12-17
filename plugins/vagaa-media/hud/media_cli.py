@@ -17,6 +17,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import ssl
 import stat
 import struct
@@ -477,6 +478,61 @@ def _stream_upload_once(
         conn.close()
 
 
+_SIMPLE_ASCII_TAG_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+
+
+def _normalize_upload_tags(tags: str) -> tuple[list[str], list[str]]:
+    """Return ``(clean_tags, normalized_tags)`` from a comma-separated CLI ``--tags`` string."""
+    if not tags:
+        return ([], [])
+    clean = [t.strip() for t in tags.split(",") if t.strip()]
+    norm: list[str] = []
+    for t in clean:
+        low = t.lower()
+        if low not in norm:
+            norm.append(low)
+    return (clean, norm)
+
+
+def _encode_upload_tags_header(clean_tags: list[str]) -> str:
+    """Encode tags for ``X-Tags`` / ``X-Media-Tags`` without server-incompatible ``%XX`` escaping.
+
+    Simple pure-ASCII tag lists are sent as literal comma-separated ``a,b``; complex tags
+    (CJK, internal spaces, ``+``, etc.) are sent as an ASCII-escaped JSON array
+    ``json.dumps(clean_tags, ensure_ascii=True)`` supported natively by ``media-mcp/upload_api.py``.
+    """
+    if not clean_tags:
+        return ""
+    if all(_SIMPLE_ASCII_TAG_RE.match(t) for t in clean_tags):
+        return ",".join(clean_tags)
+    return json.dumps(clean_tags, ensure_ascii=True, separators=(",", ":"))
+
+
+def _compute_upload_idempotency_key(
+    *,
+    sha256: str,
+    private: bool,
+    filename: str,
+    note: str,
+    normalized_tags: list[str],
+) -> str:
+    """Compute a deterministic Idempotency-Key covering content hash + all upload metadata."""
+    payload = json.dumps(
+        {
+            "sha256": sha256,
+            "private": bool(private),
+            "filename": filename,
+            "note": (note or "").strip(),
+            "tags": normalized_tags,
+        },
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    digest = hashlib.sha256(payload).hexdigest()
+    return f"vagaa-u2-{digest[:40]}"
+
+
 def upload_file(
     file_path: Path,
     *,
@@ -524,7 +580,15 @@ def upload_file(
     sha256 = str(meta["sha256"])
     size_bytes = int(meta["size_bytes"])
     priv_str = "true" if private else "false"
-    idem_key = f"vagaa-sha256-{sha256[:40]}-p{1 if private else 0}"
+    clean_note = note.strip() if note else ""
+    clean_tags, norm_tags = _normalize_upload_tags(tags)
+    idem_key = _compute_upload_idempotency_key(
+        sha256=sha256,
+        private=private,
+        filename=basename,
+        note=clean_note,
+        normalized_tags=norm_tags,
+    )
 
     headers: dict[str, str] = {
         "Authorization": f"Bearer {token}",
@@ -538,16 +602,14 @@ def upload_file(
         "X-Media-Private": priv_str,
         "X-Private": priv_str,
     }
-    if note:
-        enc_note = quote(note, safe="")
+    if clean_note:
+        enc_note = quote(clean_note, safe="")
         headers["X-Media-Note"] = enc_note
         headers["X-Note"] = enc_note
-    if tags:
-        tag_parts = [quote(t.strip(), safe="-_.:/") for t in tags.split(",") if t.strip()]
-        if tag_parts:
-            enc_tags = ",".join(tag_parts)
-            headers["X-Media-Tags"] = enc_tags
-            headers["X-Tags"] = enc_tags
+    if clean_tags:
+        enc_tags = _encode_upload_tags_header(clean_tags)
+        headers["X-Media-Tags"] = enc_tags
+        headers["X-Tags"] = enc_tags
 
     status = 0
     body = b""
