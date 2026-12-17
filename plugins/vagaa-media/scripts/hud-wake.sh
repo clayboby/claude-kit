@@ -230,7 +230,7 @@ if [ "$EVENT_KIND" = "foreground" ] && [ -n "$URL" ] && [ -n "$token" ]; then
           | python3 -I -B -c '
 import json, os, subprocess, sys
 
-def _resolve_stable_host_pid(raw_ppid: str) -> int | None:
+def _resolve_stable_host_pid(raw_ppid):
     # 1. Explicit stable host PID passed by host runtime takes top precedence
     for env_k in ("VAGAA_HUD_HOST_PID", "CLAUDE_CODE_PID", "SEMA_PID"):
         v = (os.environ.get(env_k) or "").strip()

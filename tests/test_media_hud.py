@@ -809,6 +809,10 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             fake_new_root = base / "vagaa-media-0.5.6"
             (fake_new_root / "scripts").mkdir(parents=True)
             (fake_new_root / "hud").mkdir(parents=True)
+            (fake_new_root / ".claude-plugin").mkdir(parents=True)
+            (fake_new_root / ".claude-plugin" / "plugin.json").write_bytes(
+                (PLUGIN_ROOT / ".claude-plugin" / "plugin.json").read_bytes()
+            )
             for fn in ("hud-wake.sh", "vagaa-hud-line"):
                 src = PLUGIN_ROOT / "scripts" / fn
                 dst = fake_new_root / "scripts" / fn
@@ -1506,6 +1510,426 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             diag = cli.run_doctor(cache_dir=cdir, settings_override={"claude": cc_cfg, "sema": cc_cfg})
             self.assertFalse(diag["trampoline"]["ok"])
             self.assertFalse(diag["ok"])
+
+    def test_h2_h5_concurrent_activation_lock_and_real_cli_double_check_no_deadlock(self):
+        """H2 + H5: Foreground/background activation share root lock; real CLI wake --daemon double-check never deadlocks."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "cache"
+            scope_a = model.compute_scope_id("https://acct-a.example.com/mcp", "tok-a")
+            scope_b = model.compute_scope_id("https://acct-b.example.com/mcp", "tok-b")
+
+            # H2: Hold root publish_lock (simulating foreground B writing active-scope on empty cache),
+            # launch background A (`activate=False`) concurrently -> A MUST block on root lock, then yield to B!
+            bg_result: list[tuple[str, bool]] = []
+            with model.publish_lock(cdir):
+                th_bg = threading.Thread(
+                    target=lambda: bg_result.append(model.set_active_scope(cdir, scope_a, activate=False)),
+                    daemon=True,
+                )
+                th_bg.start()
+                time.sleep(0.15)
+                # Background thread MUST still be waiting for the root lock!
+                self.assertTrue(th_bg.is_alive())
+                model.scope_dir(cdir, scope_b, create=True)
+                model.atomic_write_text(cdir / "active-scope", f"{scope_b}\n", mode=0o600)
+            th_bg.join(timeout=3.0)
+            self.assertFalse(th_bg.is_alive())
+            self.assertEqual(bg_result, [(scope_b, False)])
+            self.assertEqual(model.load_active_scope_id(cdir), scope_b)
+
+            # H5: Real CLI `wake --daemon` hits the double-check branch INSIDE `publish_lock(sdir)` without deadlocking!
+            cdir2 = base / "cache-h5"
+            cfg_dir = base / "cfg-h5"
+            url = "https://h5.example.com/mcp"
+            tok = "tok-h5-double-check"
+            creds.save_credentials_to_keychain(url, tok, config_dir=cfg_dir, use_keychain=False)
+            sc = model.compute_scope_id(url, tok)
+            sdir = model.scope_dir(cdir2, sc, create=True)
+
+            # Force 1st syncd_is_running -> False (so CLI enters `with publish_lock(sdir):`),
+            # and 2nd syncd_is_running (inside lock!) -> True (so CLI calls bump_wake_seq_locked!).
+            calls = {"n": 0}
+            orig_running = syncd.syncd_is_running
+
+            def _flip_running(cache_p: Path, scope_id: str) -> bool:
+                calls["n"] += 1
+                return calls["n"] >= 2
+
+            syncd.syncd_is_running = _flip_running  # type: ignore[assignment]
+            try:
+                rc_box: list[int] = []
+                th_cli = threading.Thread(
+                    target=lambda: rc_box.append(
+                        cli.main(["--cache-dir", str(cdir2), "wake", "--daemon", "--config-dir", str(cfg_dir)])
+                    ),
+                    daemon=True,
+                )
+                th_cli.start()
+                th_cli.join(timeout=3.0)
+                self.assertFalse(th_cli.is_alive(), "H5 regression: wake --daemon deadlocked on nested publish.lock!")
+                self.assertEqual(rc_box, [0])
+                self.assertEqual(calls["n"], 2)
+                self.assertEqual(syncd._read_wake_seq(sdir), 1)
+            finally:
+                syncd.syncd_is_running = orig_running  # type: ignore[assignment]
+
+    def test_h4_r2_wrap_preserves_stdin_degraded_trampoline_bounded_and_custom_cache_unwrap(self):
+        """H4-r2: Normal & degraded trampoline share bounded wrapper preserving host stdin; custom --cache-dir unwraps without nesting."""
+        line_script = str(PLUGIN_ROOT / "scripts" / "vagaa-hud-line")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir1 = base / "my-custom-cache-one"
+            cdir2 = base / "my-custom-cache-two"
+            cc_cfg = base / "cc-settings.json"
+            cc_cfg.write_text(json.dumps({"statusLine": {"type": "command", "command": "my-stdin-bar"}}), encoding="utf-8")
+
+            # 1. Install into custom non-standard --cache-dir (does NOT end in /vagaa-media/bin/)
+            cli.install_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_cfg}, cache_dir=cdir1)
+            tramp1 = cli.trampoline_path(cdir1)
+            self.assertIn(cli._TRAMPOLINE_MAGIC, tramp1.read_text(encoding="utf-8"))
+
+            # Normal path preserves host JSON stdin for wrapped command!
+            host_json = '{"model":"opus","cost":{"usd":0.12}}'
+            env1 = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "VAGAA_HUD_CACHE_DIR": str(cdir1),
+                "VAGAA_HUD_NO_SELF_WAKE": "1",
+                "VAGAA_HUD_WRAP_CMD": "cat",
+            }
+            r_norm = subprocess.run([line_script], input=host_json, text=True, capture_output=True, env=env1, timeout=5)
+            self.assertEqual(r_norm.returncode, 0, r_norm.stderr)
+            self.assertIn(host_json, r_norm.stdout)
+            self.assertIn("media 就绪", r_norm.stdout)
+
+            # 2. Degraded trampoline (current-plugin-root points to missing target) STILL preserves stdin,
+            # bounds hanging command by timeout, truncates output to 512B, and blocks recursion!
+            cli.current_root_path(cdir1).write_text("/nonexistent/plugin/root\n", encoding="utf-8")
+            r_deg_in = subprocess.run(
+                [str(tramp1)],
+                input=host_json,
+                text=True,
+                capture_output=True,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "VAGAA_HUD_WRAP_CMD": "cat"},
+                timeout=5,
+            )
+            self.assertEqual(r_deg_in.returncode, 0, r_deg_in.stderr)
+            self.assertEqual(r_deg_in.stdout.strip(), host_json)
+
+            t0 = time.monotonic()
+            r_deg_to = subprocess.run(
+                [str(tramp1)],
+                input="{}",
+                text=True,
+                capture_output=True,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "VAGAA_HUD_WRAP_CMD": "sleep 30", "VAGAA_HUD_WRAP_TIMEOUT_S": "1"},
+                timeout=6,
+            )
+            self.assertEqual(r_deg_to.returncode, 0)
+            self.assertLess(time.monotonic() - t0, 4.0)
+
+            r_deg_big = subprocess.run(
+                [str(tramp1)],
+                input="{}",
+                text=True,
+                capture_output=True,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "VAGAA_HUD_WRAP_CMD": "printf '%02000d' 0"},
+                timeout=5,
+            )
+            self.assertEqual(r_deg_big.returncode, 0)
+            self.assertLessEqual(len(r_deg_big.stdout.strip().encode("utf-8")), 512)
+
+            r_deg_rec = subprocess.run(
+                [str(tramp1)],
+                input="{}",
+                text=True,
+                capture_output=True,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "VAGAA_HUD_WRAP_CMD": str(tramp1)},
+                timeout=5,
+            )
+            self.assertEqual(r_deg_rec.returncode, 0)
+
+            # 3. Migrating from custom cache 1 -> custom cache 2 recognizes tramp1 via magic+owner, zero nesting!
+            cli.install_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_cfg}, cache_dir=cdir2)
+            cmd2 = json.loads(cc_cfg.read_text(encoding="utf-8"))["statusLine"]["command"]
+            self.assertEqual(cmd2.count("VAGAA_HUD_WRAP_CMD="), 1)
+            self.assertIn("VAGAA_HUD_WRAP_CMD=my-stdin-bar", cmd2)
+            self.assertNotIn("my-custom-cache-one", cmd2)
+            self.assertIn(str(cli.trampoline_path(cdir2)), cmd2)
+
+    def test_m1_m3_m4_m5_m6_m7_m8_l1_l2_r2_comprehensive_regressions(self):
+        """Comprehensive r2 regressions for M1, M3, M4, M5, M6, M7, M8, L1, L2."""
+        import ast
+
+        # M3a: hud-wake.sh contains zero Python 3.10+ `X | Y` union syntax (Python 3.9 safe!)
+        wake_sh_src = (PLUGIN_ROOT / "scripts" / "hud-wake.sh").read_text(encoding="utf-8")
+        self.assertNotIn("-> int | None", wake_sh_src)
+        # Extract the host PID resolver snippet and verify AST has no BitOr in annotations
+        idx = wake_sh_src.index("def _resolve_stable_host_pid")
+        end_idx = wake_sh_src.index("' \"$PLUGIN_ROOT\" \"${PPID:-}\"", idx)
+        snippet = "import json, os, subprocess, sys\n" + wake_sh_src[idx:end_idx]
+        tree = ast.parse(snippet)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.returns is not None:
+                self.assertFalse(any(isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitOr) for n in ast.walk(node.returns)))
+
+        # L2: Companion HTML checks local receipt expiration BEFORE returning on authError!
+        clk_start = companion.COMPANION_HTML.index("function updateClockLabels()")
+        clk_end = companion.COMPANION_HTML.index("function renderAll()", clk_start)
+        clk_body = companion.COMPANION_HTML[clk_start:clk_end]
+        self.assertLess(clk_body.index("isFreshReceipt(snap, nowSec)"), clk_body.index("if (authError)"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # M1: Short list + transient probe failure retains unconfirmed active job up to MAX_MISSING_POLLS,
+            # drops on explicit 404/not_found, AND preserves concurrent Hook job added mid-poll!
+            cdir_m1 = base / "cache-m1"
+            sc_m1 = "scopem1test0"
+            model.set_active_scope_id(sc_m1, cache_dir=cdir_m1)
+            sdir_m1 = model.scope_dir(cdir_m1, sc_m1, create=True)
+            syncd.ingest_tool_event(
+                {"tool_name": "mcp__media__image_submit", "tool_response": {"job_id": "image-keep-transient", "status": "running", "progress": 0.2}},
+                cache_dir=cdir_m1,
+                scope=sc_m1,
+            )
+            syncd.ingest_tool_event(
+                {"tool_name": "mcp__media__image_submit", "tool_response": {"job_id": "image-gone-404", "status": "running", "progress": 0.3}},
+                cache_dir=cdir_m1,
+                scope=sc_m1,
+            )
+
+            class FlakyClient:
+                def __init__(self) -> None:
+                    self.last_tool_error = ""
+                    self.injected_concurrent = False
+
+                def call_tool(self, name: str, arguments: dict) -> dict | None:
+                    self.last_tool_error = ""
+                    if name == "jobs_list":
+                        # Simulate a concurrent PostToolUse Hook arriving mid-poll!
+                        if not self.injected_concurrent:
+                            self.injected_concurrent = True
+                            syncd.ingest_tool_event(
+                                {"tool_name": "mcp__media__image_submit", "tool_response": {"job_id": "image-concurrent-hook", "status": "running", "progress": 0.05}},
+                                cache_dir=cdir_m1,
+                                scope=sc_m1,
+                            )
+                        return {"jobs": [{"job_id": "image-done-1", "status": "completed", "progress": 1.0}]}
+                    if name == "image_status":
+                        jid = arguments.get("job_id")
+                        if jid == "image-gone-404":
+                            self.last_tool_error = "not_found"
+                            return None
+                        self.last_tool_error = "transient"
+                        return None
+                    return None
+
+            fc = FlakyClient()
+            ok_m1, snap_m1, _ = syncd.poll_once(fc, cache_dir=cdir_m1, scope=sc_m1)  # type: ignore[arg-type]
+            self.assertTrue(ok_m1)
+            tracked_after_1 = model.load_tracked_active(sdir_m1)
+            # 404 dropped, transient retained, concurrent Hook job preserved!
+            self.assertNotIn("image-gone-404", tracked_after_1)
+            self.assertIn("image-keep-transient", tracked_after_1)
+            self.assertIn("image-concurrent-hook", tracked_after_1)
+            self.assertEqual(tracked_after_1["image-keep-transient"].get("missing_polls"), 1)
+
+            # After MAX_MISSING_POLLS consecutive transient failures on short list, it finally ages out
+            for _ in range(syncd.MAX_MISSING_POLLS - 1):
+                syncd.poll_once(fc, cache_dir=cdir_m1, scope=sc_m1)  # type: ignore[arg-type]
+            self.assertNotIn("image-keep-transient", model.load_tracked_active(sdir_m1))
+
+            # M3b: Continuous offline with LIVE parent_pid AND repeated wake.seq bumps STILL obeys idle_exit_s & max_lease_s!
+            cdir_m3 = base / "cache-m3"
+            model.save_mode(mode="ribbon", cache_dir=cdir_m3)
+            url_m3 = "http://127.0.0.1:1/mcp"
+            tok_m3 = "tok-m3-offline-wake"
+            sc_m3 = model.compute_scope_id(url_m3, tok_m3)
+            stop_bumper = threading.Event()
+
+            def _bump_loop() -> None:
+                while not stop_bumper.is_set():
+                    syncd.bump_wake_seq(cdir_m3, sc_m3)
+                    time.sleep(0.12)
+
+            bumper = threading.Thread(target=_bump_loop, daemon=True)
+            bumper.start()
+            t0_m3 = time.monotonic()
+            try:
+                rc_m3 = syncd.run_syncd(
+                    url=url_m3,
+                    token=tok_m3,
+                    cache_dir=cdir_m3,
+                    idle_exit_s=0.6,
+                    max_lease_s=2.0,
+                    once=False,
+                    parent_pid=os.getpid(),  # LIVE parent PID!
+                )
+            finally:
+                stop_bumper.set()
+                bumper.join(timeout=2.0)
+            elapsed_m3 = time.monotonic() - t0_m3
+            self.assertEqual(rc_m3, 0)
+            self.assertLess(elapsed_m3, 3.5, f"offline syncd with live parent_pid & wakes failed to exit: {elapsed_m3:.2f}s")
+
+            # M4 + M5: Persisted observed_at survives 12-item window eviction; upload receipt preserves last_sync_at AND error health!
+            cdir_m4 = base / "cache-m4"
+            sc_m4 = "scopem4m5000"
+            model.set_active_scope_id(sc_m4, cache_dir=cdir_m4)
+            sdir_m4 = model.scope_dir(cdir_m4, sc_m4, create=True)
+            # First publish a timestamp-less completed job
+            snap_init = syncd._publish_merged(
+                [model.project_job_row({"job_id": "img-nots-01", "status": "completed"})],  # type: ignore[list-item]
+                cache_dir=cdir_m4,
+                source="poll",
+                scope=sc_m4,
+                replace_scope_list=True,
+            )
+            orig_obs = snap_init["items"][0]["observed_at"]
+            # Push it out of the 12-item display window with 15 newer jobs
+            fifteen_newer = [
+                model.project_job_row({"job_id": f"img-new-{i:02d}", "status": "completed", "updated_at": time.time() + 10 + i})
+                for i in range(15)
+            ]
+            syncd._publish_merged(
+                [r for r in fifteen_newer if r is not None],
+                cache_dir=cdir_m4,
+                source="poll",
+                scope=sc_m4,
+                replace_scope_list=True,
+            )
+            time.sleep(0.05)
+            # Now img-nots-01 reappears without updated_at -> MUST keep exact original observed_at from observed-terminal.json!
+            snap_reappear = syncd._publish_merged(
+                [model.project_job_row({"job_id": "img-nots-01", "status": "completed"})],  # type: ignore[list-item]
+                cache_dir=cdir_m4,
+                source="poll",
+                scope=sc_m4,
+                replace_scope_list=True,
+            )
+            self.assertEqual(snap_reappear["items"][0]["observed_at"], orig_obs)
+
+            # Seed an active job with old last_sync_at and auth_failed health, then record upload receipt!
+            old_sync_ts = time.time() - 50.0
+            active_err_snap = model.build_snapshot(
+                [model.project_job_row({"job_id": "vid-stale-1", "service": "video", "status": "running", "progress": 0.4, "eta_s": 42})],  # type: ignore[list-item]
+                scope=sc_m4,
+                now=old_sync_ts,
+                last_sync_at=old_sync_ts,
+                gateway_ok=False,
+                health=model.HEALTH_AUTH_FAILED,
+            )
+            render.write_rendered_artifacts(active_err_snap, cache_dir=cdir_m4, scope=sc_m4)
+            snap_after_up = syncd.record_upload_receipt({"asset_id": "as-up999999", "filename": "a.png"}, cache_dir=cdir_m4, scope=sc_m4)
+            self.assertIsNotNone(snap_after_up)
+            # M4: last_sync_at NOT refreshed by upload receipt, and upload_receipt field populated!
+            self.assertAlmostEqual(snap_after_up["last_sync_at"], round(old_sync_ts, 3), places=2)
+            self.assertEqual(snap_after_up["upload_receipt"]["asset_id"], "as-up999999")
+            # M5: Error health state NOT reset to ready by upload receipt!
+            self.assertEqual(snap_after_up["health"], model.HEALTH_AUTH_FAILED)
+            self.assertFalse(snap_after_up["gateway_ok"])
+
+            # M5: MOD_UI Placed & Pane honor health error and hide old active counts & stale ETA!
+            desk_modui = render.render_modui_bundle(snap_after_up, surface="desktop", mode="drawer", auto_reveal=False)
+            placed = [x for x in desk_modui if x["site"] == "Placed"][0]
+            pane = [x for x in desk_modui if x["site"] == "Pane"][0]
+            placed_lbl = placed["tree"]["children"][0]["props"]["label"]
+            self.assertIn("鉴权失败", placed_lbl)
+            self.assertNotIn("◆", placed_lbl)
+            pane_json = json.dumps(pane, ensure_ascii=False)
+            self.assertIn("鉴权失败", pane_json)
+            self.assertNotIn("运行 1", pane_json)
+            self.assertNotIn("00:42", pane_json)
+
+            # M6: demo on empty cache MUST NOT create root statusline-idle.ansi; companion exit never deletes other scope's launcher!
+            cdir_m6 = base / "cache-m6"
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.main(["--cache-dir", str(cdir_m6), "demo"])
+            self.assertFalse((cdir_m6 / "statusline-idle.ansi").exists())
+            live_launcher = companion.write_launcher_html(cdir_m6, 18791, "tok-live", scope_override=None)
+            self.assertTrue(live_launcher.name.startswith("launch-companion-live-"))
+            # Run a short demo companion serve_forever and stop it via thread shutdown -> live launcher MUST survive!
+            srv_demo, tok_d = companion.create_server(cache_dir=cdir_m6, port=0, scope_override="demo")
+            demo_launcher = companion.write_launcher_html(cdir_m6, srv_demo.server_address[1], tok_d, scope_override="demo")
+            self.assertTrue(demo_launcher.name.startswith("launch-companion-demo-"))
+            srv_demo.owned_launchers.add(demo_launcher)
+            srv_demo.server_close()
+            for lf in list(srv_demo.owned_launchers):
+                lf.unlink()
+            self.assertFalse(demo_launcher.exists())
+            self.assertTrue(live_launcher.exists())
+
+            # M7: Cross-cache migration + 2nd install preserves has_original_statusLine=False so uninstall restores user cmd!
+            cc_m7 = base / "m7-settings.json"
+            old_tramp_m7 = "/Users/example/old-xdg/vagaa-media/bin/vagaa-hud-line"
+            cc_m7.write_text(
+                json.dumps({"statusLine": {"type": "command", "command": f"VAGAA_HUD_WRAP_CMD='my-user-bar' {old_tramp_m7}"}}),
+                encoding="utf-8",
+            )
+            cdir_m7 = base / "cache-m7-new"
+            cli.install_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_m7}, cache_dir=cdir_m7)
+            meta1 = json.loads(cli._install_meta_path(cdir_m7, "claude").read_text(encoding="utf-8"))
+            self.assertFalse(meta1["has_original_statusLine"])
+            # 2nd reinstall in the new cache MUST keep has_original_statusLine=False!
+            cli.install_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_m7}, cache_dir=cdir_m7)
+            meta2 = json.loads(cli._install_meta_path(cdir_m7, "claude").read_text(encoding="utf-8"))
+            self.assertFalse(meta2["has_original_statusLine"])
+            # Uninstall MUST unwrap and restore `my-user-bar` instead of deleting statusLine!
+            cli.uninstall_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_m7}, cache_dir=cdir_m7)
+            after_uninst = json.loads(cc_m7.read_text(encoding="utf-8"))
+            self.assertEqual(after_uninst["statusLine"]["command"], "my-user-bar")
+            # Shared settings lock path is identical regardless of cache_dir!
+            with cli._settings_install_lock(cc_m7) as lock_p:
+                self.assertEqual(lock_p.parent, cc_m7.resolve().parent)
+
+            # M8: Unparseable or older plugin version refuses BOTH root pointer AND trampoline script overwrite!
+            cdir_m8 = base / "cache-m8"
+            def _mk_plug(name: str, ver: str | None) -> Path:
+                rt = base / name
+                (rt / "scripts").mkdir(parents=True)
+                (rt / ".claude-plugin").mkdir(parents=True)
+                if ver is not None:
+                    (rt / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": "vagaa-media", "version": ver}), encoding="utf-8")
+                dst = rt / "scripts" / "vagaa-hud-line"
+                dst.write_bytes((PLUGIN_ROOT / "scripts" / "vagaa-hud-line").read_bytes())
+                dst.chmod(0o755)
+                return rt
+
+            p_good = _mk_plug("m8-good-056", "0.5.6")
+            p_old = _mk_plug("m8-old-052", "0.5.2")
+            p_badver = _mk_plug("m8-badver", "not-a-semver")
+            p_nover = _mk_plug("m8-nover", None)
+
+            tramp_m8 = cli.ensure_trampoline(cdir_m8, plugin_root=p_good, allow_downgrade=True)
+            marker_text = tramp_m8.read_text(encoding="utf-8") + "# SENTINEL_DO_NOT_OVERWRITE\n"
+            tramp_m8.write_text(marker_text, encoding="utf-8")
+            tramp_m8.chmod(0o700)
+
+            for bad_root in (p_old, p_badver, p_nover):
+                cli.ensure_trampoline(cdir_m8, plugin_root=bad_root)
+                self.assertEqual(Path(cli.current_root_path(cdir_m8).read_text().strip()).resolve(), p_good.resolve())
+                self.assertIn("SENTINEL_DO_NOT_OVERWRITE", tramp_m8.read_text(encoding="utf-8"))
+
+            # L1: `vagaa-hud sync --token-file` accepts 4096B token + trailing newline (4097B file)!
+            tok_4096_p = base / "tok4096.txt"
+            tok_4096 = "A" * creds.MAX_TOKEN_BYTES
+            model.atomic_write_text(tok_4096_p, tok_4096 + "\n", mode=0o600)
+            self.assertEqual(tok_4096_p.stat().st_size, creds.MAX_TOKEN_BYTES + 1)
+            seen_sync_tok: list[str] = []
+            orig_run_syncd = syncd.run_syncd
+
+            def _cap_syncd(**kwargs: object) -> int:
+                seen_sync_tok.append(str(kwargs.get("token") or ""))
+                return 0
+
+            syncd.run_syncd = _cap_syncd  # type: ignore[assignment]
+            try:
+                rc_l1 = cli.main(["--cache-dir", str(cdir_m8), "sync", "--url", "https://l1.example.com/mcp", "--token-file", str(tok_4096_p), "--once"])
+                self.assertEqual(rc_l1, 0)
+                self.assertEqual(seen_sync_tok, [tok_4096])
+            finally:
+                syncd.run_syncd = orig_run_syncd  # type: ignore[assignment]
 
 
 if __name__ == "__main__":

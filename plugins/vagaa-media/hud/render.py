@@ -167,7 +167,7 @@ def _snapshot_health(snapshot: dict[str, Any] | None) -> str:
 def _fresh_receipt(snapshot: dict[str, Any] | None, *, now: float | None = None) -> dict[str, Any] | None:
     if not isinstance(snapshot, dict):
         return None
-    r = snapshot.get("receipt")
+    r = snapshot.get("upload_receipt") or snapshot.get("receipt")
     if not isinstance(r, dict) or not r.get("asset_id"):
         return None
     ref_ts = float(snapshot.get("updated_at") or time.time()) if now is None else float(now)
@@ -563,6 +563,8 @@ def render_modui_bundle(
     failed = int(counts.get("failed", 0))
     in_flight = running + queued
     primary = _pick_primary(snapshot)
+    health = _snapshot_health(snapshot)
+    health_err = health in model.HEALTH_ERROR_STATES
 
     out: list[dict[str, Any]] = []
 
@@ -587,7 +589,7 @@ def render_modui_bundle(
                 )
         # ToolProgress (terminal-only per Sema 1.0.174 MOD_UI_SURFACE_TABLE!)
         # Suppress stale active progress/ETA when gateway health is in an error state
-        if primary is not None and primary.get("status") in model.ACTIVE_STATUSES and _snapshot_health(snapshot) not in model.HEALTH_ERROR_STATES:
+        if primary is not None and primary.get("status") in model.ACTIVE_STATUSES and not health_err:
             pct = f"{primary['progress']}%" if primary.get("progress") is not None else "处理中"
             tp_text = cap_utf16(f"{primary.get('short_id', 'JOB')} · {pct} · {format_eta(primary.get('eta_s'))}", MOD_UI_TOOL_PROGRESS_MAX_UTF16)
             out.append(
@@ -602,10 +604,20 @@ def render_modui_bundle(
             )
     else:
         # desktop -> Placed (micro capsule in toolbar edge, <= 12 UTF-16 units)
-        badge_num = in_flight if in_flight > 0 else (failed if failed > 0 else completed)
-        badge_str = "99+" if badge_num > 99 else str(badge_num)
-        glyph = "◆" if in_flight > 0 else ("▲" if failed > 0 else "●")
-        pill_label = cap_utf16(f"{glyph} {badge_str}", MOD_UI_PLACED_MAX_UTF16)
+        # M5: Health errors take priority over stale active counts!
+        if health_err:
+            err_badges = {
+                model.HEALTH_NO_CREDENTIALS: "◌ 未配凭据",
+                model.HEALTH_AUTH_FAILED: "✖ 鉴权失败",
+                model.HEALTH_FORBIDDEN: "✖ 权限不足",
+                model.HEALTH_OFFLINE: "◌ 离线",
+            }
+            pill_label = cap_utf16(err_badges.get(health, "✖ 异常"), MOD_UI_PLACED_MAX_UTF16)
+        else:
+            badge_num = in_flight if in_flight > 0 else (failed if failed > 0 else completed)
+            badge_str = "99+" if badge_num > 99 else str(badge_num)
+            glyph = "◆" if in_flight > 0 else ("▲" if failed > 0 else "●")
+            pill_label = cap_utf16(f"{glyph} {badge_str}", MOD_UI_PLACED_MAX_UTF16)
         out.append(
             {
                 "surface": "desktop",
@@ -621,18 +633,29 @@ def render_modui_bundle(
 
     # Pane (both terminal and desktop when mode == drawer)
     if mode == "drawer":
+        # M5: Under health error, lead with health status and hide stale active counts & ETA!
+        if health_err:
+            htxt, _ = _health_label(health)
+            header_txt = f"{htxt} · 旧快照（就绪 {completed} · 异常 {failed}）"
+        else:
+            header_txt = f"运行 {running} · 排队 {queued} · 就绪 {completed} · 异常 {failed}"
         children: list[dict[str, Any]] = [
             {
                 "type": "Text",
                 "props": {"tabular": True},
-                "children": [f"运行 {running} · 排队 {queued} · 就绪 {completed} · 异常 {failed}"],
+                "children": [header_txt],
             }
         ]
-        used_chars = utf16_len(children[0]["children"][0])
+        used_chars = utf16_len(header_txt)
         for it in (snapshot.get("items") or [])[: model.MAX_ITEMS]:
             pct = f"{it['progress']}%" if it.get("progress") is not None else "—"
             priv = " 🔒" if it.get("private") else ""
-            row_src = f"{it.get('short_id', '—'):<6} {it.get('status', ''):<10} {pct:<4} {format_eta(it.get('eta_s'))}{priv}"
+            if health_err and it.get("status") in model.ACTIVE_STATUSES:
+                row_src = f"{it.get('short_id', '—'):<6} {'旧快照':<8} {pct:<4} —{priv}"
+            elif health_err:
+                row_src = f"{it.get('short_id', '—'):<6} {it.get('status', ''):<10} {pct:<4} —{priv}"
+            else:
+                row_src = f"{it.get('short_id', '—'):<6} {it.get('status', ''):<10} {pct:<4} {format_eta(it.get('eta_s'))}{priv}"
             if used_chars + utf16_len(row_src) + 120 > MOD_UI_PANE_MAX_UTF16:
                 break
             children.append({"type": "Code", "props": {"source": row_src, "wrap": "truncate-end"}})
@@ -741,8 +764,9 @@ def write_idle_bootstrap_artifacts(
         idle_ansi = ""
     else:
         idle_ansi = render_idle_statusline(None, health=health, max_cols=72, color=True)
-    model.atomic_write_text(cdir / "statusline-idle.ansi", (idle_ansi + "\n") if idle_ansi else "", mode=0o600)
     sc = model.validate_scope_id(scope or model.load_active_scope_id(cdir))
+    if scope != "demo":
+        model.atomic_write_text(cdir / "statusline-idle.ansi", (idle_ansi + "\n") if idle_ansi else "", mode=0o600)
     if sc:
         sdir = model.scope_dir(cdir, sc, create=True)
         model.atomic_write_text(sdir / "statusline-idle.ansi", (idle_ansi + "\n") if idle_ansi else "", mode=0o600)
@@ -799,7 +823,8 @@ def write_rendered_artifacts(
     model.atomic_write_text(sdir / "statusline-meta.env", _format_statusline_meta(snapshot, state_tag), mode=0o600)
 
     active_sc = model.load_active_scope_id(cdir)
-    if not active_sc or active_sc == sc:
+    # M6: Isolated demo scope NEVER overwrites the root statusline-idle.ansi!
+    if sc != "demo" and (not active_sc or active_sc == sc):
         model.atomic_write_text(cdir / "statusline-idle.ansi", (idle_ansi + "\n") if idle_ansi else "", mode=0o600)
 
     bundle = {

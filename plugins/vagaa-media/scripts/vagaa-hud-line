@@ -26,10 +26,25 @@ _run_wrap_bounded() {
   if [ -z "$_wtmp" ]; then
     return 0
   fi
+  chmod 600 "$_wtmp" 2>/dev/null || true
+
+  _win=""
+  if [ ! -t 0 ]; then
+    _win="$(mktemp "${TMPDIR:-/tmp}/vagaa-wrap-in.XXXXXX" 2>/dev/null || true)"
+    if [ -n "$_win" ]; then
+      chmod 600 "$_win" 2>/dev/null || true
+      (head -c 65536 >"$_win" 2>/dev/null || dd bs=65536 count=1 >"$_win" 2>/dev/null || true)
+    fi
+  fi
 
   (
     ulimit -f 16 2>/dev/null || true
-    VAGAA_HUD_WRAP_DEPTH=1 exec sh -c "$_wcmd" </dev/null >"$_wtmp" 2>/dev/null
+    unset VAGAA_HUD_WRAP_CMD
+    if [ -n "$_win" ] && [ -f "$_win" ] && [ ! -L "$_win" ]; then
+      VAGAA_HUD_WRAP_DEPTH=1 exec sh -c "$_wcmd" <"$_win" >"$_wtmp" 2>/dev/null
+    else
+      VAGAA_HUD_WRAP_DEPTH=1 exec sh -c "$_wcmd" </dev/null >"$_wtmp" 2>/dev/null
+    fi
   ) &
   _wpid=$!
 
@@ -58,9 +73,12 @@ _run_wrap_bounded() {
 
   _wline=""
   if [ -f "$_wtmp" ] && [ ! -L "$_wtmp" ]; then
-    _wline="$(head -n 1 "$_wtmp" 2>/dev/null | dd bs=1 count=512 2>/dev/null || true)"
+    _wline="$(head -n 1 "$_wtmp" 2>/dev/null | head -c 512 2>/dev/null || head -n 1 "$_wtmp" 2>/dev/null | dd bs=1 count=512 2>/dev/null || true)"
   fi
   rm -f "$_wtmp" 2>/dev/null || true
+  if [ -n "$_win" ]; then
+    rm -f "$_win" 2>/dev/null || true
+  fi
   printf '%s' "$_wline"
 }
 

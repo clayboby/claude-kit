@@ -33,10 +33,12 @@ IDLE_POLL_S = 10.0
 MAX_BACKOFF_S = 30.0
 DEFAULT_IDLE_EXIT_S = 1800.0
 DEFAULT_MAX_LEASE_S = 1800.0
+DEFAULT_PARENT_MAX_LEASE_S = 14400.0
 REQUEST_TIMEOUT_S = 6.0
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 JOBS_LIST_LIMIT = 20
 MAX_PROBES_PER_POLL = 4
+MAX_MISSING_POLLS = 5
 _PARENT_CHECK_INTERVAL_S = 5.0
 
 
@@ -108,6 +110,33 @@ def _is_scope_forbidden(raw_result: Any) -> bool:
     return False
 
 
+def _is_not_found_text(text: str) -> bool:
+    low = text.lower()
+    return (
+        "not found" in low
+        or "unknown job" in low
+        or "unknown run" in low
+        or "does not exist" in low
+        or "no such job" in low
+        or "no such run" in low
+        or "404" in low
+    )
+
+
+def _is_tool_not_found(raw_result: Any) -> bool:
+    if not isinstance(raw_result, dict) or raw_result.get("isError") is not True:
+        return False
+    content = raw_result.get("content")
+    if isinstance(content, list):
+        for blk in content:
+            if isinstance(blk, dict) and isinstance(blk.get("text"), str) and _is_not_found_text(blk["text"]):
+                return True
+    err = raw_result.get("error")
+    if isinstance(err, str) and _is_not_found_text(err):
+        return True
+    return False
+
+
 def unwrap_mcp_tool_payload(raw_result: Any) -> list[dict[str, Any]]:
     if not isinstance(raw_result, (dict, list)):
         return []
@@ -147,6 +176,7 @@ class StreamableMcpClient:
         self._timeout_s = timeout_s
         self._session_id: str | None = None
         self._req_id = 0
+        self.last_tool_error: str = ""
 
     def _post(self, payload: dict[str, Any], *, expect_response: bool = True) -> tuple[int, dict[str, Any] | None]:
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -235,8 +265,10 @@ class StreamableMcpClient:
         return True
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+        self.last_tool_error = ""
         for attempt in range(2):
             if not self.ensure_initialized():
+                self.last_tool_error = "transient"
                 return None
             self._req_id += 1
             code, doc = self._post(
@@ -255,14 +287,26 @@ class StreamableMcpClient:
                 self._session_id = None
                 continue
             if code < 200 or code >= 300 or not isinstance(doc, dict):
+                self.last_tool_error = "transient"
                 return None
             if "error" in doc:
+                err_obj = doc.get("error")
+                err_msg = err_obj.get("message", "") if isinstance(err_obj, dict) else str(err_obj or "")
+                self.last_tool_error = "not_found" if _is_not_found_text(str(err_msg)) else "transient"
                 return None
             res = doc.get("result")
             if _is_scope_forbidden(res):
                 raise PermanentAuthError(f"MCP {name} scope forbidden", status_code=403, is_token_invalid=False)
+            if _is_tool_not_found(res):
+                self.last_tool_error = "not_found"
+                return None
             docs = unwrap_mcp_tool_payload(res)
-            return docs[0] if docs else None
+            if docs:
+                self.last_tool_error = ""
+                return docs[0]
+            self.last_tool_error = "transient"
+            return None
+        self.last_tool_error = "transient"
         return None
 
 
@@ -301,6 +345,13 @@ def _read_wake_seq(sdir: Path) -> int:
         return 0
 
 
+def bump_wake_seq_locked(sdir: Path) -> int:
+    """Increment `wake.seq` inside `sdir` while caller ALREADY holds `model.publish_lock(sdir)`."""
+    nxt = _read_wake_seq(sdir) + 1
+    model.atomic_write_text(sdir / "wake.seq", f"{nxt}\n", mode=0o600)
+    return nxt
+
+
 def bump_wake_seq(cache_dir: Path, scope: str) -> int:
     """Signal running syncd for `scope` via its own atomic counter file (ZERO os.kill)."""
     sc = model.validate_scope_id(scope)
@@ -308,9 +359,7 @@ def bump_wake_seq(cache_dir: Path, scope: str) -> int:
         return 0
     sdir = model.scope_dir(cache_dir, sc, create=True)
     with model.publish_lock(sdir):
-        nxt = _read_wake_seq(sdir) + 1
-        model.atomic_write_text(sdir / "wake.seq", f"{nxt}\n", mode=0o600)
-        return nxt
+        return bump_wake_seq_locked(sdir)
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -371,11 +420,14 @@ def _publish_merged(
     replace_scope_list: bool = False,
     preserve_active_ids: set[str] | None = None,
     drop_tracked_ids: set[str] | None = None,
+    inspected_tracked_ids: set[str] | None = None,
     probed_timestamps: dict[str, float] | None = None,
+    missing_counts: dict[str, int] | None = None,
     gateway_ok: bool = True,
     health: str = model.HEALTH_READY,
     receipt: dict[str, Any] | None = None,
     preserve_last_sync_at: bool = False,
+    preserve_error_health: bool = False,
 ) -> dict[str, Any] | None:
     """Transactional read-merge-render-publish isolated strictly inside `scopes/<scope>/`."""
     sc = model.validate_scope_id(scope)
@@ -384,18 +436,20 @@ def _publish_merged(
     sdir = model.scope_dir(cache_dir, sc, create=True)
     with model.publish_lock(sdir):
         floor = model.load_redacted_floor(sdir)
+        obs_map = model.load_observed_terminal(sdir)
         prev = model.load_snapshot(cache_dir, scope=sc)
         tracked = model.load_tracked_active(sdir)
         combined: list[dict[str, Any]] = []
-        keep_ids = preserve_active_ids or set()
-        drop_ids = drop_tracked_ids or set()
+        keep_ids = set(preserve_active_ids or ())
+        drop_ids = set(drop_tracked_ids or ())
         probed_ts = probed_timestamps or {}
+        miss_map = missing_counts or {}
 
         prev_items: list[dict[str, Any]] = []
         if prev and prev.get("scope") == sc:
             prev_items = [it for it in (prev.get("items") or []) if isinstance(it, dict)]
 
-        # Build lookup of known active items across BOTH prev snapshot and tracked-active.json
+        # Build lookup of known active items across BOTH latest tracked-active.json and prev snapshot
         known_active: dict[str, dict[str, Any]] = {}
         for iid, t_it in tracked.items():
             if t_it.get("status") in model.ACTIVE_STATUSES:
@@ -403,8 +457,14 @@ def _publish_merged(
         for it in prev_items:
             iid = it.get("id")
             if iid and it.get("status") in model.ACTIVE_STATUSES:
-                merged_act = dict(known_active.get(iid) or {})
-                merged_act.update(it)
+                t_prev = tracked.get(iid)
+                merged_act = dict(t_prev or {})
+                merged_act.update({k: v for k, v in it.items() if k not in ("last_probed_at", "missing_polls")})
+                if t_prev:
+                    if "last_probed_at" in t_prev:
+                        merged_act["last_probed_at"] = t_prev["last_probed_at"]
+                    if "missing_polls" in t_prev:
+                        merged_act["missing_polls"] = t_prev["missing_polls"]
                 known_active[iid] = merged_act
 
         new_ids = {r.get("id") for r in new_rows if r.get("id")}
@@ -417,6 +477,11 @@ def _publish_merged(
                     or it.get("status") in model.FAILED_STATUSES
                 ):
                     combined.append(it)
+            # M1: Preserve concurrently arrived Hook active jobs added AFTER poll_once read tracked-active.json!
+            if inspected_tracked_ids is not None:
+                for iid in sorted(known_active.keys()):
+                    if iid not in inspected_tracked_ids and iid not in new_ids and iid not in drop_ids:
+                        keep_ids.add(iid)
             # Re-inject ALL preserved unconfirmed active jobs (including ones beyond MAX_ITEMS!)
             for iid in sorted(keep_ids):
                 if iid in new_ids or iid in drop_ids:
@@ -433,9 +498,13 @@ def _publish_merged(
                     combined.append(act_it)
 
         combined.extend(new_rows)
+        pub_now = time.time()
         enforced_rows, new_floor = model.apply_redacted_floor(combined, floor)
         if new_floor != floor:
             model.save_redacted_floor(sdir, new_floor)
+        enforced_rows, new_obs = model.apply_observed_terminal(enforced_rows, obs_map, now=pub_now)
+        if new_obs != obs_map:
+            model.save_observed_terminal(sdir, new_obs)
 
         # Update persistent background tracked-active set (separated from MAX_ITEMS display cap!)
         new_tracked: dict[str, dict[str, Any]] = {}
@@ -445,11 +514,21 @@ def _publish_merged(
                 continue
             if r.get("status") in model.ACTIVE_STATUSES:
                 entry = dict(r)
-                prev_lp = (tracked.get(rid) or {}).get("last_probed_at")
+                prev_entry = tracked.get(rid) or {}
+                prev_lp = prev_entry.get("last_probed_at")
                 if rid in probed_ts:
                     entry["last_probed_at"] = round(probed_ts[rid], 3)
                 elif prev_lp is not None:
                     entry["last_probed_at"] = prev_lp
+                if rid in new_ids:
+                    entry.pop("missing_polls", None)
+                elif rid in miss_map:
+                    if miss_map[rid] > 0:
+                        entry["missing_polls"] = int(miss_map[rid])
+                    else:
+                        entry.pop("missing_polls", None)
+                elif prev_entry.get("missing_polls"):
+                    entry["missing_polls"] = int(prev_entry["missing_polls"])
                 new_tracked[rid] = entry
         for r in enforced_rows:
             rid = r.get("id")
@@ -458,7 +537,8 @@ def _publish_merged(
         if new_tracked != tracked:
             model.save_tracked_active(sdir, new_tracked)
 
-        eff_receipt = receipt if receipt is not None else (prev.get("receipt") if isinstance(prev, dict) else None)
+        prev_receipt = (prev.get("upload_receipt") or prev.get("receipt")) if isinstance(prev, dict) else None
+        eff_receipt = receipt if receipt is not None else prev_receipt
         seq = int((prev or {}).get("seq", 0)) + 1
         last_sync_at: float | None = None
         if preserve_last_sync_at and isinstance(prev, dict):
@@ -466,15 +546,28 @@ def _publish_merged(
             if isinstance(prev_ls, (int, float)) and not isinstance(prev_ls, bool) and float(prev_ls) > 0:
                 last_sync_at = float(prev_ls)
 
+        eff_health = health
+        eff_gateway_ok = gateway_ok
+        if preserve_error_health and isinstance(prev, dict):
+            prev_h = prev.get("health")
+            if prev_h in model.HEALTH_ERROR_STATES:
+                eff_health = str(prev_h)
+                eff_gateway_ok = False
+
+        snap_rows = [
+            {k: v for k, v in r.items() if k not in ("last_probed_at", "missing_polls")}
+            for r in enforced_rows
+        ]
         snap = model.build_snapshot(
-            enforced_rows,
+            snap_rows,
             source=source,
             scope=sc,
             generation=1,
             seq=seq,
+            now=pub_now,
             last_sync_at=last_sync_at,
-            gateway_ok=gateway_ok,
-            health=health,
+            gateway_ok=eff_gateway_ok,
+            health=eff_health,
             receipt=eff_receipt,
             redacted_floor=new_floor,
         )
@@ -530,6 +623,8 @@ def record_upload_receipt(
         gateway_ok=True,
         health=model.HEALTH_READY,
         receipt=proj,
+        preserve_last_sync_at=True,
+        preserve_error_health=True,
     )
     if snap is not None:
         bump_wake_seq(cdir, sc)
@@ -583,6 +678,7 @@ def ingest_tool_event(
 
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
     # M1: PostToolUse `jobs_list` may be filtered or paginated; ALWAYS merge incrementally, NEVER wipe unreturned active jobs!
+    receipt_only = not new_rows and receipt is not None
     snap = _publish_merged(
         new_rows,
         cache_dir=cdir,
@@ -590,6 +686,8 @@ def ingest_tool_event(
         scope=sc,
         replace_scope_list=False,
         receipt=receipt,
+        preserve_last_sync_at=receipt_only,
+        preserve_error_health=receipt_only,
     )
     if snap is not None:
         bump_wake_seq(cdir, sc)
@@ -639,13 +737,21 @@ def poll_once(
     for it in prev_items:
         iid = it.get("id")
         if iid and it.get("status") in model.ACTIVE_STATUSES:
-            merged_t = dict(tracked_map.get(iid) or {})
-            merged_t.update(it)
+            t_prev = tracked_map.get(iid)
+            merged_t = dict(t_prev or {})
+            merged_t.update({k: v for k, v in it.items() if k not in ("last_probed_at", "missing_polls")})
+            if t_prev:
+                if "last_probed_at" in t_prev:
+                    merged_t["last_probed_at"] = t_prev["last_probed_at"]
+                if "missing_polls" in t_prev:
+                    merged_t["missing_polls"] = t_prev["missing_polls"]
             tracked_map[iid] = merged_t
 
+    inspected_tracked_ids: set[str] = set(tracked_map.keys())
     preserve_active_ids: set[str] = set()
     drop_tracked_ids: set[str] = set()
     probed_timestamps: dict[str, float] = {}
+    missing_counts: dict[str, int] = {}
 
     # M1: Retain ALL unconfirmed active IDs outside the jobs_list window (never silently drop 5th+!)
     # and probe up to MAX_PROBES_PER_POLL per round in round-robin (least-recently-probed first) order.
@@ -664,32 +770,38 @@ def poll_once(
         probed_timestamps[iid] = now_ts
         probe = _status_tool_for_item(it)
         probed_doc = None
+        probe_err = ""
         if probe is not None:
             t_name, t_args = probe
             try:
                 probed_doc = client.call_tool(t_name, t_args)
+                probe_err = str(getattr(client, "last_tool_error", "") or "")
             except PermanentAuthError as exc:
                 if exc.is_token_invalid:
                     raise
                 probed_doc = None
+                probe_err = "transient"
         if isinstance(probed_doc, dict):
             extra_rows = _extract_rows_from_doc(probed_doc, default_service=str(it.get("service") or ""), progress_unit="fraction")
             if extra_rows:
                 rows.extend(extra_rows)
                 seen_ids.update(r.get("id") for r in extra_rows if r.get("id"))
+                missing_counts[iid] = 0
                 continue
-        if list_count >= JOBS_LIST_LIMIT or str(it.get("service") or "") in ("storyboard", "director"):
-            preserve_active_ids.add(iid)
-        else:
+        # M1: Only drop immediately on explicit 404/not_found; retain on transient/network probe failure up to MAX_MISSING_POLLS!
+        if probe_err == "not_found":
             drop_tracked_ids.add(iid)
+        else:
+            next_misses = int(it.get("missing_polls") or 0) + 1
+            if list_count < JOBS_LIST_LIMIT and next_misses >= MAX_MISSING_POLLS:
+                drop_tracked_ids.add(iid)
+            else:
+                preserve_active_ids.add(iid)
+                missing_counts[iid] = next_misses
 
     # Unprobed overflow active jobs (5th, 6th, ...) MUST remain preserved for subsequent round-robin polls!
     for it in missing_active[MAX_PROBES_PER_POLL:]:
-        iid = str(it["id"])
-        if list_count >= JOBS_LIST_LIMIT or str(it.get("service") or "") in ("storyboard", "director"):
-            preserve_active_ids.add(iid)
-        else:
-            preserve_active_ids.add(iid)
+        preserve_active_ids.add(str(it["id"]))
 
     sb_allowed = allow_storyboard
     if sb_allowed:
@@ -723,7 +835,9 @@ def poll_once(
         replace_scope_list=True,
         preserve_active_ids=preserve_active_ids,
         drop_tracked_ids=drop_tracked_ids,
+        inspected_tracked_ids=inspected_tracked_ids,
         probed_timestamps=probed_timestamps,
+        missing_counts=missing_counts,
         gateway_ok=True,
         health=model.HEALTH_READY,
     )
@@ -754,15 +868,9 @@ def run_syncd(
     if not scope:
         return 2
     sdir = model.scope_dir(cdir, scope, create=True)
-    if activate:
-        model.set_active_scope_id(scope, cache_dir=cdir)
-    else:
-        with model.publish_lock(cdir):
-            cur_active = model.load_active_scope_id(cdir)
-            if not cur_active:
-                model.set_active_scope_id(scope, cache_dir=cdir)
-            elif cur_active != scope:
-                return 0
+    _eff_active, claimed = model.set_active_scope(cdir, scope, activate=activate)
+    if not claimed:
+        return 0
 
     lock_fd = model.open_lock_fd(sdir / "syncd.lock")
     try:
@@ -791,15 +899,19 @@ def run_syncd(
     consec_failures = 0
     allow_storyboard = True
     watch_ppid = int(parent_pid) if isinstance(parent_pid, int) and parent_pid > 1 else None
-    eff_lease_s: float | None = (
-        float(max_lease_s)
-        if (max_lease_s is not None and float(max_lease_s) > 0)
-        else (min(float(idle_exit_s), DEFAULT_MAX_LEASE_S) if watch_ppid is None else None)
-    )
+    # M3: ALWAYS enforce an absolute upper-bound lease regardless of whether parent_pid is set!
+    if max_lease_s is not None and float(max_lease_s) > 0:
+        eff_lease_s = float(max_lease_s)
+    elif watch_ppid is None:
+        eff_lease_s = min(float(idle_exit_s), DEFAULT_MAX_LEASE_S)
+    else:
+        eff_lease_s = max(float(idle_exit_s), DEFAULT_PARENT_MAX_LEASE_S)
 
     try:
         while not stop_flag["stop"]:
             now_loop = time.monotonic()
+            if not once and (now_loop - start_mono) >= eff_lease_s:
+                break
             if watch_ppid is not None and not once:
                 if not _is_pid_alive(watch_ppid):
                     break
@@ -832,6 +944,8 @@ def run_syncd(
                 return 0 if ok else 1
 
             now_after = time.monotonic()
+            if (now_after - start_mono) >= eff_lease_s:
+                break
             if ok and snap is not None:
                 consec_failures = 0
                 backoff = ACTIVE_POLL_S
@@ -847,8 +961,6 @@ def run_syncd(
                         continue
                     if (now_after - last_active) >= idle_exit_s:
                         break
-                    if eff_lease_s is not None and (now_after - start_mono) >= eff_lease_s:
-                        break
                     sleep_s = IDLE_POLL_S
             else:
                 consec_failures += 1
@@ -857,15 +969,14 @@ def run_syncd(
                 # M3: Also enforce idle_exit_s and bounded lease in continuous-offline branch!
                 if (now_after - last_active) >= idle_exit_s:
                     break
-                if eff_lease_s is not None and (now_after - start_mono) >= eff_lease_s:
-                    break
                 sleep_s = backoff
                 backoff = min(MAX_BACKOFF_S, backoff * 2.0)
 
             # Cap sleep so we do not overshoot remaining idle/lease budget by much
-            remaining_budget = idle_exit_s - (time.monotonic() - last_active)
-            if eff_lease_s is not None:
-                remaining_budget = min(remaining_budget, eff_lease_s - (time.monotonic() - start_mono))
+            remaining_budget = min(
+                idle_exit_s - (time.monotonic() - last_active),
+                eff_lease_s - (time.monotonic() - start_mono),
+            )
             if remaining_budget <= 0:
                 break
             sleep_s = min(sleep_s, max(0.05, remaining_budget))
@@ -873,13 +984,18 @@ def run_syncd(
             deadline = time.monotonic() + sleep_s
             while time.monotonic() < deadline and not stop_flag["stop"]:
                 if _read_wake_seq(sdir) != wake_before:
-                    last_active = time.monotonic()
+                    # M3: In continuous-offline branch, wake triggers immediate re-probe WITHOUT resetting idle_exit_s timer!
+                    if ok:
+                        last_active = time.monotonic()
                     break
                 cur_active = model.load_active_scope_id(cdir)
                 if cur_active and cur_active != scope:
                     stop_flag["stop"] = True
                     break
                 now_mono = time.monotonic()
+                if (now_mono - start_mono) >= eff_lease_s:
+                    stop_flag["stop"] = True
+                    break
                 if watch_ppid is not None and (now_mono - last_parent_check) >= _PARENT_CHECK_INTERVAL_S:
                     last_parent_check = now_mono
                     if not _is_pid_alive(watch_ppid):

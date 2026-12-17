@@ -89,6 +89,8 @@ def _validate_png_stream(path: Path) -> tuple[bool, int | None, int | None, str,
                     if ctype != b"IHDR" or length != 13:
                         return (False, None, None, "corrupted_png", "PNG missing valid leading IHDR chunk")
                     seen_ihdr = True
+                elif ctype == b"IHDR":
+                    return (False, width, height, "corrupted_png", "Duplicate PNG IHDR chunk")
                 elif ctype == b"IDAT":
                     seen_idat = True
 
@@ -118,6 +120,8 @@ def _validate_png_stream(path: Path) -> tuple[bool, int | None, int | None, str,
                     )
 
                 if ihdr_buf is not None:
+                    if len(ihdr_buf) != 13:
+                        return (False, None, None, "corrupted_png", "Invalid PNG IHDR chunk length")
                     w, h = struct.unpack(">II", ihdr_buf[:8])
                     if w <= 0 or h <= 0:
                         return (False, None, None, "corrupted_png", "PNG IHDR contains non-positive dimensions")
@@ -147,10 +151,11 @@ _JPEG_SOF_MARKERS = frozenset({0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0
 def _validate_jpeg_stream(path: Path) -> tuple[bool, int | None, int | None, int, str, str]:
     """Streaming JPEG marker & segment-length parser (supports >256 KiB APP/EXIF, progressive scans, and trailing bytes).
 
-    Trailing bytes policy: once a valid entropy-coded scan terminates with an authentic ``FF D9`` EOI
-    marker, any trailing container/camera trailer bytes after EOI are permitted and reported via
-    ``trailing_bytes`` rather than falsely rejected as truncation. Missing SOF dimensions with a valid
-    SOI->SOS->EOI stream remain valid with ``(None, None)`` dimensions.
+    Structural invariants (ITU-T T.81):
+    - Requires a structurally valid SOF frame header (valid precision, positive WxH, component count matching length),
+      followed by at least one structurally valid SOS scan header and entropy stream, terminating at EOI (FF D9).
+    - Once a valid SOI -> SOF -> SOS -> EOI stream terminates, trailing camera/XMP bytes after EOI are permitted
+      and reported via ``trailing_bytes``.
     """
     try:
         file_size = os.stat(path).st_size
@@ -161,6 +166,7 @@ def _validate_jpeg_stream(path: Path) -> tuple[bool, int | None, int | None, int
 
             width: int | None = None
             height: int | None = None
+            seen_sof = False
             seen_sos = False
             pending_marker: int | None = None
 
@@ -185,6 +191,8 @@ def _validate_jpeg_stream(path: Path) -> tuple[bool, int | None, int | None, int
                 if marker == 0x00:
                     return (False, width, height, 0, "corrupted_jpeg", "Invalid stuffed 0xFF00 outside JPEG entropy scan")
                 if marker == 0xD9:  # EOI
+                    if not seen_sof:
+                        return (False, width, height, 0, "corrupted_jpeg", "JPEG missing required SOF frame header")
                     if not seen_sos:
                         return (False, width, height, 0, "corrupted_jpeg", "JPEG terminated at EOI before any SOS image scan")
                     trailing = max(0, file_size - fh.tell())
@@ -209,12 +217,29 @@ def _validate_jpeg_stream(path: Path) -> tuple[bool, int | None, int | None, int
                     payload = fh.read(payload_len)
                     if len(payload) < payload_len:
                         return (False, width, height, 0, "truncated_jpeg", "Truncated JPEG SOF segment")
-                    if payload_len >= 5 and width is None and height is None:
-                        h, w = struct.unpack(">HH", payload[1:5])
-                        if w > 0 and h > 0:
-                            width, height = int(w), int(h)
+                    if payload_len < 6:
+                        return (False, width, height, 0, "corrupted_jpeg", "JPEG SOF segment too short")
+                    prec = payload[0]
+                    h, w = struct.unpack(">HH", payload[1:5])
+                    nf = payload[5]
+                    if prec not in (8, 12, 16) or w <= 0 or h <= 0 or nf < 1 or payload_len != 6 + 3 * nf:
+                        return (False, width, height, 0, "corrupted_jpeg", "Invalid JPEG SOF segment structure")
+                    seen_sof = True
+                    if width is None and height is None:
+                        width, height = int(w), int(h)
+                elif marker == 0xDA:  # SOS
+                    if not seen_sof:
+                        return (False, width, height, 0, "corrupted_jpeg", "JPEG SOS encountered before any valid SOF frame header")
+                    sos_payload = fh.read(payload_len)
+                    if len(sos_payload) < payload_len:
+                        return (False, width, height, 0, "truncated_jpeg", "Truncated JPEG SOS segment")
+                    if payload_len < 6:
+                        return (False, width, height, 0, "corrupted_jpeg", "JPEG SOS segment too short")
+                    ns = sos_payload[0]
+                    if ns < 1 or payload_len != 4 + 2 * ns:
+                        return (False, width, height, 0, "corrupted_jpeg", "Invalid JPEG SOS segment structure")
                 else:
-                    # Skip arbitrarily large APP/EXIF/ICC/DQT/DHT/SOS header segments without 256 KiB cap
+                    # Skip arbitrarily large APP/EXIF/ICC/DQT/DHT segments without 256 KiB cap
                     fh.seek(cur_pos + payload_len)
 
                 if marker == 0xDA:  # SOS -> scan entropy-coded data until next non-stuffed/non-RST marker
@@ -574,19 +599,19 @@ def upload_file(
 
 
 def _doc_matches_job_id(doc: dict[str, Any], job_id: str) -> bool:
-    """Verify a status response actually corresponds to the requested job/run ID."""
+    """Strictly verify a status response contains a matching job_id / run_id / id."""
     ids = [
         str(doc.get(k) or "").strip()
         for k in ("job_id", "run_id", "id")
         if isinstance(doc.get(k), str) and str(doc.get(k)).strip()
     ]
     if not ids:
-        return True
+        return False
     return job_id in ids
 
 
 def _extract_final_asset_id(doc: dict[str, Any], *, tool_name: str) -> str:
-    """Extract only explicit final artifact asset_id (never mistake per-shot clips for final film)."""
+    """Extract ONLY explicit final artifact asset_id (never fall back to shots[] or unmarked artifacts[])."""
     for key in ("final_asset_id", "output_asset_id", "asset_id"):
         aid = model.sanitize_id(doc.get(key))
         if aid and aid.startswith("as-"):
@@ -598,8 +623,7 @@ def _extract_final_asset_id(doc: dict[str, Any], *, tool_name: str) -> str:
             if aid and aid.startswith("as-"):
                 return aid
 
-    # Never fall back to `shots[]` (those are per-shot intermediates, not the final assembled film).
-    # For workflow/director outputs, inspect `artifacts[]` only for explicit final marker or single artifact.
+    # Never fall back to `shots[]` or unmarked `artifacts[]` (intermediates are NOT final products).
     if tool_name in ("workflow_status", "director_status") and not doc.get("shots"):
         arts = doc.get("artifacts")
         if isinstance(arts, list) and arts:
@@ -612,10 +636,6 @@ def _extract_final_asset_id(doc: dict[str, Any], *, tool_name: str) -> str:
                     aid = model.sanitize_id(item.get("asset_id"))
                     if aid and aid.startswith("as-"):
                         return aid
-            if len(arts) == 1 and isinstance(arts[0], dict):
-                aid = model.sanitize_id(arts[0].get("asset_id"))
-                if aid and aid.startswith("as-"):
-                    return aid
     return ""
 
 
@@ -649,8 +669,13 @@ def _probes_for_job_id(job_id: str) -> list[tuple[str, dict[str, Any]]]:
     ]
 
 
-def _resolve_asset_id_from_job(mcp_url: str, token: str, job_id: str) -> str:
+def _resolve_asset_id_from_job(mcp_url: str, token: str, job_id: str) -> tuple[str, str, str]:
+    """Resolve explicit final asset_id from a verified completed job/run status reply.
+
+    Returns ``(asset_id, error_code, error_message)``.
+    """
     client = syncd.StreamableMcpClient(mcp_url, token, timeout_s=15.0)
+    non_terminal_status = ""
     for t_name, t_args in _probes_for_job_id(job_id):
         try:
             doc = client.call_tool(t_name, t_args)
@@ -660,10 +685,15 @@ def _resolve_asset_id_from_job(mcp_url: str, token: str, job_id: str) -> str:
             # Scope-limited token may lack e.g. workflow.raw while holding director scope -> try next probe
             continue
         if isinstance(doc, dict) and _doc_matches_job_id(doc, job_id):
-            aid = _extract_final_asset_id(doc, tool_name=t_name)
-            if aid:
-                return aid
-    # Fallback: scan jobs_list with exact job_id identity verification
+            st = model.normalize_status(doc.get("status") or doc.get("state"))
+            if st in model.DONE_STATUSES:
+                aid = _extract_final_asset_id(doc, tool_name=t_name)
+                if aid:
+                    return (aid, "", "")
+            elif st in (model.ACTIVE_STATUSES | model.FAILED_STATUSES):
+                non_terminal_status = st
+                return ("", "job_not_completed", f"Job {job_id} has not completed successfully (status={st})")
+    # Fallback: scan jobs_list with exact job_id identity & completed status verification
     try:
         jlist = client.call_tool("jobs_list", {"limit": 30})
     except syncd.PermanentAuthError:
@@ -671,11 +701,17 @@ def _resolve_asset_id_from_job(mcp_url: str, token: str, job_id: str) -> str:
     if isinstance(jlist, dict) and isinstance(jlist.get("jobs"), list):
         for j in jlist["jobs"]:
             if isinstance(j, dict) and _doc_matches_job_id(j, job_id):
-                if str(j.get("job_id") or j.get("run_id") or j.get("id") or "") == job_id:
+                st = model.normalize_status(j.get("status") or j.get("state"))
+                if st in model.DONE_STATUSES:
                     aid = _extract_final_asset_id(j, tool_name="jobs_list")
                     if aid:
-                        return aid
-    return ""
+                        return (aid, "", "")
+                elif st in (model.ACTIVE_STATUSES | model.FAILED_STATUSES):
+                    non_terminal_status = st
+                    return ("", "job_not_completed", f"Job {job_id} has not completed successfully (status={st})")
+    if non_terminal_status:
+        return ("", "job_not_completed", f"Job {job_id} has not completed successfully (status={non_terminal_status})")
+    return ("", "asset_not_resolved", f"Could not resolve final asset_id for completed job {job_id}")
 
 
 def fetch_asset(
@@ -715,12 +751,19 @@ def fetch_asset(
     asset_id = clean_target
     if not clean_target.startswith("as-"):
         try:
-            resolved = _resolve_asset_id_from_job(mcp_url, token, clean_target)
+            resolved, res_err_code, res_err_msg = _resolve_asset_id_from_job(mcp_url, token, clean_target)
         except syncd.PermanentAuthError as exc:
             code = "auth_failed" if exc.is_token_invalid else "forbidden"
             return (1, {"ok": False, "error_code": code, "status": exc.status_code, "error": str(exc)})
         if not resolved:
-            return (1, {"ok": False, "error_code": "asset_not_resolved", "error": f"Could not resolve asset_id for job {clean_target}"})
+            return (
+                1,
+                {
+                    "ok": False,
+                    "error_code": res_err_code or "asset_not_resolved",
+                    "error": res_err_msg or f"Could not resolve asset_id for job {clean_target}",
+                },
+            )
         asset_id = resolved
 
     if not asset_id.startswith("as-") or "/" in asset_id or ".." in asset_id:

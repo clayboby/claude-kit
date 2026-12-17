@@ -23,6 +23,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -39,9 +40,12 @@ KEYCHAIN_ACCOUNT = "default"
 MAX_CRED_BYTES = 16 * 1024
 MAX_TOKEN_BYTES = 4096
 MAX_TOKEN_FILE_BYTES = MAX_TOKEN_BYTES + 2
+VALID_TOKEN_BACKENDS = frozenset({"file-0600", "macos-keychain", "linux-secret-tool"})
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SAFE_KC_LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
+_SAFE_GEN_RE = re.compile(r"^[a-f0-9]{12}\Z")
+_SAFE_TOKEN_FILE_RE = re.compile(r"^token(?:\.[a-f0-9]{12})?\Z")
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _HOST_PREFIXES = (
     ("claude", "CLAUDE_PLUGIN_OPTION_"),
@@ -77,10 +81,12 @@ def default_config_dir() -> Path:
     return Path.home() / ".config" / "vagaa-media"
 
 
-def keychain_account_for_dir(config_dir: Path | None = None) -> str:
-    """Derive a deterministic, non-secret Keychain account name isolated per config_dir."""
+def keychain_account_for_dir(config_dir: Path | None = None, *, generation: str = "") -> str:
+    """Derive a deterministic, non-secret Keychain account name isolated per config_dir (optionally generational)."""
     cdir = (config_dir or default_config_dir()).expanduser().resolve()
     digest = hashlib.sha256(str(cdir).encode("utf-8")).hexdigest()[:12]
+    if generation and _SAFE_GEN_RE.match(generation):
+        return f"cfg-{digest}-{generation}"
     return f"cfg-{digest}"
 
 
@@ -178,13 +184,16 @@ def scrub_plugin_option_env(env: dict[str, str] | os._Environ[str] | None = None
             target.pop(k, None)
 
 
-def _read_host_env_credentials(*, scrub_env: bool = True) -> tuple[str, str, str]:
-    """Read credentials from exactly one active host plugin prefix, then scrub env."""
-    active: list[tuple[str, str, str]] = []
+def _read_host_env_credentials(*, scrub_env: bool = True) -> tuple[str, str, str, bool]:
+    """Read credentials from exactly one active host plugin prefix, then scrub env.
+
+    Returns ``(clean_url, clean_tok, source, partial_or_ambiguous)``.
+    ``partial_or_ambiguous`` is True when host env supplied only URL or only TOKEN
+    (or invalid values / multiple competing host prefixes), forbidding any stitching
+    with local stored credentials.
+    """
+    active_creds: list[tuple[str, str, str]] = []
     for host, prefix in _HOST_PREFIXES:
-        has_any = any(k.startswith(prefix) and bool(v) for k, v in os.environ.items())
-        if not has_any:
-            continue
         url = (
             os.environ.get(f"{prefix}MEDIA_MCP_URL", "")
             or os.environ.get(f"{prefix}media_mcp_url", "")
@@ -193,23 +202,26 @@ def _read_host_env_credentials(*, scrub_env: bool = True) -> tuple[str, str, str
             os.environ.get(f"{prefix}MEDIA_MCP_TOKEN", "")
             or os.environ.get(f"{prefix}media_mcp_token", "")
         ).strip()
-        active.append((host, url, tok))
+        if url or tok:
+            active_creds.append((host, url, tok))
 
     if scrub_env:
         scrub_plugin_option_env()
 
-    if len(active) != 1:
-        return ("", "", "")
+    if not active_creds:
+        return ("", "", "", False)
+    if len(active_creds) > 1:
+        return ("", "", "", True)
 
-    host, raw_url, raw_tok = active[0]
+    host, raw_url, raw_tok = active_creds[0]
     try:
         clean_url = validate_gateway_url(raw_url) if raw_url else ""
     except CredentialError:
         clean_url = ""
     clean_tok = validate_token(raw_tok)
     if clean_url and clean_tok:
-        return (clean_url, clean_tok, f"env:{host}")
-    return (clean_url, clean_tok, f"env:{host}" if (clean_url or clean_tok) else "")
+        return (clean_url, clean_tok, f"env:{host}", False)
+    return ("", "", f"env:{host}", True)
 
 
 def _read_strict_token_file(path: Path) -> str:
@@ -376,17 +388,31 @@ def _extract_url_from_settings_file(path: Path) -> str:
 
 
 def load_endpoint_config(config_dir: Path | None = None) -> dict[str, Any] | None:
-    """Load unified endpoint + token_backend + keychain namespace config from endpoint.json."""
+    """Load unified endpoint + token_backend + generation binding from endpoint.json.
+
+    Returns ``None`` ONLY when ``endpoint.json`` does not exist.
+    When ``endpoint.json`` exists but is corrupted or violates schema v2 invariants
+    (e.g. unknown/invalid ``token_backend``, invalid ``token_file``, missing keychain labels),
+    returns ``{"valid": False, ...}`` so callers fail-closed instead of falling back to legacy.
+    """
     cdir = config_dir or default_config_dir()
-    raw = model.read_regular_file(cdir / "endpoint.json", max_bytes=4096)
-    if not raw:
+    ep_path = cdir / "endpoint.json"
+    try:
+        os.lstat(ep_path)
+    except FileNotFoundError:
         return None
+    except OSError:
+        return {"valid": False, "schema_version": 0, "error": "Cannot stat endpoint.json"}
+
+    raw = model.read_regular_file(ep_path, max_bytes=4096)
+    if not raw:
+        return {"valid": False, "schema_version": 0, "error": "Unreadable or unsafe endpoint.json"}
     try:
         doc = json.loads(raw)
     except ValueError:
-        return None
+        return {"valid": False, "schema_version": 0, "error": "Malformed JSON in endpoint.json"}
     if not isinstance(doc, dict):
-        return None
+        return {"valid": False, "schema_version": 0, "error": "endpoint.json root must be a JSON object"}
 
     clean_url = ""
     for key in ("url", "media_mcp_url", "MEDIA_MCP_URL"):
@@ -397,26 +423,96 @@ def load_endpoint_config(config_dir: Path | None = None) -> dict[str, Any] | Non
                 break
             except CredentialError:
                 pass
+
+    sv = doc.get("schema_version")
+    is_v2_plus = (isinstance(sv, int) and not isinstance(sv, bool) and sv >= 2) or ("token_backend" in doc)
     if not clean_url:
-        return None
+        return {"valid": False, "schema_version": sv if isinstance(sv, int) else 0, "error": "Missing or invalid gateway URL"}
 
-    raw_backend = doc.get("token_backend")
-    backend = raw_backend if isinstance(raw_backend, str) and raw_backend in ("file-0600", "macos-keychain", "linux-secret-tool") else ""
+    if is_v2_plus:
+        raw_backend = doc.get("token_backend")
+        if not isinstance(raw_backend, str) or raw_backend not in VALID_TOKEN_BACKENDS:
+            return {
+                "valid": False,
+                "schema_version": sv if isinstance(sv, int) else 2,
+                "url": clean_url,
+                "token_backend": str(raw_backend or ""),
+                "error": f"Unsupported or invalid token_backend: {raw_backend!r}",
+            }
 
+        raw_gen = doc.get("generation")
+        gen = raw_gen if isinstance(raw_gen, str) and _SAFE_GEN_RE.match(raw_gen) else ""
+
+        if raw_backend == "file-0600":
+            raw_tf = doc.get("token_file")
+            if raw_tf is None:
+                token_file = "token"
+            elif isinstance(raw_tf, str) and _SAFE_TOKEN_FILE_RE.match(raw_tf):
+                token_file = raw_tf
+            else:
+                return {
+                    "valid": False,
+                    "schema_version": sv if isinstance(sv, int) else 2,
+                    "url": clean_url,
+                    "token_backend": raw_backend,
+                    "error": f"Invalid token_file in endpoint.json: {raw_tf!r}",
+                }
+            return {
+                "valid": True,
+                "schema_version": sv if isinstance(sv, int) else 2,
+                "url": clean_url,
+                "token_backend": "file-0600",
+                "token_file": token_file,
+                "generation": gen,
+                "keychain_service": KEYCHAIN_SERVICE,
+                "keychain_account": keychain_account_for_dir(cdir),
+            }
+
+        # Keychain backends in schema v2+ require strictly valid service & account labels
+        raw_svc = doc.get("keychain_service")
+        raw_acct = doc.get("keychain_account")
+        if (
+            not isinstance(raw_svc, str)
+            or not _SAFE_KC_LABEL_RE.match(raw_svc)
+            or not isinstance(raw_acct, str)
+            or not _SAFE_KC_LABEL_RE.match(raw_acct)
+        ):
+            return {
+                "valid": False,
+                "schema_version": sv if isinstance(sv, int) else 2,
+                "url": clean_url,
+                "token_backend": raw_backend,
+                "error": "Missing or invalid keychain_service / keychain_account in endpoint.json",
+            }
+        return {
+            "valid": True,
+            "schema_version": sv if isinstance(sv, int) else 2,
+            "url": clean_url,
+            "token_backend": raw_backend,
+            "token_file": "",
+            "generation": gen,
+            "keychain_service": raw_svc,
+            "keychain_account": raw_acct,
+        }
+
+    # Legacy schema v1 (no token_backend field)
     raw_svc = doc.get("keychain_service")
     service = raw_svc if isinstance(raw_svc, str) and _SAFE_KC_LABEL_RE.match(raw_svc) else KEYCHAIN_SERVICE
-
     raw_acct = doc.get("keychain_account")
     if isinstance(raw_acct, str) and _SAFE_KC_LABEL_RE.match(raw_acct):
         account = raw_acct
-    elif doc.get("schema_version") == 1 and cdir.expanduser().resolve() == default_config_dir().expanduser().resolve():
+    elif sv == 1 and cdir.expanduser().resolve() == default_config_dir().expanduser().resolve():
         account = KEYCHAIN_ACCOUNT
     else:
         account = keychain_account_for_dir(cdir)
 
     return {
+        "valid": True,
+        "schema_version": 1,
         "url": clean_url,
-        "token_backend": backend,
+        "token_backend": "",
+        "token_file": "token",
+        "generation": "",
         "keychain_service": service,
         "keychain_account": account,
     }
@@ -430,8 +526,10 @@ def load_configured_url(
     """Resolve non-sensitive gateway URL from endpoint.json or host settings.json."""
     cdir = config_dir or default_config_dir()
     ep_cfg = load_endpoint_config(cdir)
-    if ep_cfg and ep_cfg.get("url"):
-        return str(ep_cfg["url"])
+    if ep_cfg is not None:
+        if ep_cfg.get("valid") and ep_cfg.get("url"):
+            return str(ep_cfg["url"])
+        return ""
 
     if allow_host_settings and os.environ.get("VAGAA_MEDIA_DISABLE_HOST_SETTINGS") != "1":
         for sp in (
@@ -448,14 +546,26 @@ def has_stored_credentials(config_dir: Path | None = None) -> bool:
     """Fast non-blocking check whether endpoint.json + bound token backend are configured."""
     cdir = config_dir or default_config_dir()
     ep_cfg = load_endpoint_config(cdir)
-    if not ep_cfg:
+    if not ep_cfg or not ep_cfg.get("valid"):
         return False
     backend = ep_cfg.get("token_backend") or ""
     if backend == "file-0600":
-        return bool(_read_strict_token_file(cdir / "token"))
-    if backend in ("macos-keychain", "linux-secret-tool"):
-        return os.environ.get("VAGAA_MEDIA_DISABLE_KEYCHAIN") != "1"
+        tok_name = str(ep_cfg.get("token_file") or "token")
+        return bool(_read_strict_token_file(cdir / tok_name))
+    if backend == "macos-keychain":
+        return sys.platform == "darwin" and os.environ.get("VAGAA_MEDIA_DISABLE_KEYCHAIN") != "1"
+    if backend == "linux-secret-tool":
+        return sys.platform != "darwin" and os.environ.get("VAGAA_MEDIA_DISABLE_KEYCHAIN") != "1"
     return bool(_read_strict_token_file(cdir / "token"))
+
+
+def _unlink_regular_non_symlink(path: Path) -> None:
+    try:
+        st = os.lstat(path)
+        if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            os.unlink(path)
+    except OSError:
+        pass
 
 
 def save_credentials_to_keychain(
@@ -466,14 +576,14 @@ def save_credentials_to_keychain(
     use_keychain: bool = True,
     service: str = KEYCHAIN_SERVICE,
 ) -> dict[str, Any]:
-    """Persist endpoint URL (0600) and store token in isolated OS Keychain (zero argv!) or strict 0600 file.
+    """Persist endpoint URL (0600) and store token under a unique generation ID for crash-safe atomic switch.
 
-    On macOS, passes the hex-encoded token over stdin to ``security -i`` using ``-X <hex>``
-    with a per-``config_dir`` account so the plaintext token NEVER appears in process argv (``ps``)
-    and separate config directories never collide.
-    On Linux, passes the token over stdin to ``secret-tool store`` with the per-``config_dir`` account.
-    Verifies the newly written backend BEFORE atomically committing ``endpoint.json``, then cleans up
-    any superseded backend entry.
+    Every save allocates a fresh generation ID ``gen``:
+    - Keychain backend writes a brand-new generational account ``cfg-<dir_hash>-<gen>`` and verifies readback.
+    - ``file-0600`` backend writes a brand-new ``0600`` generational file ``token.<gen>`` and verifies readback.
+    - Only AFTER verified readback does it atomically replace ``endpoint.json`` pointing to the new generation.
+    - Only AFTER ``endpoint.json`` commits does it best-effort clean up the superseded generation.
+    Any crash or failure mid-way leaves the previous ``(url, token)`` generation 100% intact and consistent!
     """
     clean_url = validate_gateway_url(url)
     clean_tok = validate_token(token)
@@ -483,94 +593,128 @@ def save_credentials_to_keychain(
         raise CredentialError("Invalid keychain service identifier")
 
     cdir = model.ensure_secure_dir(config_dir or default_config_dir())
-    account = keychain_account_for_dir(cdir)
-    prev_cfg = load_endpoint_config(cdir)
+    with model.publish_lock(cdir):
+        prev_cfg = load_endpoint_config(cdir)
+        gen = secrets.token_hex(6)
+        account = keychain_account_for_dir(cdir, generation=gen)
+        tok_filename = f"token.{gen}"
 
-    backend = "file-0600"
-    stored_in_keychain = False
-
-    if use_keychain and os.environ.get("VAGAA_MEDIA_DISABLE_KEYCHAIN") != "1":
-        if sys.platform == "darwin":
-            sec = shutil.which("security")
-            if sec:
-                hex_tok = clean_tok.encode("utf-8").hex()
-                cmd_line = f"add-generic-password -a {account} -s {service} -U -X {hex_tok}\n"
-                try:
-                    res = subprocess.run(
-                        [sec, "-i"],
-                        input=cmd_line,
-                        capture_output=True,
-                        text=True,
-                        timeout=5,
-                    )
-                    if res.returncode == 0:
-                        rb_tok, rb_src = _read_keychain_token(service=service, account=account)
-                        if rb_tok == clean_tok and rb_src == "macos-keychain":
-                            backend = "macos-keychain"
-                            stored_in_keychain = True
-                except (OSError, subprocess.SubprocessError):
-                    stored_in_keychain = False
-        else:
-            st_bin = shutil.which("secret-tool")
-            if st_bin:
-                try:
-                    res = subprocess.run(
-                        [st_bin, "store", f"--label={service}", "service", service, "account", account],
-                        input=clean_tok,
-                        capture_output=True,
-                        text=True,
-                        timeout=5,
-                    )
-                    if res.returncode == 0:
-                        rb_tok, rb_src = _read_keychain_token(service=service, account=account)
-                        if rb_tok == clean_tok and rb_src == "linux-secret-tool":
-                            backend = "linux-secret-tool"
-                            stored_in_keychain = True
-                except (OSError, subprocess.SubprocessError):
-                    stored_in_keychain = False
-
-    if not stored_in_keychain:
-        tok_path = cdir / "token"
-        model.atomic_write_text(tok_path, clean_tok + "\n", mode=0o600)
-        if _read_strict_token_file(tok_path) != clean_tok:
-            raise CredentialError("Failed verifying written 0600 token file")
         backend = "file-0600"
+        stored_in_keychain = False
 
-    endpoint_doc = {
-        "schema_version": 2,
-        "url": clean_url,
-        "token_backend": backend,
-        "keychain_service": service,
-        "keychain_account": account,
-        "updated_at": round(time.time(), 3),
-    }
-    model.atomic_write_text(
-        cdir / "endpoint.json",
-        json.dumps(endpoint_doc, ensure_ascii=False, indent=2) + "\n",
-        mode=0o600,
-    )
+        if use_keychain and os.environ.get("VAGAA_MEDIA_DISABLE_KEYCHAIN") != "1":
+            if sys.platform == "darwin":
+                sec = shutil.which("security")
+                if sec:
+                    hex_tok = clean_tok.encode("utf-8").hex()
+                    cmd_line = f"add-generic-password -a {account} -s {service} -U -X {hex_tok}\n"
+                    try:
+                        res = subprocess.run(
+                            [sec, "-i"],
+                            input=cmd_line,
+                            capture_output=True,
+                            text=True,
+                            timeout=5,
+                        )
+                        if res.returncode == 0:
+                            rb_tok, rb_src = _read_keychain_token(service=service, account=account)
+                            if rb_tok == clean_tok and rb_src == "macos-keychain":
+                                backend = "macos-keychain"
+                                stored_in_keychain = True
+                            else:
+                                _delete_keychain_token(service, account)
+                    except (OSError, subprocess.SubprocessError):
+                        stored_in_keychain = False
+            else:
+                st_bin = shutil.which("secret-tool")
+                if st_bin:
+                    try:
+                        res = subprocess.run(
+                            [st_bin, "store", f"--label={service}", "service", service, "account", account],
+                            input=clean_tok,
+                            capture_output=True,
+                            text=True,
+                            timeout=5,
+                        )
+                        if res.returncode == 0:
+                            rb_tok, rb_src = _read_keychain_token(service=service, account=account)
+                            if rb_tok == clean_tok and rb_src == "linux-secret-tool":
+                                backend = "linux-secret-tool"
+                                stored_in_keychain = True
+                            else:
+                                _delete_keychain_token(service, account)
+                    except (OSError, subprocess.SubprocessError):
+                        stored_in_keychain = False
 
-    # Best-effort cleanup of superseded backend AFTER atomic commit of endpoint.json
-    if backend == "file-0600":
-        if prev_cfg and prev_cfg.get("token_backend") in ("macos-keychain", "linux-secret-tool"):
-            _delete_keychain_token(str(prev_cfg["keychain_service"]), str(prev_cfg["keychain_account"]))
-        if not prev_cfg or prev_cfg.get("keychain_account") != account or prev_cfg.get("keychain_service") != service:
-            if not use_keychain:
-                _delete_keychain_token(service, account)
-    else:
-        stale_tok = cdir / "token"
+        staged_tok_path: Path | None = None
+        if not stored_in_keychain:
+            staged_tok_path = cdir / tok_filename
+            model.atomic_write_text(staged_tok_path, clean_tok + "\n", mode=0o600)
+            if _read_strict_token_file(staged_tok_path) != clean_tok:
+                _unlink_regular_non_symlink(staged_tok_path)
+                raise CredentialError("Failed verifying written 0600 token file")
+            backend = "file-0600"
+
+        endpoint_doc: dict[str, Any] = {
+            "schema_version": 2,
+            "url": clean_url,
+            "token_backend": backend,
+            "generation": gen,
+            "updated_at": round(time.time(), 3),
+        }
+        if backend == "file-0600":
+            endpoint_doc["token_file"] = tok_filename
+        else:
+            endpoint_doc["keychain_service"] = service
+            endpoint_doc["keychain_account"] = account
+
         try:
-            if stale_tok.exists() and not stale_tok.is_symlink():
-                os.unlink(stale_tok)
-        except OSError:
-            pass
+            model.atomic_write_text(
+                cdir / "endpoint.json",
+                json.dumps(endpoint_doc, ensure_ascii=False, indent=2) + "\n",
+                mode=0o600,
+            )
+        except BaseException:
+            # Roll back newly staged generation; previous generation stays 100% intact!
+            if staged_tok_path is not None:
+                _unlink_regular_non_symlink(staged_tok_path)
+            elif stored_in_keychain:
+                _delete_keychain_token(service, account)
+            raise
 
-    return {
-        "ok": True,
-        "backend": backend,
-        "config_dir": str(cdir),
-        "keychain_account": account,
-    }
+        # Best-effort cleanup of superseded generation AFTER atomic commit of endpoint.json
+        if prev_cfg and prev_cfg.get("valid"):
+            prev_backend = str(prev_cfg.get("token_backend") or "")
+            if prev_backend in ("macos-keychain", "linux-secret-tool"):
+                prev_svc = str(prev_cfg.get("keychain_service") or service)
+                prev_acct = str(prev_cfg.get("keychain_account") or "")
+                if prev_acct and (backend == "file-0600" or prev_acct != account or prev_svc != service):
+                    _delete_keychain_token(prev_svc, prev_acct)
+            elif prev_backend == "file-0600":
+                prev_tf = str(prev_cfg.get("token_file") or "token")
+                if backend != "file-0600" or prev_tf != tok_filename:
+                    _unlink_regular_non_symlink(cdir / prev_tf)
+
+        # Clean up legacy unversioned keychain account when explicitly disabling keychain
+        if backend == "file-0600" and not use_keychain:
+            _delete_keychain_token(service, keychain_account_for_dir(cdir))
+
+        # Clean up legacy `token` file and any orphaned `token.<gen>` files other than the active one
+        active_tf = tok_filename if backend == "file-0600" else ""
+        if active_tf != "token":
+            _unlink_regular_non_symlink(cdir / "token")
+        for cand in cdir.glob("token.*"):
+            if cand.name != active_tf and _SAFE_TOKEN_FILE_RE.match(cand.name):
+                _unlink_regular_non_symlink(cand)
+
+        return {
+            "ok": True,
+            "backend": backend,
+            "config_dir": str(cdir),
+            "generation": gen,
+            "keychain_account": account if stored_in_keychain else keychain_account_for_dir(cdir),
+            "token_file": tok_filename if backend == "file-0600" else None,
+        }
 
 
 def _parse_stdin_credentials(stream: TextIO) -> tuple[str, str]:
@@ -646,40 +790,60 @@ def resolve_credentials(
             return (eff_url, s_tok, "stdin")
         return ("", "", "none")
 
-    # 2. Host-injected environment variables (scrubbed immediately from os.environ)
-    env_url, env_tok, env_src = _read_host_env_credentials(scrub_env=scrub_env)
-    eff_env_url = override_clean or env_url
-    if eff_env_url and env_tok:
-        return (eff_env_url, env_tok, env_src or "env")
+    # 2. Host-injected environment variables (scrubbed immediately from os.environ).
+    # H1: Strict complete-pair binding — NEVER stitch partial host URL/TOKEN with local stored credentials!
+    env_url, env_tok, env_src, env_partial = _read_host_env_credentials(scrub_env=scrub_env)
+    if env_partial:
+        return ("", "", "none")
+    if env_url and env_tok:
+        return (override_clean or env_url, env_tok, env_src or "env")
 
-    # 3. Unified endpoint.json + strictly bound token backend (never ignores saved token_backend!)
+    # 3. Unified endpoint.json + strictly bound generational token backend (fail-closed on invalid schema v2!)
     ep_cfg = load_endpoint_config(cdir)
-    cfg_url = eff_env_url or (str(ep_cfg["url"]) if ep_cfg else "") or load_configured_url(
+    if ep_cfg is not None:
+        if not ep_cfg.get("valid"):
+            return ("", "", "none")
+        cfg_url = override_clean or str(ep_cfg["url"])
+        saved_backend = str(ep_cfg.get("token_backend") or "")
+        if saved_backend == "file-0600":
+            tok_name = str(ep_cfg.get("token_file") or "token")
+            file_tok = _read_strict_token_file(cdir / tok_name)
+            if file_tok:
+                return (cfg_url, file_tok, "file-0600")
+            return ("", "", "none")
+
+        if saved_backend in ("macos-keychain", "linux-secret-tool"):
+            if not allow_keychain:
+                return ("", "", "none")
+            kc_tok, kc_src = _read_keychain_token(
+                service=str(ep_cfg["keychain_service"]),
+                account=str(ep_cfg["keychain_account"]),
+            )
+            if kc_tok and kc_src == saved_backend:
+                return (cfg_url, kc_tok, kc_src)
+            return ("", "", "none")
+
+        # Schema v1 legacy endpoint.json (no token_backend field)
+        if allow_keychain:
+            kc_tok, kc_src = _read_keychain_token(
+                service=str(ep_cfg["keychain_service"]),
+                account=str(ep_cfg["keychain_account"]),
+            )
+            if kc_tok:
+                return (cfg_url, kc_tok, kc_src)
+        file_tok = _read_strict_token_file(cdir / "token")
+        if file_tok:
+            return (cfg_url, file_tok, "file-0600")
+        return ("", "", "none")
+
+    # Legacy fallback ONLY when no endpoint.json exists (e.g. host settings URL only)
+    cfg_url = override_clean or load_configured_url(
         config_dir=cdir,
         allow_host_settings=allow_host_settings,
     )
     if not cfg_url:
         return ("", "", "none")
 
-    saved_backend = str(ep_cfg.get("token_backend") or "") if ep_cfg else ""
-    if saved_backend == "file-0600":
-        file_tok = _read_strict_token_file(cdir / "token")
-        if file_tok:
-            return (cfg_url, file_tok, "file-0600")
-        return ("", "", "none")
-
-    if saved_backend in ("macos-keychain", "linux-secret-tool"):
-        if not allow_keychain:
-            return ("", "", "none")
-        kc_tok, kc_src = _read_keychain_token(
-            service=str(ep_cfg["keychain_service"]),
-            account=str(ep_cfg["keychain_account"]),
-        )
-        if kc_tok:
-            return (cfg_url, kc_tok, kc_src)
-        return ("", "", "none")
-
-    # Legacy fallback when no endpoint.json token_backend is recorded (e.g. host settings URL only)
     if allow_keychain:
         acct = keychain_account_for_dir(cdir)
         kc_tok, kc_src = _read_keychain_token(service=KEYCHAIN_SERVICE, account=acct)

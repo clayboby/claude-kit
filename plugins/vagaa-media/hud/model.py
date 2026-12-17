@@ -585,6 +585,72 @@ def project_job_row(raw: dict[str, Any], *, progress_unit: str = "fraction") -> 
 
 
 MAX_TRACKED_ACTIVE = 256
+MAX_OBSERVED_TERMINAL_ENTRIES = 512
+
+
+def load_observed_terminal(sdir: Path) -> dict[str, float]:
+    """Read per-scope persisted first-observed timestamps `{job_id: observed_at}` for timestamp-less terminal jobs."""
+    raw = read_regular_file(sdir / "observed-terminal.json", max_bytes=256 * 1024)
+    if not raw:
+        return {}
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    out: dict[str, float] = {}
+    for k, v in doc.items():
+        sk = sanitize_id(k)
+        if sk and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and float(v) > 0:
+            out[sk] = round(float(v), 3)
+    return out
+
+
+def save_observed_terminal(sdir: Path, observed: dict[str, float]) -> None:
+    """Persist per-scope first-observed terminal timestamps (0600, atomic, bounded)."""
+    items = [
+        (sanitize_id(k), round(float(v), 3))
+        for k, v in observed.items()
+        if sanitize_id(k) and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and float(v) > 0
+    ]
+    if len(items) > MAX_OBSERVED_TERMINAL_ENTRIES:
+        items.sort(key=lambda kv: kv[1], reverse=True)
+        items = items[:MAX_OBSERVED_TERMINAL_ENTRIES]
+    clean = {k: v for k, v in items}
+    atomic_write_text(
+        sdir / "observed-terminal.json",
+        json.dumps(clean, ensure_ascii=False, separators=(",", ":")) + "\n",
+        mode=0o600,
+    )
+
+
+def apply_observed_terminal(
+    rows: list[dict[str, Any]],
+    observed: dict[str, float],
+    *,
+    now: float,
+) -> tuple[list[dict[str, Any]], dict[str, float]]:
+    """Bind immutable first-observed `observed_at` onto timestamp-less terminal rows across window evictions."""
+    updated_obs = dict(observed)
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        rid = item.get("id")
+        st = item.get("status")
+        if rid and (st in DONE_STATUSES or st in FAILED_STATUSES):
+            upd = float(item.get("updated_at") or 0.0)
+            if rid in updated_obs:
+                persisted = updated_obs[rid]
+                if upd <= 0.0:
+                    item["observed_at"] = persisted
+            elif upd <= 0.0:
+                raw_obs = float(item.get("observed_at") or 0.0)
+                first_obs = round(raw_obs if raw_obs > 0.0 else float(now), 3)
+                updated_obs[rid] = first_obs
+                item["observed_at"] = first_obs
+        out.append(item)
+    return (out, updated_obs)
 
 
 def load_tracked_active(sdir: Path) -> dict[str, dict[str, Any]]:
@@ -862,6 +928,7 @@ def build_snapshot(
         "items": ordered[:MAX_ITEMS],
     }
     if clean_receipt is not None:
+        snap_doc["upload_receipt"] = clean_receipt
         snap_doc["receipt"] = clean_receipt
     return snap_doc
 
@@ -935,14 +1002,37 @@ def load_active_scope_id(cache_dir: Path | None = None) -> str:
     return validate_scope_id(raw) if raw else ""
 
 
-def set_active_scope_id(scope: str, *, cache_dir: Path | None = None) -> str:
+def set_active_scope(
+    cache_dir: Path | None,
+    scope: str,
+    *,
+    activate: bool = True,
+) -> tuple[str, bool]:
+    """Atomically update `<cache>/active-scope` under the unified root `publish.lock`.
+
+    - ``activate=True`` (foreground): unconditionally sets ``active-scope`` to ``scope``.
+    - ``activate=False`` (background self-wake): conditionally sets ``active-scope`` ONLY
+      when currently empty or already equal to ``scope``; never hijacks another scope.
+
+    Returns ``(effective_active_scope, claimed_by_caller)``.
+    """
     sc = validate_scope_id(scope)
     if not sc:
         raise ValueError(f"Invalid scope id: {scope!r}")
     cdir = ensure_secure_dir(cache_dir or default_cache_dir())
     scope_dir(cdir, sc, create=True)
-    atomic_write_text(cdir / "active-scope", f"{sc}\n", mode=0o600)
-    return sc
+    with publish_lock(cdir):
+        cur = load_active_scope_id(cdir)
+        if not activate and cur and cur != sc:
+            return (cur, False)
+        if cur != sc:
+            atomic_write_text(cdir / "active-scope", f"{sc}\n", mode=0o600)
+        return (sc, True)
+
+
+def set_active_scope_id(scope: str, *, cache_dir: Path | None = None) -> str:
+    eff, _ = set_active_scope(cache_dir, scope, activate=True)
+    return eff
 
 
 def load_snapshot(cache_dir: Path | None = None, *, scope: str | None = None) -> dict[str, Any] | None:

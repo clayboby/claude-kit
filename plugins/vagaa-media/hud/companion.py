@@ -341,9 +341,14 @@ function isHealthError(snap) {
   return Boolean(snap && HEALTH_ERRORS.includes(snap.health));
 }
 
+function getReceipt(snap) {
+  return (snap && (snap.upload_receipt || snap.receipt)) || null;
+}
+
 function isFreshReceipt(snap, nowSec) {
-  if (!snap || !snap.receipt || !snap.receipt.asset_id) return false;
-  const rTs = Number(snap.receipt.updated_at || 0);
+  const rec = getReceipt(snap);
+  if (!rec || !rec.asset_id) return false;
+  const rTs = Number(rec.updated_at || 0);
   if (!Number.isFinite(rTs) || rTs <= 0) return false;
   return (nowSec - rTs) <= STICKY_TTL_S;
 }
@@ -351,17 +356,22 @@ function isFreshReceipt(snap, nowSec) {
 function updateClockLabels() {
   const connEl = document.getElementById("conn");
   const updEl = document.getElementById("updatedAt");
+  const snap = state.snapshot;
+  const nowSec = Date.now() / 1000;
+  // L2: Always expire stale upload receipt locally even when authError is active!
+  if (lastReceiptVisible && !isFreshReceipt(snap, nowSec)) {
+    renderAll();
+    return;
+  }
   if (authError) {
     connEl.textContent = authError;
     return;
   }
-  const snap = state.snapshot;
   if (!snap) {
     connEl.textContent = "○ media 就绪 · 等待本机任务快照";
     updEl.textContent = "未同步";
     return;
   }
-  const nowSec = Date.now() / 1000;
   const syncTs = Number(snap.last_sync_at || snap.updated_at || 0);
   const ageS = syncTs > 0 ? Math.max(0, Math.round(nowSec - syncTs)) : null;
   const hLabel = healthText(snap.health);
@@ -377,9 +387,6 @@ function updateClockLabels() {
     connEl.textContent = "来源: " + (snap.source || "local") + " · 实时";
   }
   updEl.textContent = ageS !== null ? (ageS + "s 前同步") : "未同步";
-  if (lastReceiptVisible && !isFreshReceipt(snap, nowSec)) {
-    renderAll();
-  }
 }
 
 function renderAll() {
@@ -450,7 +457,7 @@ function renderAll() {
       document.getElementById("stFail").textContent = counts.failed || 0;
       const list = document.getElementById("jobList");
       const items = (snap && snap.items) || [];
-      const receipt = freshRec ? snap.receipt : null;
+      const receipt = freshRec ? getReceipt(snap) : null;
       const receiptCard = receipt && receipt.asset_id
         ? '<div class="card"><div class="card-top"><div class="card-id">● 已上传 <span class="badge done">' + escapeHtml(receipt.asset_id) + '</span>' + (receipt.private ? ' <span class="badge priv">🔒 本地私密</span>' : '') + '</div><span style="font-family:var(--font-mono);font-size:11px;">' + escapeHtml((receipt.width && receipt.height) ? (receipt.width + "×" + receipt.height) : (receipt.filename || "")) + '</span></div><div class="card-foot"><span>' + escapeHtml(receipt.filename || "本地直传") + '</span><button class="btn copy-btn" data-copy="' + escapeHtml(receipt.asset_id) + '">复制 ' + escapeHtml(receipt.asset_id) + '</button></div></div>'
         : "";
@@ -593,6 +600,15 @@ def _registry_path(cache_dir: Path, scope_override: str | None = None) -> Path:
     return cache_dir / "companion.json"
 
 
+def _launcher_prefix(scope_override: str | None = None) -> str:
+    if scope_override:
+        sc = model.validate_scope_id(scope_override)
+        if not sc:
+            raise ValueError(f"Invalid scope_override: {scope_override!r}")
+        return f"launch-companion-{sc}-"
+    return "launch-companion-live-"
+
+
 def build_state_payload(cache_dir: Path, *, scope_override: str | None = None) -> dict[str, Any]:
     mcfg = model.load_mode(cache_dir, scope=scope_override)
     snap = model.load_snapshot(cache_dir, scope=scope_override)
@@ -627,6 +643,7 @@ def create_server(
     initial_tok = token or secrets.token_urlsafe(24)
     # Track up to 8 concurrent short-lived single-use launch tokens so concurrent relaunches never clobber each other
     launch_tokens: dict[str, float] = {initial_tok: time.monotonic() + float(launch_ttl_s)}
+    owned_launchers: set[Path] = set()
     shell_html_bytes = COMPANION_HTML.encode("utf-8")
     bootstrap_html_bytes = (
         "<!DOCTYPE html><html><head><meta charset='utf-8'><title>vagaa-media HUD</title></head><body>"
@@ -799,7 +816,9 @@ def create_server(
                         self.send_error(409, "Companion scope mismatch")
                         return
                 fresh = self._mint_launch_token()
-                launcher = write_launcher_html(cdir, self._server_port(), fresh)
+                launcher = write_launcher_html(cdir, self._server_port(), fresh, scope_override=scope_override)
+                with launch_lock:
+                    owned_launchers.add(launcher)
                 self._send_json(
                     200,
                     {
@@ -873,20 +892,29 @@ def create_server(
 
     srv = _ThreadingHTTPServer(("127.0.0.1", port), Handler)
     srv.control_secret = control_secret  # type: ignore[attr-defined]
+    srv.owned_launchers = owned_launchers  # type: ignore[attr-defined]
+    srv.launch_lock = launch_lock  # type: ignore[attr-defined]
     return (srv, initial_tok)
 
 
-def write_launcher_html(cache_dir: Path, port: int, launch_token: str) -> Path:
-    """Write a unique 0600 local auto-POST HTML file so tokens NEVER enter argv or clobber concurrent launches."""
-    # Prune old launcher files > 120s
+def write_launcher_html(
+    cache_dir: Path,
+    port: int,
+    launch_token: str,
+    *,
+    scope_override: str | None = None,
+) -> Path:
+    """Write a unique scope-isolated 0600 local auto-POST HTML file so instances never delete each other's launchers."""
+    prefix = _launcher_prefix(scope_override)
+    # Prune old launcher files (> 120s) ONLY within this scope's prefix
     now = time.time()
-    for old in cache_dir.glob("launch-companion-*.html"):
+    for old in cache_dir.glob(f"{prefix}*.html"):
         try:
             if now - old.stat().st_mtime > 120:
                 old.unlink()
         except OSError:
             pass
-    launcher = cache_dir / f"launch-companion-{secrets.token_hex(6)}.html"
+    launcher = cache_dir / f"{prefix}{secrets.token_hex(6)}.html"
     doc = (
         "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Opening vagaa-media HUD…</title></head>"
         f"<body><form id='f' method='POST' action='http://127.0.0.1:{port}/launch'>"
@@ -945,8 +973,8 @@ def try_relaunch_existing(
                 if raw_lp.is_symlink():
                     return None
                 lp = raw_lp.resolve()
-                # Ensure returned launcher file truly resides inside our local cache directory!
-                if lp.parent == cdir and lp.name.startswith("launch-companion-") and lp.is_file():
+                # Ensure returned launcher file truly resides inside our local cache directory and matches this scope prefix!
+                if lp.parent == cdir and lp.name.startswith(_launcher_prefix(scope_override)) and lp.is_file():
                     return lp.as_uri()
     except (urllib.error.URLError, OSError, ValueError):
         return None
@@ -965,7 +993,9 @@ def serve_forever(
     control_secret = str(getattr(srv, "control_secret", ""))
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
     reg_path = _registry_path(cdir, scope_override)
-    launcher = write_launcher_html(cdir, actual_port, launch_token)
+    launcher = write_launcher_html(cdir, actual_port, launch_token, scope_override=scope_override)
+    with srv.launch_lock:  # type: ignore[attr-defined]
+        srv.owned_launchers.add(launcher)  # type: ignore[attr-defined]
     file_url = launcher.resolve().as_uri()
     model.atomic_write_text(
         reg_path,
@@ -990,13 +1020,20 @@ def serve_forever(
         pass
     finally:
         srv.server_close()
+        # M6: Only clean up THIS instance's own registry & launcher files; never touch other scopes/instances!
         try:
-            os.unlink(reg_path)
-        except OSError:
+            cur_reg_raw = model.read_regular_file(reg_path, max_bytes=4096)
+            cur_reg = json.loads(cur_reg_raw) if cur_reg_raw else None
+            if isinstance(cur_reg, dict) and cur_reg.get("control_secret") == control_secret:
+                os.unlink(reg_path)
+        except (OSError, ValueError):
             pass
-        for lf in cdir.glob("launch-companion*.html"):
+        with srv.launch_lock:  # type: ignore[attr-defined]
+            to_remove = list(srv.owned_launchers)  # type: ignore[attr-defined]
+        for lf in to_remove:
             try:
-                lf.unlink()
+                if lf.exists() and not lf.is_symlink():
+                    lf.unlink()
             except OSError:
                 pass
     return 0

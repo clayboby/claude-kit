@@ -94,8 +94,10 @@ class CredsTests(unittest.TestCase):
             )
             self.assertTrue(saved["ok"])
             self.assertEqual(saved["backend"], "file-0600")
+            self.assertTrue(saved.get("token_file", "").startswith("token."))
+            tok_path = cfg_dir / saved["token_file"]
             self.assertEqual(stat.S_IMODE(os.lstat(cfg_dir).st_mode), 0o700)
-            self.assertEqual(stat.S_IMODE(os.lstat(cfg_dir / "token").st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(tok_path).st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(os.lstat(cfg_dir / "endpoint.json").st_mode), 0o600)
             # endpoint.json MUST NOT contain plaintext token
             self.assertNotIn("tok-file-0600", (cfg_dir / "endpoint.json").read_text(encoding="utf-8"))
@@ -134,7 +136,7 @@ class CredsTests(unittest.TestCase):
 
             # Strict 0600 check: chmod 0644, 0700, and 0400 token files MUST all be refused!
             for bad_mode in (0o644, 0o700, 0o400):
-                os.chmod(cfg_dir / "token", bad_mode)
+                os.chmod(tok_path, bad_mode)
                 u_bad, t_bad, _ = creds.resolve_credentials(config_dir=cfg_dir, allow_keychain=False, allow_host_settings=False)
                 self.assertEqual((u_bad, t_bad), ("", ""), f"mode {oct(bad_mode)} should be refused")
 
@@ -147,7 +149,8 @@ class CredsTests(unittest.TestCase):
                 use_keychain=False,
             )
             self.assertTrue(res_max["ok"])
-            self.assertEqual((cfg_dir / "token").stat().st_size, creds.MAX_TOKEN_BYTES + 1)
+            max_tok_path = cfg_dir / res_max["token_file"]
+            self.assertEqual(max_tok_path.stat().st_size, creds.MAX_TOKEN_BYTES + 1)
             u_m, t_m, s_m = creds.resolve_credentials(config_dir=cfg_dir, allow_keychain=False, allow_host_settings=False)
             self.assertEqual((u_m, t_m, s_m), ("https://gw.example.com/mcp", max_tok, "file-0600"))
 
@@ -155,8 +158,8 @@ class CredsTests(unittest.TestCase):
             real_tok = Path(tmp) / "outside-tok"
             real_tok.write_text("tok-symlink-secret\n", encoding="utf-8")
             real_tok.chmod(0o600)
-            (cfg_dir / "token").unlink()
-            (cfg_dir / "token").symlink_to(real_tok)
+            max_tok_path.unlink()
+            max_tok_path.symlink_to(real_tok)
             u_sym, t_sym, _ = creds.resolve_credentials(config_dir=cfg_dir, allow_keychain=False, allow_host_settings=False)
             self.assertEqual((u_sym, t_sym), ("", ""))
 
@@ -288,10 +291,146 @@ class CredsTests(unittest.TestCase):
                 self.assertNotIn(tok_a_kc, logged)
                 self.assertNotIn(tok_b_kc, logged)
                 self.assertNotIn(tok_a_file, logged)
+
+                # H1-r2: Same-backend generational update crash consistency (keychain -> keychain)
+                orig_atomic = model.atomic_write_text
+
+                def _fail_on_endpoint(path: Path, text: str, mode: int = 0o600) -> None:
+                    if path.name == "endpoint.json":
+                        raise OSError("simulated crash before endpoint.json commit")
+                    orig_atomic(path, text, mode=mode)
+
+                model.atomic_write_text = _fail_on_endpoint  # type: ignore[assignment]
+                try:
+                    with self.assertRaises(OSError):
+                        creds.save_credentials_to_keychain("https://b-new.example.com/mcp", "tok-kc-beta-NEW-9999", config_dir=cfg_b, use_keychain=True)
+                finally:
+                    model.atomic_write_text = orig_atomic  # type: ignore[assignment]
+
+                # After mid-commit crash, cfg_b MUST STILL resolve exact old (url, token) pair!
+                self.assertEqual(
+                    creds.resolve_credentials(config_dir=cfg_b, allow_keychain=True, allow_host_settings=False),
+                    ("https://b.example.com/mcp", tok_b_kc, expected_kc),
+                )
+                # Now commit succeeds with a brand-new generation account and cleans up old generation
+                r_b2 = creds.save_credentials_to_keychain("https://b-new.example.com/mcp", "tok-kc-beta-NEW-9999", config_dir=cfg_b, use_keychain=True)
+                self.assertNotEqual(r_b2["keychain_account"], r_b["keychain_account"])
+                self.assertEqual(
+                    creds.resolve_credentials(config_dir=cfg_b, allow_keychain=True, allow_host_settings=False),
+                    ("https://b-new.example.com/mcp", "tok-kc-beta-NEW-9999", expected_kc),
+                )
+                db_after = json.loads(store_file.read_text(encoding="utf-8"))
+                self.assertNotIn(f"{creds.KEYCHAIN_SERVICE}:{r_b['keychain_account']}", db_after)
             finally:
                 os.environ["PATH"] = old_path
                 if old_dis is not None:
                     os.environ["VAGAA_MEDIA_DISABLE_KEYCHAIN"] = old_dis
+
+    def test_h1_r2_file_generation_crash_partial_env_forbid_and_schema_v2_fail_closed(self):
+        """H1-r2: file-0600 same-backend crash leaves old pair intact; partial host env never stitches; schema v2 fails closed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg_dir = base / "cfg"
+            r1 = creds.save_credentials_to_keychain("https://gw1.example.com/mcp", "tok-gen1-aaa", config_dir=cfg_dir, use_keychain=False)
+            self.assertEqual(
+                creds.resolve_credentials(config_dir=cfg_dir, allow_keychain=False, allow_host_settings=False),
+                ("https://gw1.example.com/mcp", "tok-gen1-aaa", "file-0600"),
+            )
+
+            # 1. Crash during same-backend file-0600 update preserves Gen 1 (url1, tok1) 100% intact!
+            orig_atomic = model.atomic_write_text
+
+            def _fail_ep(path: Path, text: str, mode: int = 0o600) -> None:
+                if path.name == "endpoint.json":
+                    raise OSError("disk full on endpoint.json")
+                orig_atomic(path, text, mode=mode)
+
+            model.atomic_write_text = _fail_ep  # type: ignore[assignment]
+            try:
+                with self.assertRaises(OSError):
+                    creds.save_credentials_to_keychain("https://gw2.example.com/mcp", "tok-gen2-bbb", config_dir=cfg_dir, use_keychain=False)
+            finally:
+                model.atomic_write_text = orig_atomic  # type: ignore[assignment]
+
+            self.assertEqual(
+                creds.resolve_credentials(config_dir=cfg_dir, allow_keychain=False, allow_host_settings=False),
+                ("https://gw1.example.com/mcp", "tok-gen1-aaa", "file-0600"),
+            )
+            # Only Gen 1 token file exists (staged Gen 2 rolled back)
+            self.assertEqual([p.name for p in cfg_dir.glob("token.*")], [r1["token_file"]])
+
+            # Successful Gen 2 save switches atomically and removes Gen 1 file
+            r2 = creds.save_credentials_to_keychain("https://gw2.example.com/mcp", "tok-gen2-bbb", config_dir=cfg_dir, use_keychain=False)
+            self.assertNotEqual(r2["token_file"], r1["token_file"])
+            self.assertEqual(
+                creds.resolve_credentials(config_dir=cfg_dir, allow_keychain=False, allow_host_settings=False),
+                ("https://gw2.example.com/mcp", "tok-gen2-bbb", "file-0600"),
+            )
+            self.assertEqual([p.name for p in cfg_dir.glob("token.*")], [r2["token_file"]])
+
+            # 2. Partial host env (only URL or only TOKEN) MUST NEVER stitch with local saved credentials!
+            os.environ["CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL"] = "https://partial-host.example.com/mcp"
+            try:
+                self.assertEqual(
+                    creds.resolve_credentials(config_dir=cfg_dir, allow_keychain=False, allow_host_settings=False),
+                    ("", "", "none"),
+                )
+                self.assertNotIn("CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL", os.environ)
+            finally:
+                creds.scrub_plugin_option_env()
+
+            os.environ["CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN"] = "tok-partial-only"
+            try:
+                self.assertEqual(
+                    creds.resolve_credentials(config_dir=cfg_dir, allow_keychain=False, allow_host_settings=False),
+                    ("", "", "none"),
+                )
+                self.assertNotIn("CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN", os.environ)
+            finally:
+                creds.scrub_plugin_option_env()
+
+            # Non-credential host plugin option (e.g. SURFACE) does NOT block stored credentials
+            os.environ["CLAUDE_PLUGIN_OPTION_SURFACE"] = "terminal"
+            try:
+                self.assertEqual(
+                    creds.resolve_credentials(config_dir=cfg_dir, allow_keychain=False, allow_host_settings=False),
+                    ("https://gw2.example.com/mcp", "tok-gen2-bbb", "file-0600"),
+                )
+            finally:
+                creds.scrub_plugin_option_env()
+
+            # 3. Schema v2 with illegal/unknown token_backend fails closed (NEVER falls back to legacy token file!)
+            legacy_tok = cfg_dir / "token"
+            model.atomic_write_text(legacy_tok, "tok-legacy-should-never-load\n", mode=0o600)
+            model.atomic_write_text(
+                cfg_dir / "endpoint.json",
+                json.dumps({"schema_version": 2, "url": "https://gw2.example.com/mcp", "token_backend": "bogus-backend"}) + "\n",
+                mode=0o600,
+            )
+            self.assertFalse(creds.has_stored_credentials(cfg_dir))
+            self.assertEqual(
+                creds.resolve_credentials(config_dir=cfg_dir, allow_keychain=True, allow_host_settings=False),
+                ("", "", "none"),
+            )
+
+            # 4. Schema v2 with mismatched platform keychain backend fails closed!
+            wrong_kc = "linux-secret-tool" if sys.platform == "darwin" else "macos-keychain"
+            model.atomic_write_text(
+                cfg_dir / "endpoint.json",
+                json.dumps({
+                    "schema_version": 2,
+                    "url": "https://gw2.example.com/mcp",
+                    "token_backend": wrong_kc,
+                    "keychain_service": creds.KEYCHAIN_SERVICE,
+                    "keychain_account": creds.keychain_account_for_dir(cfg_dir),
+                }) + "\n",
+                mode=0o600,
+            )
+            self.assertFalse(creds.has_stored_credentials(cfg_dir))
+            self.assertEqual(
+                creds.resolve_credentials(config_dir=cfg_dir, allow_keychain=True, allow_host_settings=False),
+                ("", "", "none"),
+            )
 
 
 class MediaCliTests(unittest.TestCase):
@@ -375,14 +514,56 @@ class MediaCliTests(unittest.TestCase):
             self.assertEqual((m_trail["width"], m_trail["height"]), (24, 18))
             self.assertEqual(m_trail.get("trailing_bytes"), len(b"XMP_TRAILER" * 12))
 
-            # 10. M10: Valid JPEG missing SOF marker yields unknown dimensions (None, None) rather than false corruption
+            # 10. M10-r2: JPEG missing SOF frame header MUST be rejected as corrupted_jpeg!
             nosof_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x00\xff\xd9"
             nosof_p = base / "nosof.jpg"
             nosof_p.write_bytes(nosof_jpg)
             m_nosof = media_cli.inspect_media_file(nosof_p)
-            self.assertTrue(m_nosof["ok"], m_nosof)
-            self.assertIsNone(m_nosof["width"])
-            self.assertIsNone(m_nosof["height"])
+            self.assertFalse(m_nosof["ok"], m_nosof)
+            self.assertEqual(m_nosof["error_code"], "corrupted_jpeg")
+
+            # 11. M10-r2: JPEG with SOF0 but NO SOS scan before EOI MUST be rejected as corrupted_jpeg!
+            nosos_jpg = (
+                b"\xff\xd8"
+                + b"\xff\xc0" + struct.pack(">HBHHB", 11, 8, 12, 16, 1) + b"\x01\x11\x00"
+                + b"\xff\xd9"
+            )
+            nosos_p = base / "nosos.jpg"
+            nosos_p.write_bytes(nosos_jpg)
+            m_nosos = media_cli.inspect_media_file(nosos_p)
+            self.assertFalse(m_nosos["ok"], m_nosos)
+            self.assertEqual(m_nosos["error_code"], "corrupted_jpeg")
+
+            # 12. M10-r2: PNG with duplicate IHDR (both 13B and short 4B!) rejected cleanly with zero struct.error!
+            def _mk_chunk(ct: bytes, pl: bytes) -> bytes:
+                return struct.pack(">I", len(pl)) + ct + pl + struct.pack(">I", zlib.crc32(ct + pl) & 0xFFFFFFFF)
+
+            valid_png_b = _make_png(8, 8, (10, 20, 30))
+            ihdr_short_dup = valid_png_b[:-12] + _mk_chunk(b"IHDR", b"\x00\x00\x00\x01") + valid_png_b[-12:]
+            dup_short_p = base / "dup-short-ihdr.png"
+            dup_short_p.write_bytes(ihdr_short_dup)
+            m_dup_short = media_cli.inspect_media_file(dup_short_p)
+            self.assertFalse(m_dup_short["ok"], m_dup_short)
+            self.assertEqual(m_dup_short["error_code"], "corrupted_png")
+
+            ihdr_13_dup = valid_png_b[:-12] + _mk_chunk(b"IHDR", struct.pack(">IIBBBBB", 8, 8, 8, 2, 0, 0, 0)) + valid_png_b[-12:]
+            dup_13_p = base / "dup-13-ihdr.png"
+            dup_13_p.write_bytes(ihdr_13_dup)
+            m_dup_13 = media_cli.inspect_media_file(dup_13_p)
+            self.assertFalse(m_dup_13["ok"], m_dup_13)
+            self.assertEqual(m_dup_13["error_code"], "corrupted_png")
+
+            # 13. T2: JPEG crossing exact 64 KiB CHUNK_SIZE boundary with 0xFF at chunk edge
+            pad_len = media_cli.CHUNK_SIZE - 2 - 4 - 13 - 10  # places SOS entropy 0xFF right on 64 KiB boundary
+            app1 = b"\xff\xe1" + struct.pack(">H", pad_len + 2) + (b"P" * pad_len)
+            sof0 = b"\xff\xc0" + struct.pack(">HBHHB", 11, 8, 32, 48, 1) + b"\x01\x11\x00"
+            sos = b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00"
+            boundary_jpg = b"\xff\xd8" + app1 + sof0 + sos + (b"\x11" * 16) + b"\xff\x00\x22\xff\xd9"
+            b_p = base / "boundary-64k.jpg"
+            b_p.write_bytes(boundary_jpg)
+            m_b = media_cli.inspect_media_file(b_p)
+            self.assertTrue(m_b["ok"], m_b)
+            self.assertEqual((m_b["width"], m_b["height"]), (48, 32))
 
     def test_upload_streams_prefix_cjk_filename_idempotency_hud_receipt_and_refuses_3xx(self):
         captured: list[dict] = []
@@ -636,16 +817,30 @@ class MediaCliTests(unittest.TestCase):
                     if tname == "image_status" and jid == "img-job-42":
                         sc = {"job_id": "img-job-42", "status": "completed", "asset_id": "as-fromjob42"}
                     elif tname == "storyboard_status" and jid == "run-sb-onlyshots":
-                        # M11: Storyboard still only has per-shot clips, NO final assembled asset_id!
+                        # M11: Storyboard still running with only per-shot clips -> job_not_completed!
                         sc = {"run_id": "run-sb-onlyshots", "status": "running", "shots": [{"idx": 1, "asset_id": "as-shotclip01"}]}
+                    elif tname == "storyboard_status" and jid == "run-sb-done-onlyshots":
+                        # M11: Completed storyboard with only shots[] and NO top-level final asset_id -> asset_not_resolved!
+                        sc = {"run_id": "run-sb-done-onlyshots", "status": "completed", "shots": [{"idx": 1, "asset_id": "as-shotclip01"}]}
                     elif tname == "storyboard_status" and jid == "run-sb-final":
                         sc = {"run_id": "run-sb-final", "status": "completed", "asset_id": "as-sbfinal99", "shots": [{"idx": 1, "asset_id": "as-shotclip01"}]}
                     elif tname == "workflow_status" and jid == "workflow-wf-77":
                         sc = {"job_id": "workflow-wf-77", "status": "completed", "asset_id": "as-wffinal77"}
+                    elif tname == "workflow_status" and jid == "workflow-unmarked-art":
+                        # M11-r2: Single unmarked intermediate artifact MUST NOT be mistaken for final product!
+                        sc = {"job_id": "workflow-unmarked-art", "status": "completed", "artifacts": [{"asset_id": "as-wffinal77"}]}
+                    elif tname == "workflow_status" and jid == "workflow-marked-final":
+                        sc = {"job_id": "workflow-marked-final", "status": "completed", "artifacts": [{"asset_id": "as-mid01"}, {"asset_id": "as-wffinal77", "is_final": True}]}
                     elif tname == "music_status" and jid == "music-m-88":
                         sc = {"job_id": "music-m-88", "status": "completed", "asset_id": "as-music88"}
                     elif tname == "image_status" and jid == "image-wrongid":
                         sc = {"job_id": "image-other-999", "status": "completed", "asset_id": "as-wrong999"}
+                    elif tname == "image_status" and jid == "image-noid":
+                        # M11-r2: Missing job_id in server reply MUST be rejected!
+                        sc = {"status": "completed", "asset_id": "as-fromjob42"}
+                    elif tname == "image_status" and jid == "image-running-aid":
+                        # M11-r2: Non-terminal running job with intermediate asset_id MUST return job_not_completed!
+                        sc = {"job_id": "image-running-aid", "status": "running", "asset_id": "as-fromjob42"}
                     else:
                         sc = {}
                     body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"structuredContent": sc}}).encode()
@@ -673,6 +868,16 @@ class MediaCliTests(unittest.TestCase):
                     self.send_header("Content-Length", str(100 * 1024))
                     self.end_headers()
                     self.wfile.write(b"\x89PNG" + b"A" * (20 * 1024))
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                if self.path == "/team/assets/as-chunked-drop":
+                    # T3: Transfer-Encoding: chunked interrupted mid-chunk triggers real http.client.IncompleteRead!
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(b"1000\r\n" + b"PARTIAL_CHUNK_ONLY")
                     self.wfile.flush()
                     self.close_connection = True
                     return
@@ -815,22 +1020,42 @@ class MediaCliTests(unittest.TestCase):
                 self.assertEqual(json.loads(r_206.stdout)["error_code"], "unexpected_partial_content")
                 self.assertEqual(existing.read_bytes(), b"ORIGINAL_KEEP_BYTES")
 
-                # 8. M11: Real gateway prefixes (run-, workflow-, music-), identity check, and never using shot clip as final
-                for jid, want_aid in (("run-sb-final", "as-sbfinal99"), ("workflow-wf-77", "as-wffinal77"), ("music-m-88", "as-music88")):
+                # T3: Chunked stream cut mid-chunk triggers IncompleteRead -> truncated_download, preserving existing file!
+                r_chunk = subprocess.run(
+                    [fetch_bin, "as-chunked-drop", "--out", str(existing), "--credentials-stdin"],
+                    input=stdin_creds,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=10,
+                )
+                self.assertNotEqual(r_chunk.returncode, 0)
+                self.assertEqual(json.loads(r_chunk.stdout)["error_code"], "truncated_download")
+                self.assertEqual(existing.read_bytes(), b"ORIGINAL_KEEP_BYTES")
+
+                # 8. M11: Real gateway prefixes (run-, workflow-, music-), identity check, completed status, and explicit final artifact only
+                for jid, want_aid in (
+                    ("run-sb-final", "as-sbfinal99"),
+                    ("workflow-wf-77", "as-wffinal77"),
+                    ("workflow-marked-final", "as-wffinal77"),
+                    ("music-m-88", "as-music88"),
+                ):
                     out_p = base / f"{jid}.bin"
                     rj = subprocess.run([fetch_bin, jid, "--out", str(out_p), "--credentials-stdin"], input=stdin_creds, capture_output=True, text=True, env=env, timeout=10)
                     self.assertEqual(rj.returncode, 0, rj.stdout + rj.stderr)
                     self.assertEqual(json.loads(rj.stdout)["asset_id"], want_aid)
 
-                # Storyboard with only shots[] and NO top-level final asset_id MUST NOT return shots[0]!
-                r_onlyshots = subprocess.run([fetch_bin, "run-sb-onlyshots", "--out", str(base / "sb-fail.mp4"), "--credentials-stdin"], input=stdin_creds, capture_output=True, text=True, env=env, timeout=10)
-                self.assertNotEqual(r_onlyshots.returncode, 0)
-                self.assertEqual(json.loads(r_onlyshots.stdout)["error_code"], "asset_not_resolved")
+                # Running storyboard / running image with intermediate asset_id MUST fail with explicit job_not_completed!
+                for non_term_id in ("run-sb-onlyshots", "image-running-aid"):
+                    r_nt = subprocess.run([fetch_bin, non_term_id, "--out", str(base / f"{non_term_id}.bin"), "--credentials-stdin"], input=stdin_creds, capture_output=True, text=True, env=env, timeout=10)
+                    self.assertNotEqual(r_nt.returncode, 0)
+                    self.assertEqual(json.loads(r_nt.stdout)["error_code"], "job_not_completed", non_term_id)
 
-                # Mismatched job_id in server reply MUST be ignored
-                r_wrongid = subprocess.run([fetch_bin, "image-wrongid", "--out", str(base / "wid.png"), "--credentials-stdin"], input=stdin_creds, capture_output=True, text=True, env=env, timeout=10)
-                self.assertNotEqual(r_wrongid.returncode, 0)
-                self.assertEqual(json.loads(r_wrongid.stdout)["error_code"], "asset_not_resolved")
+                # Completed storyboard with only shots[], unmarked single artifact, missing job_id, or mismatched job_id MUST be rejected!
+                for bad_jid in ("run-sb-done-onlyshots", "workflow-unmarked-art", "image-noid", "image-wrongid"):
+                    r_bad_j = subprocess.run([fetch_bin, bad_jid, "--out", str(base / f"{bad_jid}.bin"), "--credentials-stdin"], input=stdin_creds, capture_output=True, text=True, env=env, timeout=10)
+                    self.assertNotEqual(r_bad_j.returncode, 0)
+                    self.assertEqual(json.loads(r_bad_j.stdout)["error_code"], "asset_not_resolved", bad_jid)
         finally:
             srv.shutdown()
             srv.server_close()

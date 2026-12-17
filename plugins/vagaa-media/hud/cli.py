@@ -27,7 +27,12 @@ _TRAMPOLINE_HUD_LINE_RE = re.compile(
 )
 _SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 
+_TRAMPOLINE_MAGIC = "# VAGAA_HUD_TRAMPOLINE_V2"
+_LEGACY_TRAMPOLINE_MAGIC = "# Versionless stable trampoline for vagaa-media HUD"
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
 _TRAMPOLINE_SCRIPT = """#!/bin/sh
+# VAGAA_HUD_TRAMPOLINE_V2
 # Versionless stable trampoline for vagaa-media HUD (auto-updated on SessionStart).
 set -eu
 SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
@@ -49,10 +54,88 @@ if [ -n "$TARGET" ]; then
   export VAGAA_HUD_CACHE_DIR="$CACHE_DIR"
   exec "$TARGET" "$@"
 fi
-if [ -n "${VAGAA_HUD_WRAP_CMD:-}" ] && [ "${VAGAA_HUD_WRAP_DEPTH:-0}" = "0" ]; then
-  _wcmd="$VAGAA_HUD_WRAP_CMD"
+_run_wrap_bounded() {
+  _wcmd="$1"
+  _wtout="${VAGAA_HUD_WRAP_TIMEOUT_S:-2}"
+  case "$_wtout" in
+    ''|*[!0-9]*) _wtout=2 ;;
+  esac
+  if [ "$_wtout" -lt 1 ]; then
+    _wtout=1
+  elif [ "$_wtout" -gt 5 ]; then
+    _wtout=5
+  fi
+
+  _wtmp="$(mktemp "${TMPDIR:-/tmp}/vagaa-wrap.XXXXXX" 2>/dev/null || true)"
+  if [ -z "$_wtmp" ]; then
+    return 0
+  fi
+  chmod 600 "$_wtmp" 2>/dev/null || true
+
+  _win=""
+  if [ ! -t 0 ]; then
+    _win="$(mktemp "${TMPDIR:-/tmp}/vagaa-wrap-in.XXXXXX" 2>/dev/null || true)"
+    if [ -n "$_win" ]; then
+      chmod 600 "$_win" 2>/dev/null || true
+      (head -c 65536 >"$_win" 2>/dev/null || dd bs=65536 count=1 >"$_win" 2>/dev/null || true)
+    fi
+  fi
+
+  (
+    ulimit -f 16 2>/dev/null || true
+    unset VAGAA_HUD_WRAP_CMD
+    if [ -n "$_win" ] && [ -f "$_win" ] && [ ! -L "$_win" ]; then
+      VAGAA_HUD_WRAP_DEPTH=1 exec sh -c "$_wcmd" <"$_win" >"$_wtmp" 2>/dev/null
+    else
+      VAGAA_HUD_WRAP_DEPTH=1 exec sh -c "$_wcmd" </dev/null >"$_wtmp" 2>/dev/null
+    fi
+  ) &
+  _wpid=$!
+
+  (
+    sleep "$_wtout" </dev/null >/dev/null 2>&1 &
+    _spid=$!
+    trap 'kill "$_spid" 2>/dev/null || true; exit 0' TERM INT
+    wait "$_spid" 2>/dev/null || true
+    if command -v pkill >/dev/null 2>&1; then
+      pkill -TERM -P "$_wpid" 2>/dev/null || true
+    fi
+    kill -TERM "$_wpid" 2>/dev/null || true
+    sleep 1 </dev/null >/dev/null 2>&1 &
+    _spid=$!
+    wait "$_spid" 2>/dev/null || true
+    if command -v pkill >/dev/null 2>&1; then
+      pkill -KILL -P "$_wpid" 2>/dev/null || true
+    fi
+    kill -KILL "$_wpid" 2>/dev/null || true
+  ) </dev/null >/dev/null 2>&1 &
+  _kpid=$!
+
+  wait "$_wpid" 2>/dev/null || true
+  kill -TERM "$_kpid" 2>/dev/null || true
+  wait "$_kpid" 2>/dev/null || true
+
+  _wline=""
+  if [ -f "$_wtmp" ] && [ ! -L "$_wtmp" ]; then
+    _wline="$(head -n 1 "$_wtmp" 2>/dev/null | head -c 512 2>/dev/null || head -n 1 "$_wtmp" 2>/dev/null | dd bs=1 count=512 2>/dev/null || true)"
+  fi
+  rm -f "$_wtmp" 2>/dev/null || true
+  if [ -n "$_win" ]; then
+    rm -f "$_win" 2>/dev/null || true
+  fi
+  printf '%s' "$_wline"
+}
+if [ -n "${VAGAA_HUD_WRAP_CMD:-}" ]; then
+  _SAVED_WRAP_CMD="$VAGAA_HUD_WRAP_CMD"
   unset VAGAA_HUD_WRAP_CMD
-  VAGAA_HUD_WRAP_DEPTH=1 exec sh -c "$_wcmd" </dev/null
+  if [ "${VAGAA_HUD_WRAP_DEPTH:-0}" = "0" ]; then
+    _WOUT="$(_run_wrap_bounded "$_SAVED_WRAP_CMD")"
+    _WOUT="${_WOUT%%
+*}"
+    if [ -n "$_WOUT" ]; then
+      printf '%s\n' "$_WOUT"
+    fi
+  fi
 fi
 exit 0
 """
@@ -142,7 +225,8 @@ def ensure_trampoline(
     bin_dir = model.ensure_secure_dir(cdir / "bin")
     with model.publish_lock(bin_dir):
         root_file = bin_dir / "current-plugin-root"
-        should_update_root = True
+        tramp = bin_dir / "vagaa-hud-line"
+        should_update = True
         if not allow_downgrade:
             cur_raw = model.read_regular_file(root_file, max_bytes=4096)
             cur_str = (cur_raw or "").strip()
@@ -157,12 +241,13 @@ def ensure_trampoline(
                 if cur_valid:
                     cur_ver = _read_plugin_version_at(cur_root)
                     new_ver = _read_plugin_version_at(root)
-                    if cur_ver is not None and new_ver is not None and new_ver < cur_ver:
-                        should_update_root = False
-        if should_update_root:
+                    # M8: Refuse BOTH version downgrade AND unparseable target version when a valid root exists;
+                    # skip BOTH root pointer and trampoline script update as one atomic decision!
+                    if new_ver is None or (cur_ver is not None and new_ver < cur_ver):
+                        should_update = False
+        if should_update:
             model.atomic_write_text(root_file, f"{root}\n", mode=0o600)
-        tramp = bin_dir / "vagaa-hud-line"
-        model.atomic_write_text(tramp, _TRAMPOLINE_SCRIPT, mode=0o700)
+            model.atomic_write_text(tramp, _TRAMPOLINE_SCRIPT, mode=0o700)
         return tramp
 
 
@@ -174,12 +259,29 @@ def _settings_path(client: str) -> Path:
     raise ValueError(f"Unknown client: {client}")
 
 
+def _is_verified_trampoline_file(path_str: str) -> bool:
+    """Verify an arbitrary custom `--cache-dir` trampoline via owner + regular file + magic marker."""
+    if not path_str or not os.path.isabs(path_str):
+        return False
+    p = Path(path_str)
+    if p.name != "vagaa-hud-line":
+        return False
+    raw = model.read_regular_file(p, max_bytes=8192)
+    if not raw:
+        return False
+    if not raw.startswith("#!/bin/sh\n"):
+        return False
+    return (_TRAMPOLINE_MAGIC in raw) or (_LEGACY_TRAMPOLINE_MAGIC in raw)
+
+
 def _is_managed_target(path_str: str, hud_line_path: str, extra_paths: tuple[str, ...]) -> bool:
     if path_str == hud_line_path or path_str in extra_paths:
         return True
     if _HISTORICAL_HUD_LINE_RE.match(path_str):
         return True
     if _TRAMPOLINE_HUD_LINE_RE.match(path_str):
+        return True
+    if _is_verified_trampoline_file(path_str):
         return True
     return False
 
@@ -281,13 +383,19 @@ def _install_meta_path(cache_dir: Path, client: str) -> Path:
 
 
 @contextmanager
-def _client_install_lock(cache_dir: Path, client: str) -> Iterator[Path]:
-    """Per-client flock serializing install/uninstall transactions."""
-    cdir = model.ensure_secure_dir(cache_dir)
-    fd = model.open_lock_fd(cdir / f"install-{client}.lock")
+def _settings_install_lock(settings_path: Path) -> Iterator[Path]:
+    """Per-settings.json shared flock serializing install/uninstall across arbitrary --cache-dir values."""
+    sp_resolved = settings_path.expanduser().resolve()
+    sp_resolved.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = sp_resolved.parent / f".{sp_resolved.name}.vagaa-hud.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | _O_NOFOLLOW, 0o600)
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise ValueError(f"Unsafe settings install lock file: {lock_path}")
+        os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield cdir
+        yield lock_path
     finally:
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -368,13 +476,22 @@ def install_statusline(
                     entry["backup"] = str(bak)
 
                 # M7: Write recoverable pre-commit journal BEFORE writing settings.json!
+                # Never promote has_original_statusLine=False to True across repeated reinstalls after cache migration!
                 meta_p = _install_meta_path(cdir, cl)
-                if already_managed and meta_doc is not None and "original_statusLine" in meta_doc:
+                meta_has_orig = bool(
+                    meta_doc is not None
+                    and "original_statusLine" in meta_doc
+                    and meta_doc.get("has_original_statusLine", True) is True
+                )
+                if already_managed and meta_has_orig:
                     orig_sl = meta_doc["original_statusLine"]
+                    has_orig = True
                 elif not already_managed:
                     orig_sl = prev_sl
+                    has_orig = True
                 else:
                     orig_sl = None
+                    has_orig = False
                 journal: dict[str, Any] = {
                     "schema_version": 4,
                     "client": cl,
@@ -383,7 +500,7 @@ def install_statusline(
                     "installed_command": new_cmd,
                     "previous_installed_command": prev_cmd if already_managed else None,
                     "original_statusLine": orig_sl,
-                    "has_original_statusLine": (not already_managed) or (meta_doc is not None and "original_statusLine" in meta_doc),
+                    "has_original_statusLine": has_orig,
                 }
                 model.atomic_write_text(meta_p, json.dumps(journal, ensure_ascii=False) + "\n", mode=0o600)
 
@@ -396,7 +513,7 @@ def install_statusline(
             return entry
 
         if apply:
-            with _client_install_lock(cdir, cl):
+            with _settings_install_lock(sp):
                 report.append(_process_one())
         else:
             report.append(_process_one())
@@ -456,8 +573,8 @@ def uninstall_statusline(
                 entry["applied"] = True
             return entry
 
-        if apply:
-            with _client_install_lock(cdir, cl):
+        if apply and sp.parent.exists():
+            with _settings_install_lock(sp):
                 report.append(_process_uninstall())
         else:
             report.append(_process_uninstall())
@@ -817,7 +934,7 @@ def main(argv: list[str] | None = None) -> int:
             sdir = model.scope_dir(cdir, scope, create=True)
             with model.publish_lock(sdir):
                 if syncd.syncd_is_running(cdir, scope):
-                    syncd.bump_wake_seq(cdir, scope)
+                    syncd.bump_wake_seq_locked(sdir)
                     return 0
                 payload = json.dumps(
                     {
@@ -908,10 +1025,11 @@ def main(argv: list[str] | None = None) -> int:
         url = args.url.strip()
         token = ""
         if args.token_file:
-            raw_tok = model.read_regular_file(Path(args.token_file).expanduser(), max_bytes=4096)
-            token = (raw_tok or "").strip()
+            raw_tok = model.read_regular_file(Path(args.token_file).expanduser(), max_bytes=creds.MAX_TOKEN_FILE_BYTES)
+            token = creds.validate_token(raw_tok)
         elif not sys.stdin.isatty():
-            token = sys.stdin.read(4096).strip()
+            raw_stdin = sys.stdin.read(creds.MAX_TOKEN_FILE_BYTES + 1)
+            token = creds.validate_token(raw_stdin) if len(raw_stdin.encode("utf-8")) <= creds.MAX_TOKEN_FILE_BYTES else ""
         if not url or not token:
             print("[vagaa-hud] 需要 --url 与 --token-file（或经 stdin 传入令牌）", file=sys.stderr)
             return 2
