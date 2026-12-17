@@ -89,7 +89,7 @@ _scrub_list="$(builtin compgen -e)" || exit 0
 case "$_scrub_list" in *"_scrub_sentinel"*) ;; *) exit 0 ;; esac
 while IFS= builtin read -r _scrub_n; do
   case "$_scrub_n" in
-    ""|PATH|HOME|XDG_CACHE_HOME|VAGAA_HUD_CACHE_DIR|LANG|LC_ALL|TMPDIR|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|http_proxy|https_proxy|no_proxy|all_proxy|SSL_CERT_FILE|SSL_CERT_DIR|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE) ;;
+    ""|PATH|HOME|XDG_CACHE_HOME|VAGAA_HUD_CACHE_DIR|VAGAA_HUD_HOST_PID|CLAUDE_CODE_PID|SEMA_PID|LANG|LC_ALL|TMPDIR|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|http_proxy|https_proxy|no_proxy|all_proxy|SSL_CERT_FILE|SSL_CERT_DIR|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE) ;;
     *) unset -v "$_scrub_n" 2>/dev/null || export -n "${_scrub_n?}" 2>/dev/null || true ;;
   esac
 done <<EOF
@@ -97,8 +97,31 @@ $_scrub_list
 EOF
 unset -v _scrub_sentinel _scrub_list _scrub_n
 
-# Opt-in check FIRST: unified default HUD_MODE=ribbon (only explicit HUD_MODE=off disables!)
+_script_src="${BASH_SOURCE[0]}"
+case "$_script_src" in */*) _script_dir_raw="${_script_src%/*}" ;; *) _script_dir_raw="." ;; esac
+SCRIPT_DIR="$(cd "$_script_dir_raw" && pwd -P)"
+PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+unset -v _script_src _script_dir_raw
+
+# Explicit CLI mode arg: `post` (PostToolUse — NEVER activates or steals active-scope,
+# even on empty/oversized/malformed stdin!) vs `wake` (SessionStart / PreToolUse).
+EXPLICIT_EVENT="${1:-}"
+
 CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/vagaa-media}"
+
+# M8: Decouple trampoline self-heal from HUD_MODE=off so upgrading plugin versions
+# always refreshes current-plugin-root (with semver downgrade guard) even while HUD is muted.
+if [ "$EXPLICIT_EVENT" = "wake" ] && [ -f "$CACHE_DIR/bin/vagaa-hud-line" ] && [ ! -L "$CACHE_DIR/bin/vagaa-hud-line" ]; then
+  python3 -I -B -c '
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from hud import cli
+cli.ensure_trampoline(Path(sys.argv[2]), plugin_root=Path(sys.argv[1]))
+' "$PLUGIN_ROOT" "$CACHE_DIR" 2>/dev/null || true
+fi
+
+# Opt-in check: unified default HUD_MODE=ribbon (only explicit HUD_MODE=off disables!)
 MODE_FILE="$CACHE_DIR/hud-mode.env"
 HUD_MODE="ribbon"
 if [ -f "$MODE_FILE" ] && [ ! -L "$MODE_FILE" ]; then
@@ -126,28 +149,6 @@ if [ "$_active_count" -eq 1 ]; then
   fi
 fi
 unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok _has_claude _has_sema _has_agy _active_count
-
-_script_src="${BASH_SOURCE[0]}"
-case "$_script_src" in */*) _script_dir_raw="${_script_src%/*}" ;; *) _script_dir_raw="." ;; esac
-SCRIPT_DIR="$(cd "$_script_dir_raw" && pwd -P)"
-PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
-unset -v _script_src _script_dir_raw
-
-# Explicit CLI mode arg: `post` (PostToolUse — NEVER activates or steals active-scope,
-# even on empty/oversized/malformed stdin!) vs `wake` (SessionStart / PreToolUse).
-EXPLICIT_EVENT="${1:-}"
-
-# Auto-heal versionless trampoline on foreground wake (SessionStart / PreToolUse)
-# whenever the user has already installed the trampoline in $CACHE_DIR/bin/.
-if [ "$EXPLICIT_EVENT" = "wake" ] && [ -f "$CACHE_DIR/bin/vagaa-hud-line" ] && [ ! -L "$CACHE_DIR/bin/vagaa-hud-line" ]; then
-  python3 -I -B -c '
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from hud import cli
-cli.ensure_trampoline(Path(sys.argv[2]), plugin_root=Path(sys.argv[1]))
-' "$PLUGIN_ROOT" "$CACHE_DIR" 2>/dev/null || true
-fi
 
 # Require a valid configured gateway URL to compute a strict non-secret scope id
 SCOPE_ID=""
@@ -227,10 +228,54 @@ if [ "$EVENT_KIND" = "foreground" ] && [ -n "$URL" ] && [ -n "$token" ]; then
         *)
           builtin printf '%s\n%s\n' "$URL" "$token" \
           | python3 -I -B -c '
-import json, subprocess, sys
+import json, os, subprocess, sys
+
+def _resolve_stable_host_pid(raw_ppid: str) -> int | None:
+    # 1. Explicit stable host PID passed by host runtime takes top precedence
+    for env_k in ("VAGAA_HUD_HOST_PID", "CLAUDE_CODE_PID", "SEMA_PID"):
+        v = (os.environ.get(env_k) or "").strip()
+        if v.isdigit() and int(v) > 1:
+            return int(v)
+    # 2. Walk up from PPID skipping short-lived `sh/bash/zsh -c` hook wrappers;
+    # if no non-shell host PID can be verified, return None so syncd uses its bounded lease!
+    if not (raw_ppid.isdigit() and int(raw_ppid) > 1):
+        return None
+    cur = int(raw_ppid)
+    shells = {"sh", "bash", "zsh", "dash", "ksh", "-sh", "-bash", "-zsh"}
+    for _ in range(4):
+        if cur <= 1:
+            return None
+        try:
+            r = subprocess.run(
+                ["ps", "-p", str(cur), "-o", "ppid=,comm=,args="],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if r.returncode != 0 or not r.stdout.strip():
+            return None
+        parts = r.stdout.strip().split(None, 2)
+        if len(parts) < 2 or not parts[0].isdigit():
+            return None
+        nxt = int(parts[0])
+        comm = os.path.basename(parts[1]).lower()
+        args = parts[2] if len(parts) > 2 else ""
+        if comm in shells:
+            # Transient subshell (e.g. `bash -c ...` or hook wrapper): keep climbing
+            if " -c " in f" {args} " or "hud-wake.sh" in args:
+                cur = nxt
+                continue
+            # Even an interactive shell is not guaranteed to be the hook host; climb if parent > 1, else bound by lease
+            return None
+        return cur
+    return None
+
 plugin_root = sys.argv[1]
 raw_ppid = sys.argv[2] if len(sys.argv) > 2 else ""
-parent_pid = int(raw_ppid) if raw_ppid.isdigit() and int(raw_ppid) > 1 else None
+parent_pid = _resolve_stable_host_pid(raw_ppid)
 url = sys.stdin.readline().rstrip("\n")
 tok = sys.stdin.readline().rstrip("\n")
 if not url or not tok:

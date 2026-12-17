@@ -32,9 +32,11 @@ ACTIVE_POLL_S = 2.5
 IDLE_POLL_S = 10.0
 MAX_BACKOFF_S = 30.0
 DEFAULT_IDLE_EXIT_S = 1800.0
+DEFAULT_MAX_LEASE_S = 1800.0
 REQUEST_TIMEOUT_S = 6.0
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 JOBS_LIST_LIMIT = 20
+MAX_PROBES_PER_POLL = 4
 _PARENT_CHECK_INTERVAL_S = 5.0
 
 
@@ -368,9 +370,12 @@ def _publish_merged(
     scope: str,
     replace_scope_list: bool = False,
     preserve_active_ids: set[str] | None = None,
+    drop_tracked_ids: set[str] | None = None,
+    probed_timestamps: dict[str, float] | None = None,
     gateway_ok: bool = True,
     health: str = model.HEALTH_READY,
     receipt: dict[str, Any] | None = None,
+    preserve_last_sync_at: bool = False,
 ) -> dict[str, Any] | None:
     """Transactional read-merge-render-publish isolated strictly inside `scopes/<scope>/`."""
     sc = model.validate_scope_id(scope)
@@ -380,36 +385,94 @@ def _publish_merged(
     with model.publish_lock(sdir):
         floor = model.load_redacted_floor(sdir)
         prev = model.load_snapshot(cache_dir, scope=sc)
+        tracked = model.load_tracked_active(sdir)
         combined: list[dict[str, Any]] = []
         keep_ids = preserve_active_ids or set()
+        drop_ids = drop_tracked_ids or set()
+        probed_ts = probed_timestamps or {}
+
+        prev_items: list[dict[str, Any]] = []
         if prev and prev.get("scope") == sc:
             prev_items = [it for it in (prev.get("items") or []) if isinstance(it, dict)]
-            if replace_scope_list:
-                new_ids = {r.get("id") for r in new_rows if r.get("id")}
-                for it in prev_items:
-                    iid = it.get("id")
-                    if iid in new_ids and (
-                        it.get("redacted") is True
-                        or it.get("status") in model.DONE_STATUSES
-                        or it.get("status") in model.FAILED_STATUSES
-                    ):
-                        combined.append(it)
-                    elif iid and iid not in new_ids and iid in keep_ids and it.get("status") in model.ACTIVE_STATUSES:
-                        combined.append(it)
-            else:
-                combined.extend(prev_items)
+
+        # Build lookup of known active items across BOTH prev snapshot and tracked-active.json
+        known_active: dict[str, dict[str, Any]] = {}
+        for iid, t_it in tracked.items():
+            if t_it.get("status") in model.ACTIVE_STATUSES:
+                known_active[iid] = dict(t_it)
+        for it in prev_items:
+            iid = it.get("id")
+            if iid and it.get("status") in model.ACTIVE_STATUSES:
+                merged_act = dict(known_active.get(iid) or {})
+                merged_act.update(it)
+                known_active[iid] = merged_act
+
+        new_ids = {r.get("id") for r in new_rows if r.get("id")}
+        if replace_scope_list:
+            for it in prev_items:
+                iid = it.get("id")
+                if iid in new_ids and (
+                    it.get("redacted") is True
+                    or it.get("status") in model.DONE_STATUSES
+                    or it.get("status") in model.FAILED_STATUSES
+                ):
+                    combined.append(it)
+            # Re-inject ALL preserved unconfirmed active jobs (including ones beyond MAX_ITEMS!)
+            for iid in sorted(keep_ids):
+                if iid in new_ids or iid in drop_ids:
+                    continue
+                act_it = known_active.get(iid)
+                if act_it is not None and act_it.get("status") in model.ACTIVE_STATUSES:
+                    combined.append(act_it)
+        else:
+            combined.extend(prev_items)
+            # Also keep previously tracked active items that were omitted beyond MAX_ITEMS
+            prev_item_ids = {it.get("id") for it in prev_items if it.get("id")}
+            for iid, act_it in known_active.items():
+                if iid not in prev_item_ids and iid not in new_ids and iid not in drop_ids:
+                    combined.append(act_it)
+
         combined.extend(new_rows)
         enforced_rows, new_floor = model.apply_redacted_floor(combined, floor)
         if new_floor != floor:
             model.save_redacted_floor(sdir, new_floor)
+
+        # Update persistent background tracked-active set (separated from MAX_ITEMS display cap!)
+        new_tracked: dict[str, dict[str, Any]] = {}
+        for r in enforced_rows:
+            rid = r.get("id")
+            if not rid or rid in drop_ids:
+                continue
+            if r.get("status") in model.ACTIVE_STATUSES:
+                entry = dict(r)
+                prev_lp = (tracked.get(rid) or {}).get("last_probed_at")
+                if rid in probed_ts:
+                    entry["last_probed_at"] = round(probed_ts[rid], 3)
+                elif prev_lp is not None:
+                    entry["last_probed_at"] = prev_lp
+                new_tracked[rid] = entry
+        for r in enforced_rows:
+            rid = r.get("id")
+            if rid and (r.get("status") in model.DONE_STATUSES or r.get("status") in model.FAILED_STATUSES):
+                new_tracked.pop(rid, None)
+        if new_tracked != tracked:
+            model.save_tracked_active(sdir, new_tracked)
+
         eff_receipt = receipt if receipt is not None else (prev.get("receipt") if isinstance(prev, dict) else None)
         seq = int((prev or {}).get("seq", 0)) + 1
+        last_sync_at: float | None = None
+        if preserve_last_sync_at and isinstance(prev, dict):
+            prev_ls = prev.get("last_sync_at") or prev.get("updated_at")
+            if isinstance(prev_ls, (int, float)) and not isinstance(prev_ls, bool) and float(prev_ls) > 0:
+                last_sync_at = float(prev_ls)
+
         snap = model.build_snapshot(
             enforced_rows,
             source=source,
             scope=sc,
             generation=1,
             seq=seq,
+            last_sync_at=last_sync_at,
             gateway_ok=gateway_ok,
             health=health,
             receipt=eff_receipt,
@@ -440,6 +503,7 @@ def publish_health_state(
         replace_scope_list=False,
         gateway_ok=gw_ok,
         health=health,
+        preserve_last_sync_at=(health in model.HEALTH_ERROR_STATES),
     )
 
 
@@ -449,9 +513,9 @@ def record_upload_receipt(
     cache_dir: Path | None = None,
     scope: str = "",
 ) -> dict[str, Any] | None:
-    """Write a sanitized short-lived `asset_upload` receipt into HUD cache and bump wake.seq."""
+    """Write a sanitized short-lived `asset_upload` receipt ONLY into the explicitly given scope (never hijacks active-scope)."""
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
-    sc = model.validate_scope_id(scope) or model.load_active_scope_id(cdir)
+    sc = model.validate_scope_id(scope)
     if not sc:
         return None
     proj = model.project_upload_receipt(receipt_doc)
@@ -505,10 +569,7 @@ def ingest_tool_event(
 
     new_rows: list[dict[str, Any]] = []
     receipt: dict[str, Any] | None = None
-    is_full_list = False
     for d in docs:
-        if isinstance(d.get("jobs"), list):
-            is_full_list = True
         extracted = _extract_rows_from_doc(d, default_service=svc, progress_unit="fraction")
         if extracted:
             new_rows.extend(extracted)
@@ -521,12 +582,13 @@ def ingest_tool_event(
         return None
 
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
+    # M1: PostToolUse `jobs_list` may be filtered or paginated; ALWAYS merge incrementally, NEVER wipe unreturned active jobs!
     snap = _publish_merged(
         new_rows,
         cache_dir=cdir,
         source=f"event:{short[:18]}",
         scope=sc,
-        replace_scope_list=is_full_list,
+        replace_scope_list=False,
         receipt=receipt,
     )
     if snap is not None:
@@ -539,15 +601,17 @@ def _status_tool_for_item(item: dict[str, Any]) -> tuple[str, dict[str, Any]] | 
     svc = str(item.get("service") or "").lower()
     if not jid:
         return None
-    if svc == "storyboard" or jid.startswith("sb-"):
+    if svc == "storyboard" or jid.startswith(("run-", "storyboard-", "sb-")):
         return ("storyboard_status", {"run_id": jid})
-    if svc == "director" or jid.startswith("dir-"):
+    if svc == "director" or jid.startswith(("director-", "dir-")):
         return ("director_status", {"run_id": jid})
-    if svc == "workflow" or jid.startswith("wf-"):
+    if svc == "workflow" or jid.startswith(("workflow-", "wf-", "chain-")):
         return ("workflow_status", {"job_id": jid})
-    if svc == "image" or jid.startswith("img-"):
+    if svc == "music" or jid.startswith(("music-", "mus-")):
+        return ("music_status", {"job_id": jid})
+    if svc == "image" or jid.startswith(("image-", "img-")):
         return ("image_status", {"job_id": jid})
-    if svc == "video" or jid.startswith("vid-"):
+    if svc in ("video", "shot") or jid.startswith(("video-", "vid-", "shot-")):
         return ("video_status", {"job_id": jid})
     return None
 
@@ -560,7 +624,7 @@ def poll_once(
     allow_storyboard: bool = True,
     tracked_storyboards: set[str] | None = None,
 ) -> tuple[bool, dict[str, Any] | None, bool]:
-    """Run one read-only jobs_list (+ active storyboard/truncated-job status) poll for `scope`."""
+    """Run one read-only jobs_list (+ round-robin active job/storyboard probes) poll for `scope`."""
     res = client.call_tool("jobs_list", {"limit": JOBS_LIST_LIMIT})
     if res is None:
         return (False, None, allow_storyboard)
@@ -568,52 +632,79 @@ def poll_once(
     list_count = len(rows)
     seen_ids = {r.get("id") for r in rows if r.get("id")}
 
+    sdir = model.scope_dir(cache_dir, scope, create=True)
     prev = model.load_snapshot(cache_dir, scope=scope)
     prev_items = [it for it in (prev.get("items") or []) if isinstance(it, dict)] if (prev and prev.get("scope") == scope) else []
-    preserve_active_ids: set[str] = set()
+    tracked_map = model.load_tracked_active(sdir)
+    for it in prev_items:
+        iid = it.get("id")
+        if iid and it.get("status") in model.ACTIVE_STATUSES:
+            merged_t = dict(tracked_map.get(iid) or {})
+            merged_t.update(it)
+            tracked_map[iid] = merged_t
 
-    # Protect in-flight jobs that fell outside jobs_list(limit=20) window!
-    if list_count >= JOBS_LIST_LIMIT:
-        missing_active = [
-            it
-            for it in prev_items
-            if it.get("status") in model.ACTIVE_STATUSES
-            and it.get("id")
-            and it["id"] not in seen_ids
-            and it.get("redacted") is not True
-        ]
-        for it in missing_active[:4]:
-            iid = str(it["id"])
-            probe = _status_tool_for_item(it)
-            probed_doc = None
-            if probe is not None:
-                t_name, t_args = probe
-                try:
-                    probed_doc = client.call_tool(t_name, t_args)
-                except PermanentAuthError as exc:
-                    if exc.is_token_invalid:
-                        raise
-                    probed_doc = None
-            if isinstance(probed_doc, dict):
-                extra_rows = _extract_rows_from_doc(probed_doc, default_service=str(it.get("service") or ""), progress_unit="fraction")
-                if extra_rows:
-                    rows.extend(extra_rows)
-                    seen_ids.update(r.get("id") for r in extra_rows if r.get("id"))
-                    continue
-            # Keep unconfirmed active job rather than silently evicting it during high queue volume
+    preserve_active_ids: set[str] = set()
+    drop_tracked_ids: set[str] = set()
+    probed_timestamps: dict[str, float] = {}
+
+    # M1: Retain ALL unconfirmed active IDs outside the jobs_list window (never silently drop 5th+!)
+    # and probe up to MAX_PROBES_PER_POLL per round in round-robin (least-recently-probed first) order.
+    missing_active = [
+        it
+        for iid, it in tracked_map.items()
+        if it.get("status") in model.ACTIVE_STATUSES
+        and iid not in seen_ids
+        and it.get("redacted") is not True
+    ]
+    missing_active.sort(key=lambda x: (float(x.get("last_probed_at") or 0.0), str(x.get("id") or "")))
+
+    now_ts = time.time()
+    for it in missing_active[:MAX_PROBES_PER_POLL]:
+        iid = str(it["id"])
+        probed_timestamps[iid] = now_ts
+        probe = _status_tool_for_item(it)
+        probed_doc = None
+        if probe is not None:
+            t_name, t_args = probe
+            try:
+                probed_doc = client.call_tool(t_name, t_args)
+            except PermanentAuthError as exc:
+                if exc.is_token_invalid:
+                    raise
+                probed_doc = None
+        if isinstance(probed_doc, dict):
+            extra_rows = _extract_rows_from_doc(probed_doc, default_service=str(it.get("service") or ""), progress_unit="fraction")
+            if extra_rows:
+                rows.extend(extra_rows)
+                seen_ids.update(r.get("id") for r in extra_rows if r.get("id"))
+                continue
+        if list_count >= JOBS_LIST_LIMIT or str(it.get("service") or "") in ("storyboard", "director"):
+            preserve_active_ids.add(iid)
+        else:
+            drop_tracked_ids.add(iid)
+
+    # Unprobed overflow active jobs (5th, 6th, ...) MUST remain preserved for subsequent round-robin polls!
+    for it in missing_active[MAX_PROBES_PER_POLL:]:
+        iid = str(it["id"])
+        if list_count >= JOBS_LIST_LIMIT or str(it.get("service") or "") in ("storyboard", "director"):
+            preserve_active_ids.add(iid)
+        else:
             preserve_active_ids.add(iid)
 
     sb_allowed = allow_storyboard
     if sb_allowed:
         sb_ids: set[str] = set(tracked_storyboards or ())
-        for it in prev_items:
-            if it.get("service") == "storyboard" and it.get("status") in model.ACTIVE_STATUSES:
-                sb_ids.add(it["id"])
+        for it in list(prev_items) + list(tracked_map.values()):
+            if it.get("service") == "storyboard" and it.get("status") in model.ACTIVE_STATUSES and it.get("id"):
+                sb_ids.add(str(it["id"]))
         for r in rows:
-            if r.get("id", "").startswith("sb-") and r.get("status") in model.ACTIVE_STATUSES:
-                sb_ids.add(r["id"])
+            rid = str(r.get("id") or "")
+            if (rid.startswith(("sb-", "run-", "storyboard-")) or r.get("service") == "storyboard") and r.get("status") in model.ACTIVE_STATUSES:
+                sb_ids.add(rid)
 
         for run_id in sorted(sb_ids)[:4]:
+            if run_id in probed_timestamps:
+                continue
             try:
                 sb_doc = client.call_tool("storyboard_status", {"run_id": run_id})
             except PermanentAuthError as exc:
@@ -631,6 +722,8 @@ def poll_once(
         scope=scope,
         replace_scope_list=True,
         preserve_active_ids=preserve_active_ids,
+        drop_tracked_ids=drop_tracked_ids,
+        probed_timestamps=probed_timestamps,
         gateway_ok=True,
         health=model.HEALTH_READY,
     )
@@ -643,11 +736,19 @@ def run_syncd(
     token: str,
     cache_dir: Path | None = None,
     idle_exit_s: float = DEFAULT_IDLE_EXIT_S,
+    max_lease_s: float | None = None,
     once: bool = False,
     activate: bool = True,
     parent_pid: int | None = None,
 ) -> int:
-    """Acquire THIS scope's own flock (zero cross-scope lock contention!) and poll cleanly."""
+    """Acquire THIS scope's own flock (zero cross-scope lock contention!) and poll cleanly.
+
+    - ``activate=True`` (foreground SessionStart / PreToolUse / manual wake): claims ``active-scope``.
+    - ``activate=False`` (background self-wake): ONLY activates if no ``active-scope`` exists yet;
+      if another account is currently active, exits cleanly without hijacking ``active-scope``.
+    - Enforces bounded lease / ``idle_exit_s`` in BOTH idle and continuous-offline branches so
+      daemons without a verifiable host ``parent_pid`` NEVER linger indefinitely.
+    """
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
     scope = model.compute_scope_id(url, token)
     if not scope:
@@ -655,6 +756,13 @@ def run_syncd(
     sdir = model.scope_dir(cdir, scope, create=True)
     if activate:
         model.set_active_scope_id(scope, cache_dir=cdir)
+    else:
+        with model.publish_lock(cdir):
+            cur_active = model.load_active_scope_id(cdir)
+            if not cur_active:
+                model.set_active_scope_id(scope, cache_dir=cdir)
+            elif cur_active != scope:
+                return 0
 
     lock_fd = model.open_lock_fd(sdir / "syncd.lock")
     try:
@@ -669,23 +777,33 @@ def run_syncd(
     def _on_stop(_signum: int, _frame: Any) -> None:
         stop_flag["stop"] = True
 
-    signal.signal(signal.SIGTERM, _on_stop)
-    signal.signal(signal.SIGINT, _on_stop)
+    try:
+        signal.signal(signal.SIGTERM, _on_stop)
+        signal.signal(signal.SIGINT, _on_stop)
+    except ValueError:
+        pass
 
     client = StreamableMcpClient(url, token)
     backoff = ACTIVE_POLL_S
-    last_active = time.monotonic()
-    last_parent_check = time.monotonic()
+    start_mono = time.monotonic()
+    last_active = start_mono
+    last_parent_check = start_mono
     consec_failures = 0
     allow_storyboard = True
     watch_ppid = int(parent_pid) if isinstance(parent_pid, int) and parent_pid > 1 else None
+    eff_lease_s: float | None = (
+        float(max_lease_s)
+        if (max_lease_s is not None and float(max_lease_s) > 0)
+        else (min(float(idle_exit_s), DEFAULT_MAX_LEASE_S) if watch_ppid is None else None)
+    )
 
     try:
         while not stop_flag["stop"]:
+            now_loop = time.monotonic()
             if watch_ppid is not None and not once:
                 if not _is_pid_alive(watch_ppid):
                     break
-                last_parent_check = time.monotonic()
+                last_parent_check = now_loop
 
             # If user explicitly switched to another scope, gracefully retire this background syncer
             active_sc = model.load_active_scope_id(cdir)
@@ -713,32 +831,49 @@ def run_syncd(
                     publish_health_state(cache_dir=cdir, scope=scope, health=model.HEALTH_OFFLINE, source="poll")
                 return 0 if ok else 1
 
+            now_after = time.monotonic()
             if ok and snap is not None:
                 consec_failures = 0
                 backoff = ACTIVE_POLL_S
                 counts = snap.get("counts") or {}
                 active = int(counts.get("running", 0)) + int(counts.get("queued", 0))
                 if active > 0:
-                    last_active = time.monotonic()
+                    last_active = now_after
                     sleep_s = ACTIVE_POLL_S
                 else:
                     # Re-check wake.seq before idle exit so a PreToolUse wake during poll_once is NEVER lost!
                     if _read_wake_seq(sdir) != wake_before:
-                        last_active = time.monotonic()
+                        last_active = now_after
                         continue
-                    if time.monotonic() - last_active >= idle_exit_s:
+                    if (now_after - last_active) >= idle_exit_s:
+                        break
+                    if eff_lease_s is not None and (now_after - start_mono) >= eff_lease_s:
                         break
                     sleep_s = IDLE_POLL_S
             else:
                 consec_failures += 1
                 if consec_failures >= 2:
                     publish_health_state(cache_dir=cdir, scope=scope, health=model.HEALTH_OFFLINE, source="poll")
+                # M3: Also enforce idle_exit_s and bounded lease in continuous-offline branch!
+                if (now_after - last_active) >= idle_exit_s:
+                    break
+                if eff_lease_s is not None and (now_after - start_mono) >= eff_lease_s:
+                    break
                 sleep_s = backoff
                 backoff = min(MAX_BACKOFF_S, backoff * 2.0)
+
+            # Cap sleep so we do not overshoot remaining idle/lease budget by much
+            remaining_budget = idle_exit_s - (time.monotonic() - last_active)
+            if eff_lease_s is not None:
+                remaining_budget = min(remaining_budget, eff_lease_s - (time.monotonic() - start_mono))
+            if remaining_budget <= 0:
+                break
+            sleep_s = min(sleep_s, max(0.05, remaining_budget))
 
             deadline = time.monotonic() + sleep_s
             while time.monotonic() < deadline and not stop_flag["stop"]:
                 if _read_wake_seq(sdir) != wake_before:
+                    last_active = time.monotonic()
                     break
                 cur_active = model.load_active_scope_id(cdir)
                 if cur_active and cur_active != scope:
@@ -761,7 +896,7 @@ def run_syncd(
 
 
 def main_from_stdin() -> int:
-    """Entry point reading JSON config `{url, token, idle_exit_s?, once?, activate?, parent_pid?}` from stdin."""
+    """Entry point reading JSON config `{url, token, idle_exit_s?, max_lease_s?, once?, activate?, parent_pid?}` from stdin."""
     raw = sys.stdin.read(65536)
     try:
         cfg = json.loads(raw) if raw.strip() else {}
@@ -777,6 +912,8 @@ def main_from_stdin() -> int:
         if "TOKEN" in k.upper() or "SECRET" in k.upper() or "PLUGIN_OPTION_" in k.upper():
             os.environ.pop(k, None)
     idle_exit_s = float(cfg.get("idle_exit_s") or DEFAULT_IDLE_EXIT_S)
+    raw_lease = cfg.get("max_lease_s")
+    max_lease_s = float(raw_lease) if isinstance(raw_lease, (int, float)) and not isinstance(raw_lease, bool) and float(raw_lease) > 0 else None
     cache_dir = Path(cfg["cache_dir"]) if cfg.get("cache_dir") else None
     raw_ppid = cfg.get("parent_pid")
     parent_pid = int(raw_ppid) if isinstance(raw_ppid, int) and not isinstance(raw_ppid, bool) and raw_ppid > 1 else None
@@ -785,6 +922,7 @@ def main_from_stdin() -> int:
         token=token,
         cache_dir=cache_dir,
         idle_exit_s=idle_exit_s,
+        max_lease_s=max_lease_s,
         once=bool(cfg.get("once", False)),
         activate=bool(cfg.get("activate", True)),
         parent_pid=parent_pid,

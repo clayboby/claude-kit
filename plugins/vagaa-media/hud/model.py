@@ -33,6 +33,12 @@ HEALTH_AUTH_FAILED = "auth_failed"
 HEALTH_FORBIDDEN = "forbidden"
 HEALTH_OFFLINE = "offline"
 HEALTH_WAITING = "waiting"
+HEALTH_ERROR_STATES = frozenset({
+    HEALTH_NO_CREDENTIALS,
+    HEALTH_AUTH_FAILED,
+    HEALTH_FORBIDDEN,
+    HEALTH_OFFLINE,
+})
 VALID_HEALTH_STATES = frozenset({
     HEALTH_READY,
     HEALTH_NO_CREDENTIALS,
@@ -41,6 +47,71 @@ VALID_HEALTH_STATES = frozenset({
     HEALTH_OFFLINE,
     HEALTH_WAITING,
 })
+
+# Shared canonical hook tool sets (single source of truth for sync-media-skills.sh and tests)
+ASSET_NOTIFY_HOOK_TOOLS: tuple[str, ...] = (
+    "video_fetch",
+    "image_fetch",
+    "music_fetch",
+    "storyboard_fetch",
+    "director_fetch",
+    "workflow_fetch",
+    "tts",
+)
+HUD_PRE_HOOK_TOOLS: tuple[str, ...] = (
+    "video_submit",
+    "image_submit",
+    "image_edit",
+    "image_upscale",
+    "video_upscale",
+    "video_interpolate",
+    "character_swap",
+    "motion_animate",
+    "music_submit",
+    "storyboard_run",
+    "director_run",
+    "workflow_submit",
+    "asset_upload",
+    "asset_again",
+    "job_wait",
+    "jobs_list",
+    "image_status",
+    "video_status",
+    "storyboard_status",
+    "director_status",
+    "workflow_status",
+)
+HUD_POST_HOOK_TOOLS: tuple[str, ...] = (
+    "video_submit",
+    "image_submit",
+    "image_edit",
+    "image_upscale",
+    "video_upscale",
+    "video_interpolate",
+    "character_swap",
+    "motion_animate",
+    "music_submit",
+    "storyboard_run",
+    "director_run",
+    "workflow_submit",
+    "asset_upload",
+    "asset_again",
+    "job_wait",
+    "jobs_list",
+    "job_cancel",
+    "image_status",
+    "video_status",
+    "storyboard_status",
+    "director_status",
+    "workflow_status",
+    "video_fetch",
+    "image_fetch",
+    "music_fetch",
+    "storyboard_fetch",
+    "director_fetch",
+    "workflow_fetch",
+    "tts",
+)
 MODE_ALIASES = {
     "off": "off",
     "hide": "off",
@@ -387,6 +458,26 @@ def redacted_row(jid: str, service: str, status: str, updated_ts: float) -> dict
     }
 
 
+def _infer_service_from_id(jid: str) -> str:
+    if jid.startswith(("run-", "storyboard-", "sb-")):
+        return "storyboard"
+    if jid.startswith(("director-", "dir-")):
+        return "director"
+    if jid.startswith(("workflow-", "wf-", "chain-")):
+        return "workflow"
+    if jid.startswith(("image-", "img-")):
+        return "image"
+    if jid.startswith(("video-", "vid-")):
+        return "video"
+    if jid.startswith(("music-", "mus-")):
+        return "music"
+    if jid.startswith("shot-"):
+        return "shot"
+    if jid.startswith("tts-"):
+        return "tts"
+    return "media"
+
+
 def project_job_row(raw: dict[str, Any], *, progress_unit: str = "fraction") -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -395,7 +486,7 @@ def project_job_row(raw: dict[str, Any], *, progress_unit: str = "fraction") -> 
         return None
 
     redacted = raw.get("redacted") is True
-    service = sanitize_text(raw.get("service") or ("storyboard" if jid.startswith("sb-") else "media"), 16).lower() or "media"
+    service = sanitize_text(raw.get("service") or _infer_service_from_id(jid), 16).lower() or "media"
     status = normalize_status(raw.get("status") or raw.get("state"))
     is_private = normalize_private(raw.get("private")) or redacted
 
@@ -405,6 +496,14 @@ def project_job_row(raw: dict[str, Any], *, progress_unit: str = "fraction") -> 
             updated_ts = 0.0
     except (TypeError, ValueError):
         updated_ts = 0.0
+
+    observed_ts = 0.0
+    try:
+        raw_obs = raw.get("observed_at")
+        if isinstance(raw_obs, (int, float)) and not isinstance(raw_obs, bool) and math.isfinite(float(raw_obs)) and float(raw_obs) > 0:
+            observed_ts = float(raw_obs)
+    except (TypeError, ValueError):
+        observed_ts = 0.0
 
     if redacted:
         return redacted_row(jid, service, status, updated_ts)
@@ -471,6 +570,8 @@ def project_job_row(raw: dict[str, Any], *, progress_unit: str = "fraction") -> 
         "updated_at": updated_ts,
         "shots": shots,
     }
+    if observed_ts > 0.0:
+        item["observed_at"] = round(observed_ts, 3)
     if (
         isinstance(shots_done, int)
         and not isinstance(shots_done, bool)
@@ -481,6 +582,53 @@ def project_job_row(raw: dict[str, Any], *, progress_unit: str = "fraction") -> 
         item["shots_done"] = shots_done
         item["shots_total"] = shots_total
     return item
+
+
+MAX_TRACKED_ACTIVE = 256
+
+
+def load_tracked_active(sdir: Path) -> dict[str, dict[str, Any]]:
+    """Load per-scope unconfirmed active job tracking set (decoupled from MAX_ITEMS display cap)."""
+    raw = read_regular_file(sdir / "tracked-active.json", max_bytes=256 * 1024)
+    if not raw:
+        return {}
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in doc.items():
+        sk = sanitize_id(k)
+        if not sk or not isinstance(v, dict):
+            continue
+        item = dict(v)
+        item["id"] = sk
+        if item.get("status") not in ACTIVE_STATUSES:
+            continue
+        out[sk] = item
+    return out
+
+
+def save_tracked_active(sdir: Path, tracked: dict[str, dict[str, Any]]) -> None:
+    """Persist per-scope unconfirmed active job tracking set (0600, atomic)."""
+    clean: dict[str, dict[str, Any]] = {}
+    items = [
+        (sanitize_id(k), v)
+        for k, v in tracked.items()
+        if isinstance(v, dict) and sanitize_id(k) and v.get("status") in ACTIVE_STATUSES
+    ]
+    if len(items) > MAX_TRACKED_ACTIVE:
+        items.sort(key=lambda kv: float(kv[1].get("updated_at") or kv[1].get("observed_at") or 0.0), reverse=True)
+        items = items[:MAX_TRACKED_ACTIVE]
+    for sk, v in items:
+        clean[sk] = v
+    atomic_write_text(
+        sdir / "tracked-active.json",
+        json.dumps(clean, ensure_ascii=False, separators=(",", ":")) + "\n",
+        mode=0o600,
+    )
 
 
 def load_redacted_floor(sdir: Path) -> dict[str, float]:
@@ -575,6 +723,7 @@ def build_snapshot(
     generation: int = 1,
     seq: int = 1,
     now: float | None = None,
+    last_sync_at: float | None = None,
     stale_after_s: float = STALE_AFTER_S,
     expire_after_s: float = EXPIRE_AFTER_S,
     gateway_ok: bool = True,
@@ -602,7 +751,10 @@ def build_snapshot(
             continue
         prev = by_id.get(rid)
         if prev is None:
-            by_id[rid] = r
+            item_copy = dict(r)
+            if (item_copy.get("status") in DONE_STATUSES or item_copy.get("status") in FAILED_STATUSES) and not item_copy.get("observed_at"):
+                item_copy["observed_at"] = round(float(item_copy.get("updated_at") or 0.0) or ts, 3)
+            by_id[rid] = item_copy
         else:
             if r.get("redacted") is True:
                 by_id[rid] = redacted_row(
@@ -614,7 +766,7 @@ def build_snapshot(
                 continue
             if prev.get("redacted") is True:
                 if float(r.get("updated_at") or 0.0) > float(prev.get("updated_at") or 0.0):
-                    by_id[rid] = r
+                    by_id[rid] = dict(r)
                 continue
             prev_term = prev["status"] in DONE_STATUSES or prev["status"] in FAILED_STATUSES
             cur_term = r["status"] in DONE_STATUSES or r["status"] in FAILED_STATUSES
@@ -625,6 +777,10 @@ def build_snapshot(
                 merged.update({k: v for k, v in r.items() if v not in ("", None, []) or k in ("status", "private", "redacted")})
                 if r.get("shots"):
                     merged["shots"] = r["shots"]
+                if cur_term and not prev_term:
+                    merged["observed_at"] = round(float(r.get("updated_at") or 0.0) or ts, 3)
+                elif cur_term and not merged.get("observed_at"):
+                    merged["observed_at"] = round(float(prev.get("observed_at") or merged.get("updated_at") or 0.0) or ts, 3)
                 by_id[rid] = merged
 
     counts = {"running": 0, "queued": 0, "completed": 0, "failed": 0}
@@ -651,7 +807,7 @@ def build_snapshot(
             bucket = 3
         else:
             bucket = 4
-        return (bucket, -float(r.get("updated_at") or 0.0))
+        return (bucket, -float(r.get("updated_at") or r.get("observed_at") or 0.0))
 
     ordered = sorted(by_id.values(), key=sort_key)
     omitted = max(0, len(ordered) - MAX_ITEMS)
@@ -663,6 +819,28 @@ def build_snapshot(
         if proj_r is not None and (ts - float(proj_r.get("updated_at") or 0.0)) <= UPLOAD_RECEIPT_TTL_S:
             clean_receipt = proj_r
 
+    if last_sync_at is not None and isinstance(last_sync_at, (int, float)) and math.isfinite(float(last_sync_at)) and float(last_sync_at) > 0:
+        sync_ts = float(last_sync_at)
+    else:
+        sync_ts = ts
+
+    # Persist exact event timestamp and absolute expiration deadlines so mode-switch rerenders NEVER extend lifetimes!
+    event_ts = ts
+    if health_val not in HEALTH_ERROR_STATES and counts["running"] == 0 and counts["queued"] == 0:
+        cand_ts = 0.0
+        if clean_receipt is not None:
+            cand_ts = max(cand_ts, float(clean_receipt.get("updated_at") or 0.0))
+        if ordered:
+            top = ordered[0]
+            if top.get("status") in (DONE_STATUSES | FAILED_STATUSES):
+                cand_ts = max(cand_ts, float(top.get("updated_at") or top.get("observed_at") or 0.0))
+        if cand_ts > 0.0:
+            event_ts = cand_ts
+
+    active_stale_at = round(sync_ts + stale_after_s, 3)
+    active_expire_at = round(sync_ts + expire_after_s, 3)
+    sticky_expire_at = round(event_ts + COMPLETED_STICKY_S, 3)
+
     snap_doc: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "scope": validate_scope_id(scope),
@@ -672,8 +850,13 @@ def build_snapshot(
         "gateway_ok": bool(gateway_ok),
         "health": health_val,
         "updated_at": round(ts, 3),
-        "stale_at": round(ts + stale_after_s, 3),
-        "expires_at": round(ts + expire_after_s, 3),
+        "last_sync_at": round(sync_ts, 3),
+        "event_at": round(event_ts, 3),
+        "stale_at": active_stale_at,
+        "expires_at": active_expire_at,
+        "active_stale_at": active_stale_at,
+        "active_expire_at": active_expire_at,
+        "sticky_expire_at": sticky_expire_at,
         "counts": counts,
         "omitted": omitted,
         "items": ordered[:MAX_ITEMS],
@@ -683,9 +866,18 @@ def build_snapshot(
     return snap_doc
 
 
-def load_mode(cache_dir: Path | None = None) -> dict[str, Any]:
+def _mode_file_path(cache_dir: Path | None, *, scope: str | None = None, create: bool = False) -> Path:
     cdir = cache_dir or default_cache_dir()
-    raw = read_regular_file(cdir / "hud-mode.env", max_bytes=1024)
+    if scope is not None:
+        sc = validate_scope_id(scope)
+        if not sc:
+            raise ValueError(f"Invalid scope id for mode config: {scope!r}")
+        return scope_dir(cdir, sc, create=create) / "hud-mode.env"
+    return cdir / "hud-mode.env"
+
+
+def load_mode(cache_dir: Path | None = None, *, scope: str | None = None) -> dict[str, Any]:
+    raw = read_regular_file(_mode_file_path(cache_dir, scope=scope, create=False), max_bytes=1024)
     mode = DEFAULT_MODE
     auto_reveal = DEFAULT_AUTO_REVEAL
     theme = "dark"
@@ -712,9 +904,9 @@ def save_mode(
     auto_reveal: bool | None = None,
     theme: str | None = None,
     cache_dir: Path | None = None,
+    scope: str | None = None,
 ) -> dict[str, Any]:
-    cdir = cache_dir or default_cache_dir()
-    cur = load_mode(cdir)
+    cur = load_mode(cache_dir, scope=scope)
     if mode is not None:
         m = MODE_ALIASES.get(mode.strip().lower())
         if m is None:
@@ -733,7 +925,7 @@ def save_mode(
         f"HUD_AUTO_REVEAL={'1' if cur['auto_reveal'] else '0'}\n"
         f"HUD_THEME={cur['theme']}\n"
     )
-    atomic_write_text(cdir / "hud-mode.env", content, mode=0o600)
+    atomic_write_text(_mode_file_path(cache_dir, scope=scope, create=True), content, mode=0o600)
     return cur
 
 

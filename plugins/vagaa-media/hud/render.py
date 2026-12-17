@@ -249,18 +249,31 @@ def render_statusline(
     health = _snapshot_health(snapshot)
     ref_ts = float(snapshot.get("updated_at") or time.time()) if now is None else float(now)
 
-    # Explicit non-ready health state when no active jobs
+    # M5: Health errors (no_credentials / auth_failed / forbidden / offline) take strict priority
+    # over any lingering stale running/queued rows — clearly mark old snapshot & hide stale ETA!
+    if health in model.HEALTH_ERROR_STATES:
+        htxt, hcol = _health_label(health)
+        if running > 0 or queued > 0:
+            htxt = f"{htxt} · 旧快照({running + queued})"
+        return c(hcol, truncate_display(htxt, max_cols))
+
+    # Explicit non-ready health state (e.g. waiting) when no active jobs
     if running == 0 and queued == 0 and failed == 0 and health != model.HEALTH_READY:
         return render_idle_statusline(snapshot, health=health, max_cols=max_cols, color=color)
 
     # Idle / Sticky completion / Short-lived upload receipt
     if running == 0 and queued == 0 and failed == 0:
         receipt = _fresh_receipt(snapshot, now=ref_ts)
-        primary_done_ts = float(primary.get("updated_at") or 0.0) if (primary and primary.get("status") in model.DONE_STATUSES) else 0.0
+        primary_done_ts = (
+            float(primary.get("updated_at") or primary.get("observed_at") or 0.0)
+            if (primary and primary.get("status") in model.DONE_STATUSES)
+            else 0.0
+        )
         primary_done_fresh = bool(
             primary
             and primary.get("status") in model.DONE_STATUSES
-            and (primary_done_ts <= 0.0 or (ref_ts - primary_done_ts) <= model.COMPLETED_STICKY_S)
+            and primary_done_ts > 0.0
+            and (ref_ts - primary_done_ts) <= model.COMPLETED_STICKY_S
         )
         # Prefer upload receipt if newer than latest completed job (or no completed job)
         if receipt is not None and (not primary_done_fresh or float(receipt.get("updated_at") or 0.0) >= primary_done_ts):
@@ -407,10 +420,12 @@ def render_terminal_drawer(snapshot: dict[str, Any] | None, *, mode_cfg: dict[st
         return "\n".join(lines)
 
     health = _snapshot_health(snapshot)
+    health_err = health in model.HEALTH_ERROR_STATES
     if health != model.HEALTH_READY:
         htxt, hcol = _health_label(health)
-        lines.append(c(hcol, f"  状态：{htxt}"))
-    receipt = _fresh_receipt(snapshot)
+        extra_note = "（以下为旧快照）" if health_err and (snapshot.get("items") or []) else ""
+        lines.append(c(hcol, f"  状态：{htxt}{extra_note}"))
+    receipt = _fresh_receipt(snapshot, now=time.time())
     if receipt is not None:
         r_dim = f" {receipt['width']}×{receipt['height']}" if (receipt.get("width") and receipt.get("height")) else ""
         r_priv = " 🔒" if receipt.get("private") else ""
@@ -458,7 +473,7 @@ def render_terminal_drawer(snapshot: dict[str, Any] | None, *, mode_cfg: dict[st
         else:
             metric = "  —"
 
-        eta = format_eta(it.get("eta_s")) if st in model.ACTIVE_STATUSES else "  —  "
+        eta = ("旧快照" if health_err else format_eta(it.get("eta_s"))) if st in model.ACTIVE_STATUSES else "  —  "
         priv = " 🔒" if it.get("private") else ""
         preset = f" {it['preset']}" if it.get("preset") else ""
         node = f" [{it['node']}]" if it.get("node") else ""
@@ -571,7 +586,8 @@ def render_modui_bundle(
                     }
                 )
         # ToolProgress (terminal-only per Sema 1.0.174 MOD_UI_SURFACE_TABLE!)
-        if primary is not None and primary.get("status") in model.ACTIVE_STATUSES:
+        # Suppress stale active progress/ETA when gateway health is in an error state
+        if primary is not None and primary.get("status") in model.ACTIVE_STATUSES and _snapshot_health(snapshot) not in model.HEALTH_ERROR_STATES:
             pct = f"{primary['progress']}%" if primary.get("progress") is not None else "处理中"
             tp_text = cap_utf16(f"{primary.get('short_id', 'JOB')} · {pct} · {format_eta(primary.get('eta_s'))}", MOD_UI_TOOL_PROGRESS_MAX_UTF16)
             out.append(
@@ -648,9 +664,13 @@ def render_modui_bundle(
     return out
 
 
-def _classify_statusline_state(snapshot: dict[str, Any] | None) -> str:
+def _classify_statusline_state(snapshot: dict[str, Any] | None, *, now: float | None = None) -> str:
     if not isinstance(snapshot, dict):
         return "idle"
+    health = _snapshot_health(snapshot)
+    # M5: Health errors ALWAYS override lingering stale running/queued rows
+    if health in model.HEALTH_ERROR_STATES:
+        return "error"
     counts = snapshot.get("counts") or {}
     in_flight = int(counts.get("running", 0)) + int(counts.get("queued", 0))
     failed = int(counts.get("failed", 0))
@@ -659,12 +679,50 @@ def _classify_statusline_state(snapshot: dict[str, Any] | None) -> str:
         return "active"
     if failed > 0:
         return "failed"
-    health = _snapshot_health(snapshot)
     if health != model.HEALTH_READY:
         return "error"
-    if _fresh_receipt(snapshot) is not None or completed > 0:
+    ref_ts = float(now) if now is not None else float(snapshot.get("updated_at") or time.time())
+    if _fresh_receipt(snapshot, now=ref_ts) is not None:
         return "done"
+    if completed > 0:
+        primary = _pick_primary(snapshot)
+        primary_done_ts = (
+            float(primary.get("updated_at") or primary.get("observed_at") or 0.0)
+            if (primary and primary.get("status") in model.DONE_STATUSES)
+            else 0.0
+        )
+        if primary_done_ts > 0.0 and (ref_ts - primary_done_ts) <= model.COMPLETED_STICKY_S:
+            return "done"
     return "idle"
+
+
+def _format_statusline_meta(snapshot: dict[str, Any] | None, state_tag: str) -> str:
+    """Serialize persisted absolute timestamps for POSIX hot-path reader (zero mtime extension)."""
+    if not isinstance(snapshot, dict):
+        return (
+            f"STATE={state_tag}\n"
+            "UPDATED_AT=0\n"
+            "LAST_SYNC_AT=0\n"
+            "EVENT_AT=0\n"
+            "ACTIVE_STALE_AT=0\n"
+            "ACTIVE_EXPIRE_AT=0\n"
+            "STICKY_EXPIRE_AT=0\n"
+        )
+    upd = int(snapshot.get("updated_at") or 0)
+    last_sync = int(snapshot.get("last_sync_at") or upd)
+    evt = int(snapshot.get("event_at") or upd)
+    stale_at = int(snapshot.get("active_stale_at") or snapshot.get("stale_at") or (last_sync + int(model.STALE_AFTER_S) if last_sync else 0))
+    exp_at = int(snapshot.get("active_expire_at") or snapshot.get("expires_at") or (last_sync + int(model.EXPIRE_AFTER_S) if last_sync else 0))
+    sticky_exp = int(snapshot.get("sticky_expire_at") or (evt + int(model.COMPLETED_STICKY_S) if evt else 0))
+    return (
+        f"STATE={state_tag}\n"
+        f"UPDATED_AT={upd}\n"
+        f"LAST_SYNC_AT={last_sync}\n"
+        f"EVENT_AT={evt}\n"
+        f"ACTIVE_STALE_AT={stale_at}\n"
+        f"ACTIVE_EXPIRE_AT={exp_at}\n"
+        f"STICKY_EXPIRE_AT={sticky_exp}\n"
+    )
 
 
 def write_idle_bootstrap_artifacts(
@@ -697,8 +755,10 @@ def write_rendered_artifacts(
     cache_dir: Path | None = None,
     scope: str | None = None,
     mode_cfg: dict[str, Any] | None = None,
+    rerender: bool = False,
+    now: float | None = None,
 ) -> dict[str, Any]:
-    """Atomically write hud-snapshot.json, pre-rendered ANSI statusLines, and MOD_UI trees inside scopes/<scope>/."""
+    """Atomically write hud-snapshot.json, pre-rendered ANSI statusLines, and persisted absolute TTL metadata."""
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
     mcfg = mode_cfg if mode_cfg is not None else model.load_mode(cdir)
     auto_reveal = bool(mcfg.get("auto_reveal", model.DEFAULT_AUTO_REVEAL))
@@ -709,28 +769,34 @@ def write_rendered_artifacts(
         return {"mini": "", "ribbon": "", "stale": "", "idle": boot["idle"], "modui_bundle": {"schema_version": model.SCHEMA_VERSION, "terminal": [], "desktop": []}}
     sdir = model.scope_dir(cdir, sc, create=True)
 
-    if snapshot is not None:
+    if snapshot is not None and not rerender:
         model.atomic_write_text(
             sdir / "hud-snapshot.json",
             json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")) + "\n",
             mode=0o600,
         )
 
-    mini_ansi = render_statusline(snapshot, mode="mini", auto_reveal=auto_reveal, max_cols=72, stale=False, color=True)
-    ribbon_ansi = render_statusline(snapshot, mode="ribbon", auto_reveal=auto_reveal, max_cols=72, stale=False, color=True)
-    stale_ansi = render_statusline(snapshot, mode="mini", auto_reveal=auto_reveal, max_cols=72, stale=True, color=True)
+    eval_now = (
+        float(now)
+        if now is not None
+        else (time.time() if rerender else float((snapshot or {}).get("updated_at") or time.time()))
+    )
+    mini_ansi = render_statusline(snapshot, mode="mini", auto_reveal=auto_reveal, max_cols=72, stale=False, color=True, now=eval_now)
+    ribbon_ansi = render_statusline(snapshot, mode="ribbon", auto_reveal=auto_reveal, max_cols=72, stale=False, color=True, now=eval_now)
+    stale_ansi = render_statusline(snapshot, mode="mini", auto_reveal=auto_reveal, max_cols=72, stale=True, color=True, now=eval_now)
     health = _snapshot_health(snapshot)
     if mode == "off" or (auto_reveal and health in (model.HEALTH_READY, model.HEALTH_WAITING)):
         idle_ansi = ""
     else:
         idle_ansi = render_idle_statusline(snapshot, health=health, max_cols=72, color=True)
-    state_tag = _classify_statusline_state(snapshot)
+    state_tag = _classify_statusline_state(snapshot, now=eval_now)
 
     model.atomic_write_text(sdir / "statusline-mini.ansi", (mini_ansi + "\n") if mini_ansi else "", mode=0o600)
     model.atomic_write_text(sdir / "statusline-ribbon.ansi", (ribbon_ansi + "\n") if ribbon_ansi else "", mode=0o600)
     model.atomic_write_text(sdir / "statusline-stale.ansi", (stale_ansi + "\n") if stale_ansi else "", mode=0o600)
     model.atomic_write_text(sdir / "statusline-idle.ansi", (idle_ansi + "\n") if idle_ansi else "", mode=0o600)
     model.atomic_write_text(sdir / "statusline-state", state_tag + "\n", mode=0o600)
+    model.atomic_write_text(sdir / "statusline-meta.env", _format_statusline_meta(snapshot, state_tag), mode=0o600)
 
     active_sc = model.load_active_scope_id(cdir)
     if not active_sc or active_sc == sc:

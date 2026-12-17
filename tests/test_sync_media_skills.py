@@ -545,16 +545,52 @@ class SyncMediaSkillsTests(unittest.TestCase):
             self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
             self.assertIn("exactly once", res.stderr.lower())
 
-        # M7: Adding a 3rd PostToolUse group or an invalid 2nd group in hooks.json must fail exit 2
+        # M7 + M9: Adding a 3rd PostToolUse group, dropping to 1 group, duplicating commands,
+        # or drifting PostToolUse[1] tool set must all fail exit 2!
         with tempfile.TemporaryDirectory() as tmp:
             kit_repo, media_repo, tmpdir = _build_workspace(Path(tmp))
             hp = kit_repo / "plugins/vagaa-media/hooks/hooks.json"
-            hdoc = json.loads(hp.read_text(encoding="utf-8"))
+            orig_hdoc = json.loads(hp.read_text(encoding="utf-8"))
+
+            # 3 groups -> fail
+            hdoc = json.loads(json.dumps(orig_hdoc))
             hdoc["hooks"]["PostToolUse"].append({"matcher": ".+", "hooks": [{"type": "command", "command": "true"}]})
             hp.write_text(json.dumps(hdoc), encoding="utf-8")
             res = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
             self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
-            self.assertIn("1 or 2", res.stderr.lower())
+            self.assertIn("exactly 2", res.stderr.lower())
+
+            # 1 group only -> fail
+            hdoc = json.loads(json.dumps(orig_hdoc))
+            hdoc["hooks"]["PostToolUse"] = [hdoc["hooks"]["PostToolUse"][0]]
+            hp.write_text(json.dumps(hdoc), encoding="utf-8")
+            res_one = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res_one.returncode, 2, res_one.stdout + res_one.stderr)
+            self.assertIn("exactly 2", res_one.stderr.lower())
+
+            # Duplicate command in PostToolUse[0] -> fail
+            hdoc = json.loads(json.dumps(orig_hdoc))
+            hdoc["hooks"]["PostToolUse"][0]["hooks"].append(dict(hdoc["hooks"]["PostToolUse"][0]["hooks"][0]))
+            hp.write_text(json.dumps(hdoc), encoding="utf-8")
+            res_dup0 = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res_dup0.returncode, 2, res_dup0.stdout + res_dup0.stderr)
+            self.assertIn("exactly 1", res_dup0.stderr.lower())
+
+            # Duplicate command in PostToolUse[1] -> fail
+            hdoc = json.loads(json.dumps(orig_hdoc))
+            hdoc["hooks"]["PostToolUse"][1]["hooks"].append(dict(hdoc["hooks"]["PostToolUse"][1]["hooks"][0]))
+            hp.write_text(json.dumps(hdoc), encoding="utf-8")
+            res_dup1 = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res_dup1.returncode, 2, res_dup1.stdout + res_dup1.stderr)
+            self.assertIn("exactly 1", res_dup1.stderr.lower())
+
+            # Subset / drifted tool set in PostToolUse[1] -> fail
+            hdoc = json.loads(json.dumps(orig_hdoc))
+            hdoc["hooks"]["PostToolUse"][1]["matcher"] = "^mcp__(plugin_vagaa-media_media|media)__(image_edit)$"
+            hp.write_text(json.dumps(hdoc), encoding="utf-8")
+            res_drift = _run_sync(kit_repo, [str(media_repo), "--check"], tmpdir=tmpdir)
+            self.assertEqual(res_drift.returncode, 2, res_drift.stdout + res_drift.stderr)
+            self.assertIn("mismatch", res_drift.stderr.lower())
 
         # PostToolUse[1] with broad `.+` matcher or non-hud-wake command must fail exit 2
         with tempfile.TemporaryDirectory() as tmp:
@@ -571,7 +607,7 @@ class SyncMediaSkillsTests(unittest.TestCase):
             self.assertIn("posttooluse[1]", res_broad.stderr.lower())
 
             hdoc["hooks"]["PostToolUse"][1] = {
-                "matcher": "^mcp__(plugin_vagaa-media_media|media)__(image_edit)$",
+                "matcher": hdoc["hooks"]["PostToolUse"][1]["matcher"] if False else json.loads((ROOT / "plugins/vagaa-media/hooks/hooks.json").read_text())["hooks"]["PostToolUse"][1]["matcher"],
                 "hooks": [{"type": "command", "command": 'bash "${CLAUDE_PLUGIN_ROOT}/scripts/asset-notify.sh"'}],
             }
             hp.write_text(json.dumps(hdoc), encoding="utf-8")

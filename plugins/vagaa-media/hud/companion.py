@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, urlparse
 from . import model, render
 
 DEFAULT_PORT = 18791
+DEFAULT_DEMO_PORT = 18792
 
 COMPANION_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN" data-theme="dark">
@@ -273,9 +274,13 @@ const HUD_TOKEN = (function () {
   try { return sessionStorage.getItem("vagaa_hud_tok") || ""; } catch (_) { return ""; }
 })();
 const MODES = ["off", "mini", "ribbon", "drawer"];
+const HEALTH_ERRORS = ["no_credentials", "auth_failed", "forbidden", "offline"];
+const STICKY_TTL_S = 300;
 let state = { mode: "ribbon", auto_reveal: false, theme: "dark", snapshot: null, modui: { terminal: [], desktop: [] } };
 let showModui = false;
 let moduiSurface = "terminal";
+let authError = "";
+let lastReceiptVisible = false;
 
 function fmtEta(s) {
   if (s === null || s === undefined) return "待估";
@@ -332,16 +337,33 @@ function healthText(h) {
   return "";
 }
 
+function isHealthError(snap) {
+  return Boolean(snap && HEALTH_ERRORS.includes(snap.health));
+}
+
+function isFreshReceipt(snap, nowSec) {
+  if (!snap || !snap.receipt || !snap.receipt.asset_id) return false;
+  const rTs = Number(snap.receipt.updated_at || 0);
+  if (!Number.isFinite(rTs) || rTs <= 0) return false;
+  return (nowSec - rTs) <= STICKY_TTL_S;
+}
+
 function updateClockLabels() {
-  const snap = state.snapshot;
   const connEl = document.getElementById("conn");
   const updEl = document.getElementById("updatedAt");
+  if (authError) {
+    connEl.textContent = authError;
+    return;
+  }
+  const snap = state.snapshot;
   if (!snap) {
     connEl.textContent = "○ media 就绪 · 等待本机任务快照";
     updEl.textContent = "未同步";
     return;
   }
-  const ageS = snap.updated_at ? Math.max(0, Math.round(Date.now() / 1000 - snap.updated_at)) : null;
+  const nowSec = Date.now() / 1000;
+  const syncTs = Number(snap.last_sync_at || snap.updated_at || 0);
+  const ageS = syncTs > 0 ? Math.max(0, Math.round(nowSec - syncTs)) : null;
   const hLabel = healthText(snap.health);
   if (hLabel) {
     connEl.textContent = hLabel + (ageS !== null ? (" · " + ageS + "s 前") : "");
@@ -355,6 +377,9 @@ function updateClockLabels() {
     connEl.textContent = "来源: " + (snap.source || "local") + " · 实时";
   }
   updEl.textContent = ageS !== null ? (ageS + "s 前同步") : "未同步";
+  if (lastReceiptVisible && !isFreshReceipt(snap, nowSec)) {
+    renderAll();
+  }
 }
 
 function renderAll() {
@@ -363,12 +388,17 @@ function renderAll() {
   document.getElementById("btnAuto").classList.toggle("active", state.auto_reveal);
   document.getElementById("btnModui").classList.toggle("active", showModui);
 
+  const nowSec = Date.now() / 1000;
   const snap = state.snapshot;
   const counts = (snap && snap.counts) || { running: 0, queued: 0, completed: 0, failed: 0 };
   const inFlight = (counts.running || 0) + (counts.queued || 0);
   const failed = counts.failed || 0;
+  const healthErr = isHealthError(snap);
+  const freshRec = isFreshReceipt(snap, nowSec);
+  lastReceiptVisible = freshRec;
+
   const dot = document.getElementById("dot");
-  dot.className = "pulse-dot" + (counts.running > 0 ? " running" : (failed > 0 || (snap && ["auth_failed","forbidden","offline"].includes(snap.health)) ? " failed" : (counts.completed > 0 || (snap && snap.receipt) ? " done" : "")));
+  dot.className = "pulse-dot" + (healthErr ? " failed" : (counts.running > 0 ? " running" : (failed > 0 ? " failed" : (counts.completed > 0 || freshRec ? " done" : ""))));
 
   updateClockLabels();
 
@@ -379,7 +409,7 @@ function renderAll() {
   const vDrw = document.getElementById("viewDrawer");
   [vOff, vAuto, vCap, vRib, vDrw].forEach(el => el.classList.add("hidden"));
 
-  const autoHidden = state.auto_reveal && state.mode !== "drawer" && inFlight === 0 && failed === 0;
+  const autoHidden = state.auto_reveal && state.mode !== "drawer" && !healthErr && inFlight === 0 && failed === 0;
   if (state.mode === "off") {
     vOff.classList.remove("hidden");
   } else if (autoHidden) {
@@ -390,24 +420,28 @@ function renderAll() {
     if (state.mode === "mini") {
       vCap.classList.remove("hidden");
       const ring = document.getElementById("capRing");
-      ring.className = "ring" + (counts.running === 0 && failed > 0 ? " failed" : (inFlight === 0 && counts.completed > 0 ? " done" : ""));
+      ring.className = "ring" + (healthErr || (counts.running === 0 && failed > 0) ? " failed" : (inFlight === 0 && counts.completed > 0 ? " done" : ""));
       const C = 50.26;
-      const offset = pct !== null ? C * (1 - pct / 100) : (inFlight > 0 ? C * 0.65 : 0);
+      const offset = healthErr ? 0 : (pct !== null ? C * (1 - pct / 100) : (inFlight > 0 ? C * 0.65 : 0));
       document.getElementById("capArc").setAttribute("stroke-dashoffset", offset.toFixed(2));
-      const label = inFlight > 0
-        ? (counts.running + " 运行 · " + counts.queued + " 排队" + (primary ? " │ " + primary.short_id + (pct !== null ? " " + pct + "%" : "") : ""))
-        : (failed > 0 ? ("▲ " + failed + " 异常") : ("● " + counts.completed + " 就绪"));
-      document.getElementById("capText").textContent = label + (primary && primary.private ? " 🔒" : "");
-      document.getElementById("capMeta").textContent = primary && inFlight > 0 ? fmtEta(primary.eta_s) : "展开";
+      const label = healthErr
+        ? (healthText(snap.health) + (inFlight > 0 ? " · 旧快照" : ""))
+        : (inFlight > 0
+          ? (counts.running + " 运行 · " + counts.queued + " 排队" + (primary ? " │ " + primary.short_id + (pct !== null ? " " + pct + "%" : "") : ""))
+          : (failed > 0 ? ("▲ " + failed + " 异常") : ("● " + counts.completed + " 就绪")));
+      document.getElementById("capText").textContent = label + (!healthErr && primary && primary.private ? " 🔒" : "");
+      document.getElementById("capMeta").textContent = (!healthErr && primary && inFlight > 0) ? fmtEta(primary.eta_s) : "展开";
     } else if (state.mode === "ribbon") {
       vRib.classList.remove("hidden");
-      const left = primary ? ((primary.short_id || "JOB") + (primary.preset ? " · " + primary.preset : "") + (primary.private ? " 🔒" : "")) : "media 待命";
-      const right = primary ? ((pct !== null ? pct + "%" : "处理中") + " · " + fmtEta(primary.eta_s)) : "—";
+      const left = healthErr
+        ? (healthText(snap.health) + (inFlight > 0 ? " · 旧快照" : ""))
+        : (primary ? ((primary.short_id || "JOB") + (primary.preset ? " · " + primary.preset : "") + (primary.private ? " 🔒" : "")) : "media 待命");
+      const right = healthErr ? "—" : (primary ? ((pct !== null ? pct + "%" : "处理中") + " · " + fmtEta(primary.eta_s)) : "—");
       document.getElementById("ribLeft").textContent = left;
       document.getElementById("ribRight").textContent = right;
       const bar = document.getElementById("ribBar");
-      bar.className = failed > 0 && inFlight === 0 ? "failed" : (inFlight === 0 && counts.completed > 0 ? "done" : (pct === null && inFlight > 0 ? "indet" : ""));
-      bar.style.width = pct !== null ? pct + "%" : (inFlight === 0 && counts.completed > 0 ? "100%" : "32%");
+      bar.className = (healthErr || (failed > 0 && inFlight === 0)) ? "failed" : (inFlight === 0 && counts.completed > 0 ? "done" : (pct === null && inFlight > 0 ? "indet" : ""));
+      bar.style.width = healthErr ? "100%" : (pct !== null ? pct + "%" : (inFlight === 0 && counts.completed > 0 ? "100%" : "32%"));
     } else if (state.mode === "drawer") {
       vDrw.classList.remove("hidden");
       document.getElementById("stRun").textContent = counts.running || 0;
@@ -416,7 +450,7 @@ function renderAll() {
       document.getElementById("stFail").textContent = counts.failed || 0;
       const list = document.getElementById("jobList");
       const items = (snap && snap.items) || [];
-      const receipt = snap && snap.receipt ? snap.receipt : null;
+      const receipt = freshRec ? snap.receipt : null;
       const receiptCard = receipt && receipt.asset_id
         ? '<div class="card"><div class="card-top"><div class="card-id">● 已上传 <span class="badge done">' + escapeHtml(receipt.asset_id) + '</span>' + (receipt.private ? ' <span class="badge priv">🔒 本地私密</span>' : '') + '</div><span style="font-family:var(--font-mono);font-size:11px;">' + escapeHtml((receipt.width && receipt.height) ? (receipt.width + "×" + receipt.height) : (receipt.filename || "")) + '</span></div><div class="card-foot"><span>' + escapeHtml(receipt.filename || "本地直传") + '</span><button class="btn copy-btn" data-copy="' + escapeHtml(receipt.asset_id) + '">复制 ' + escapeHtml(receipt.asset_id) + '</button></div></div>'
         : "";
@@ -441,10 +475,11 @@ function renderAll() {
           const errHtml = it.error_short ? '<div class="err-line">▲ ' + escapeHtml(it.error_short) + '</div>' : "";
           const barW = pVal !== null ? pVal + "%" : (it.status === "completed" ? "100%" : "28%");
           const barCls = stCls === "done" ? "done" : (stCls === "failed" ? "failed" : (pVal === null && stCls === "running" ? "indet" : ""));
+          const etaLabel = healthErr ? "旧快照" : ("ETA " + fmtEta(it.eta_s));
           return '<div class="card">'
             + '<div class="card-top"><div class="card-id">' + escapeHtml(it.short_id) + ' <span class="badge ' + stCls + '">' + escapeHtml(it.status) + '</span>' + (it.private ? ' <span class="badge priv">🔒 本地私密</span>' : '') + '</div><span style="font-family:var(--font-mono);font-size:12px;">' + escapeHtml(metric) + '</span></div>'
             + '<div class="track"><i class="' + barCls + '" style="width:' + barW + '"></i></div>'
-            + '<div class="card-sub"><span>' + escapeHtml([it.service, it.preset, it.node].filter(Boolean).join(" · ")) + '</span><span>ETA ' + escapeHtml(fmtEta(it.eta_s)) + '</span></div>'
+            + '<div class="card-sub"><span>' + escapeHtml([it.service, it.preset, it.node].filter(Boolean).join(" · ")) + '</span><span>' + escapeHtml(etaLabel) + '</span></div>'
             + shotsHtml + errHtml
             + (assetBtn ? '<div class="card-foot"><span>已入资产库</span>' + assetBtn + '</div>' : '')
             + '</div>';
@@ -492,23 +527,34 @@ document.addEventListener("keydown", (e) => {
 
 async function bootstrap() {
   if (!HUD_TOKEN) {
-    document.getElementById("conn").textContent = "未认证会话 · 请执行 vagaa-hud desktop --open 启动";
+    authError = "未认证会话 · 请执行 vagaa-hud desktop --open 启动";
+    updateClockLabels();
     return;
   }
   try {
     const r = await fetch("/api/state", { headers: { "X-HUD-Token": HUD_TOKEN } });
     if (r.status === 401) {
-      document.getElementById("conn").textContent = "会话已过期 · 请执行 vagaa-hud desktop --open 重开";
+      authError = "会话已过期 · 请执行 vagaa-hud desktop --open 重开";
+      updateClockLabels();
       return;
     }
-    if (r.ok) applyPayload(await r.json());
+    if (r.ok) {
+      authError = "";
+      applyPayload(await r.json());
+    }
   } catch (_) {}
   // Stream SSE via authenticated fetch() ReadableStream (zero cookies, port-isolated via sessionStorage!)
   (async function streamEvents() {
     while (true) {
       try {
         const res = await fetch("/events", { headers: { "X-HUD-Token": HUD_TOKEN, "Accept": "text/event-stream" } });
+        if (res.status === 401) {
+          authError = "会话已过期 · 请执行 vagaa-hud desktop --open 重开";
+          updateClockLabels();
+          break;
+        }
         if (!res.ok || !res.body) break;
+        authError = "";
         const reader = res.body.getReader();
         const dec = new TextDecoder();
         let buf = "";
@@ -538,8 +584,17 @@ bootstrap();
 """
 
 
+def _registry_path(cache_dir: Path, scope_override: str | None = None) -> Path:
+    if scope_override:
+        sc = model.validate_scope_id(scope_override)
+        if not sc:
+            raise ValueError(f"Invalid scope_override: {scope_override!r}")
+        return cache_dir / f"companion-{sc}.json"
+    return cache_dir / "companion.json"
+
+
 def build_state_payload(cache_dir: Path, *, scope_override: str | None = None) -> dict[str, Any]:
-    mcfg = model.load_mode(cache_dir)
+    mcfg = model.load_mode(cache_dir, scope=scope_override)
     snap = model.load_snapshot(cache_dir, scope=scope_override)
     modui = {
         "terminal": render.render_modui_bundle(snap, surface="terminal", mode=mcfg["mode"], auto_reveal=mcfg["auto_reveal"]),
@@ -737,9 +792,22 @@ def create_server(
                 if not self._has_valid_control_header():
                     self.send_error(403, "Control secret required")
                     return
+                req_scope = self.headers.get("X-HUD-Scope")
+                if req_scope is not None:
+                    norm_req = req_scope.strip() or None
+                    if norm_req != scope_override:
+                        self.send_error(409, "Companion scope mismatch")
+                        return
                 fresh = self._mint_launch_token()
                 launcher = write_launcher_html(cdir, self._server_port(), fresh)
-                self._send_json(200, {"launcher": str(launcher), "file_url": launcher.resolve().as_uri()})
+                self._send_json(
+                    200,
+                    {
+                        "launcher": str(launcher),
+                        "file_url": launcher.resolve().as_uri(),
+                        "scope_override": scope_override,
+                    },
+                )
                 return
             if not self._valid_origin():
                 self.send_error(403, "Cross-origin refused")
@@ -766,13 +834,15 @@ def create_server(
             if not isinstance(body, dict):
                 self.send_error(400)
                 return
-            with model.publish_lock(cdir):
+            lock_dir = model.scope_dir(cdir, scope_override, create=True) if scope_override else cdir
+            with model.publish_lock(lock_dir):
                 try:
                     new_cfg = model.save_mode(
                         mode=body.get("mode"),
                         auto_reveal=body.get("auto_reveal"),
                         theme=body.get("theme"),
                         cache_dir=cdir,
+                        scope=scope_override,
                     )
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
@@ -780,8 +850,23 @@ def create_server(
                 sc = scope_override or model.load_active_scope_id(cdir)
                 if sc:
                     sdir = model.scope_dir(cdir, sc, create=True)
-                    with model.publish_lock(sdir):
-                        render.write_rendered_artifacts(model.load_snapshot(cdir, scope=sc), cache_dir=cdir, scope=sc, mode_cfg=new_cfg)
+                    if sdir == lock_dir:
+                        render.write_rendered_artifacts(
+                            model.load_snapshot(cdir, scope=sc),
+                            cache_dir=cdir,
+                            scope=sc,
+                            mode_cfg=new_cfg,
+                            rerender=True,
+                        )
+                    else:
+                        with model.publish_lock(sdir):
+                            render.write_rendered_artifacts(
+                                model.load_snapshot(cdir, scope=sc),
+                                cache_dir=cdir,
+                                scope=sc,
+                                mode_cfg=new_cfg,
+                                rerender=True,
+                            )
                 else:
                     render.write_idle_bootstrap_artifacts(cdir, mode_cfg=new_cfg)
             self._send_json(200, build_state_payload(cdir, scope_override=scope_override))
@@ -812,8 +897,12 @@ def write_launcher_html(cache_dir: Path, port: int, launch_token: str) -> Path:
     return launcher
 
 
-def try_relaunch_existing(cache_dir: Path | None = None) -> str | None:
-    """Relaunch existing loopback companion using direct no-proxy, no-redirect opener & verified local launcher path."""
+def try_relaunch_existing(
+    cache_dir: Path | None = None,
+    *,
+    scope_override: str | None = None,
+) -> str | None:
+    """Relaunch existing loopback companion ONLY if its registered scope_override matches."""
     import urllib.error
     import urllib.request
 
@@ -822,26 +911,36 @@ def try_relaunch_existing(cache_dir: Path | None = None) -> str | None:
             return None
 
     cdir = (cache_dir or model.default_cache_dir()).resolve()
-    raw = model.read_regular_file(cdir / "companion.json", max_bytes=4096)
+    reg_path = _registry_path(cdir, scope_override)
+    raw = model.read_regular_file(reg_path, max_bytes=4096)
     if not raw:
         return None
     try:
         doc = json.loads(raw)
         port = int(doc["port"])
         secret = str(doc["control_secret"])
+        reg_scope = doc.get("scope_override")
     except (ValueError, KeyError, TypeError):
+        return None
+    if reg_scope != scope_override:
         return None
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedir())
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}/api/relaunch",
         data=b"{}",
-        headers={"X-HUD-Control": secret, "Content-Type": "application/json"},
+        headers={
+            "X-HUD-Control": secret,
+            "X-HUD-Scope": scope_override or "",
+            "Content-Type": "application/json",
+        },
         method="POST",
     )
     try:
         with opener.open(req, timeout=2.0) as resp:
             if resp.status == 200:
                 out = json.loads(resp.read(4096).decode("utf-8"))
+                if out.get("scope_override") != scope_override:
+                    return None
                 raw_lp = Path(str(out.get("launcher") or ""))
                 if raw_lp.is_symlink():
                     return None
@@ -865,11 +964,21 @@ def serve_forever(
     actual_port = srv.server_address[1]
     control_secret = str(getattr(srv, "control_secret", ""))
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
+    reg_path = _registry_path(cdir, scope_override)
     launcher = write_launcher_html(cdir, actual_port, launch_token)
     file_url = launcher.resolve().as_uri()
     model.atomic_write_text(
-        cdir / "companion.json",
-        json.dumps({"pid": os.getpid(), "port": actual_port, "launcher": str(launcher), "control_secret": control_secret}) + "\n",
+        reg_path,
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "port": actual_port,
+                "launcher": str(launcher),
+                "control_secret": control_secret,
+                "scope_override": scope_override,
+            }
+        )
+        + "\n",
         mode=0o600,
     )
     print(f"vagaa-media 伴生暗房浮窗已就绪：127.0.0.1:{actual_port}（一次性启动页 {launcher}，0600 仅本用户可读）", flush=True)
@@ -882,7 +991,7 @@ def serve_forever(
     finally:
         srv.server_close()
         try:
-            os.unlink(cdir / "companion.json")
+            os.unlink(reg_path)
         except OSError:
             pass
         for lf in cdir.glob("launch-companion*.html"):

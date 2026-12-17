@@ -1,18 +1,79 @@
 #!/bin/sh
-# Ultra-fast POSIX statusLine reader for vagaa-media HUD (<10 ms warm, zero network, zero Python).
+# Ultra-fast POSIX statusLine reader for vagaa-media HUD (<15 ms warm, zero network, zero Python).
 # Reads only regular non-symlink pre-rendered files in ~/.cache/vagaa-media/.
-# Distinguishes live active progress (15s stale / 60s crash fallback to idle) from
-# sticky completions (300s) and persistent idle ready state (never blanks unless HUD_AUTO_REVEAL=1).
-# Preserves an existing user statusLine command when VAGAA_HUD_WRAP_CMD is set.
+# Evaluates freshness strictly from persisted absolute timestamps in statusline-meta.env so
+# mode-switch rerenders NEVER extend 15s/60s/300s lifetimes.
+# Preserves an existing user statusLine command safely with single-layer recursion protection,
+# short timeout, and bounded output truncation.
 set -eu
 
 CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/vagaa-media}"
 WRAP_OUT=""
 
+_run_wrap_bounded() {
+  _wcmd="$1"
+  _wtout="${VAGAA_HUD_WRAP_TIMEOUT_S:-2}"
+  case "$_wtout" in
+    ''|*[!0-9]*) _wtout=2 ;;
+  esac
+  if [ "$_wtout" -lt 1 ]; then
+    _wtout=1
+  elif [ "$_wtout" -gt 5 ]; then
+    _wtout=5
+  fi
+
+  _wtmp="$(mktemp "${TMPDIR:-/tmp}/vagaa-wrap.XXXXXX" 2>/dev/null || true)"
+  if [ -z "$_wtmp" ]; then
+    return 0
+  fi
+
+  (
+    ulimit -f 16 2>/dev/null || true
+    VAGAA_HUD_WRAP_DEPTH=1 exec sh -c "$_wcmd" </dev/null >"$_wtmp" 2>/dev/null
+  ) &
+  _wpid=$!
+
+  (
+    sleep "$_wtout" </dev/null >/dev/null 2>&1 &
+    _spid=$!
+    trap 'kill "$_spid" 2>/dev/null || true; exit 0' TERM INT
+    wait "$_spid" 2>/dev/null || true
+    if command -v pkill >/dev/null 2>&1; then
+      pkill -TERM -P "$_wpid" 2>/dev/null || true
+    fi
+    kill -TERM "$_wpid" 2>/dev/null || true
+    sleep 1 </dev/null >/dev/null 2>&1 &
+    _spid=$!
+    wait "$_spid" 2>/dev/null || true
+    if command -v pkill >/dev/null 2>&1; then
+      pkill -KILL -P "$_wpid" 2>/dev/null || true
+    fi
+    kill -KILL "$_wpid" 2>/dev/null || true
+  ) </dev/null >/dev/null 2>&1 &
+  _kpid=$!
+
+  wait "$_wpid" 2>/dev/null || true
+  kill -TERM "$_kpid" 2>/dev/null || true
+  wait "$_kpid" 2>/dev/null || true
+
+  _wline=""
+  if [ -f "$_wtmp" ] && [ ! -L "$_wtmp" ]; then
+    _wline="$(head -n 1 "$_wtmp" 2>/dev/null | dd bs=1 count=512 2>/dev/null || true)"
+  fi
+  rm -f "$_wtmp" 2>/dev/null || true
+  printf '%s' "$_wline"
+}
+
+# H4: Clear VAGAA_HUD_WRAP_CMD and enforce single-layer VAGAA_HUD_WRAP_DEPTH=1 recursion guard
 if [ -n "${VAGAA_HUD_WRAP_CMD:-}" ]; then
-  WRAP_OUT="$(sh -c "$VAGAA_HUD_WRAP_CMD" 2>/dev/null || true)"
-  WRAP_OUT="${WRAP_OUT%%
+  _SAVED_WRAP_CMD="$VAGAA_HUD_WRAP_CMD"
+  unset VAGAA_HUD_WRAP_CMD
+  if [ "${VAGAA_HUD_WRAP_DEPTH:-0}" = "0" ]; then
+    WRAP_OUT="$(_run_wrap_bounded "$_SAVED_WRAP_CMD")"
+    WRAP_OUT="${WRAP_OUT%%
 *}"
+  fi
+  unset _SAVED_WRAP_CMD
 fi
 
 _file_mtime() {
@@ -26,7 +87,6 @@ _file_mtime() {
 HUD_OUT=""
 HUD_MODE="ribbon"
 HUD_AUTO_REVEAL="0"
-NEED_SELF_WAKE="0"
 
 if [ -d "$CACHE_DIR" ] && [ ! -L "$CACHE_DIR" ]; then
   MODE_FILE="$CACHE_DIR/hud-mode.env"
@@ -83,34 +143,91 @@ if [ -d "$CACHE_DIR" ] && [ ! -L "$CACHE_DIR" ]; then
         esac
         STALE_TARGET="$SCOPE_DIR/statusline-stale.ansi"
         STATE_FILE="$SCOPE_DIR/statusline-state"
+        META_FILE="$SCOPE_DIR/statusline-meta.env"
         STATE="active"
-        if [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ]; then
+        META_LOADED="0"
+        META_UPDATED_AT=""
+        META_LAST_SYNC_AT=""
+        META_ACTIVE_STALE_AT=""
+        META_ACTIVE_EXPIRE_AT=""
+        META_STICKY_EXPIRE_AT=""
+
+        if [ -f "$META_FILE" ] && [ ! -L "$META_FILE" ]; then
+          META_LOADED="1"
+          while IFS='=' read -r _mk _mv; do
+            case "$_mk" in
+              STATE)
+                case "$_mv" in
+                  active|done|failed|error|idle) STATE="$_mv" ;;
+                esac
+                ;;
+              UPDATED_AT)
+                case "$_mv" in ''|*[!0-9]*) ;; *) META_UPDATED_AT="$_mv" ;; esac
+                ;;
+              LAST_SYNC_AT)
+                case "$_mv" in ''|*[!0-9]*) ;; *) META_LAST_SYNC_AT="$_mv" ;; esac
+                ;;
+              ACTIVE_STALE_AT)
+                case "$_mv" in ''|*[!0-9]*) ;; *) META_ACTIVE_STALE_AT="$_mv" ;; esac
+                ;;
+              ACTIVE_EXPIRE_AT)
+                case "$_mv" in ''|*[!0-9]*) ;; *) META_ACTIVE_EXPIRE_AT="$_mv" ;; esac
+                ;;
+              STICKY_EXPIRE_AT)
+                case "$_mv" in ''|*[!0-9]*) ;; *) META_STICKY_EXPIRE_AT="$_mv" ;; esac
+                ;;
+            esac
+          done < "$META_FILE" 2>/dev/null || true
+        elif [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ]; then
           IFS= read -r _st < "$STATE_FILE" 2>/dev/null || true
           case "$_st" in
             active|done|failed|error|idle) STATE="$_st" ;;
           esac
         fi
 
-        if [ -f "$TARGET" ] && [ ! -L "$TARGET" ]; then
-          MTIME="$(_file_mtime "$TARGET")"
-          case "$MTIME:$NOW" in
-            *[!0-9:]*|:|*:|*:) MTIME="" ;;
-          esac
-          if [ -n "$MTIME" ]; then
-            AGE=$((NOW - MTIME))
+        if [ -f "$TARGET" ] && [ ! -L "$TARGET" ] && [ -n "$NOW" ]; then
+          if [ "$META_LOADED" = "1" ] && [ -n "$META_LAST_SYNC_AT" ] && [ "$META_LAST_SYNC_AT" -gt 0 ]; then
+            # M4: Strictly evaluate against persisted absolute timestamps (never extended by rerender mtime!)
+            AGE=$((NOW - META_LAST_SYNC_AT))
             if [ "$AGE" -lt 0 ]; then
               AGE=0
             fi
             TARGET_AGE="$AGE"
-            if [ "$STATE" = "done" ] || [ "$STATE" = "failed" ] || [ "$STATE" = "error" ]; then
-              if [ "$AGE" -le 300 ]; then
+            if [ "$STATE" = "error" ]; then
+              IFS= read -r HUD_OUT < "$TARGET" 2>/dev/null || true
+            elif [ "$STATE" = "done" ] || [ "$STATE" = "failed" ]; then
+              if [ -n "$META_STICKY_EXPIRE_AT" ] && [ "$META_STICKY_EXPIRE_AT" -gt 0 ] && [ "$NOW" -le "$META_STICKY_EXPIRE_AT" ]; then
                 IFS= read -r HUD_OUT < "$TARGET" 2>/dev/null || true
               fi
-            else
-              if [ "$AGE" -le 15 ]; then
+            elif [ "$STATE" = "active" ]; then
+              if [ -n "$META_ACTIVE_STALE_AT" ] && [ "$META_ACTIVE_STALE_AT" -gt 0 ] && [ "$NOW" -le "$META_ACTIVE_STALE_AT" ]; then
                 IFS= read -r HUD_OUT < "$TARGET" 2>/dev/null || true
-              elif [ "$AGE" -le 60 ] && [ -f "$STALE_TARGET" ] && [ ! -L "$STALE_TARGET" ]; then
+              elif [ -n "$META_ACTIVE_EXPIRE_AT" ] && [ "$META_ACTIVE_EXPIRE_AT" -gt 0 ] && [ "$NOW" -le "$META_ACTIVE_EXPIRE_AT" ] && [ -f "$STALE_TARGET" ] && [ ! -L "$STALE_TARGET" ]; then
                 IFS= read -r HUD_OUT < "$STALE_TARGET" 2>/dev/null || true
+              fi
+            fi
+          else
+            # Legacy fallback when statusline-meta.env is absent
+            MTIME="$(_file_mtime "$TARGET")"
+            case "$MTIME" in
+              ''|*[!0-9]*) MTIME="" ;;
+            esac
+            if [ -n "$MTIME" ]; then
+              AGE=$((NOW - MTIME))
+              if [ "$AGE" -lt 0 ]; then
+                AGE=0
+              fi
+              TARGET_AGE="$AGE"
+              if [ "$STATE" = "done" ] || [ "$STATE" = "failed" ] || [ "$STATE" = "error" ]; then
+                if [ "$AGE" -le 300 ]; then
+                  IFS= read -r HUD_OUT < "$TARGET" 2>/dev/null || true
+                fi
+              else
+                if [ "$AGE" -le 15 ]; then
+                  IFS= read -r HUD_OUT < "$TARGET" 2>/dev/null || true
+                elif [ "$AGE" -le 60 ] && [ -f "$STALE_TARGET" ] && [ ! -L "$STALE_TARGET" ]; then
+                  IFS= read -r HUD_OUT < "$STALE_TARGET" 2>/dev/null || true
+                fi
               fi
             fi
           fi
@@ -123,14 +240,15 @@ if [ -d "$CACHE_DIR" ] && [ ! -L "$CACHE_DIR" ]; then
       IFS= read -r HUD_OUT < "$IDLE_FILE" 2>/dev/null || true
     fi
 
-    # Non-blocking Sema zero-hook self-wake: if credentials are configured and cache is missing/stale (>45s),
-    # quietly trigger detached `vagaa-hud wake --daemon` (throttled to >=30s, never blocks hot path).
+    # M2 + H2: Atomic mkdir-locked, double-checked, stdin-detached background self-wake
+    # (uses --self-wake so it NEVER hijacks another account's active-scope).
     if [ "${VAGAA_HUD_NO_SELF_WAKE:-0}" != "1" ] && [ -n "$NOW" ]; then
       if [ -z "$TARGET_AGE" ] || [ "$TARGET_AGE" -gt 45 ]; then
         CFG_DIR="${VAGAA_MEDIA_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/vagaa-media}"
         if [ -f "$CFG_DIR/endpoint.json" ] && [ ! -L "$CFG_DIR/endpoint.json" ]; then
           STAMP="$CACHE_DIR/last-self-wake"
-          DO_WAKE="1"
+          WAKE_LOCK="$CACHE_DIR/.self-wake.lock"
+          PRE_WAKE="1"
           if [ -f "$STAMP" ] && [ ! -L "$STAMP" ]; then
             SMTIME="$(_file_mtime "$STAMP")"
             case "$SMTIME" in
@@ -138,17 +256,53 @@ if [ -d "$CACHE_DIR" ] && [ ! -L "$CACHE_DIR" ]; then
               *)
                 SAGE=$((NOW - SMTIME))
                 if [ "$SAGE" -ge 0 ] && [ "$SAGE" -lt 30 ]; then
-                  DO_WAKE="0"
+                  PRE_WAKE="0"
                 fi
                 ;;
             esac
           fi
-          if [ "$DO_WAKE" = "1" ]; then
-            SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
-            HUD_BIN="$SELF_DIR/vagaa-hud"
-            if [ -f "$HUD_BIN" ] && [ ! -L "$HUD_BIN" ] && [ -x "$HUD_BIN" ] && [ -O "$HUD_BIN" ]; then
-              : > "$STAMP" 2>/dev/null || true
-              VAGAA_HUD_CACHE_DIR="$CACHE_DIR" "$HUD_BIN" --cache-dir "$CACHE_DIR" wake --daemon >/dev/null 2>&1 &
+          if [ "$PRE_WAKE" = "1" ]; then
+            GOT_LOCK="0"
+            if mkdir "$WAKE_LOCK" 2>/dev/null; then
+              GOT_LOCK="1"
+            elif [ -d "$WAKE_LOCK" ] && [ ! -L "$WAKE_LOCK" ]; then
+              LMTIME="$(_file_mtime "$WAKE_LOCK")"
+              case "$LMTIME" in
+                ''|*[!0-9]*) ;;
+                *)
+                  LAGE=$((NOW - LMTIME))
+                  if [ "$LAGE" -ge 15 ]; then
+                    rmdir "$WAKE_LOCK" 2>/dev/null || true
+                    if mkdir "$WAKE_LOCK" 2>/dev/null; then
+                      GOT_LOCK="1"
+                    fi
+                  fi
+                  ;;
+              esac
+            fi
+            if [ "$GOT_LOCK" = "1" ]; then
+              DO_WAKE="1"
+              if [ -f "$STAMP" ] && [ ! -L "$STAMP" ]; then
+                SMTIME2="$(_file_mtime "$STAMP")"
+                case "$SMTIME2" in
+                  ''|*[!0-9]*) ;;
+                  *)
+                    SAGE2=$((NOW - SMTIME2))
+                    if [ "$SAGE2" -ge 0 ] && [ "$SAGE2" -lt 30 ]; then
+                      DO_WAKE="0"
+                    fi
+                    ;;
+                esac
+              fi
+              if [ "$DO_WAKE" = "1" ]; then
+                SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
+                HUD_BIN="$SELF_DIR/vagaa-hud"
+                if [ -f "$HUD_BIN" ] && [ ! -L "$HUD_BIN" ] && [ -x "$HUD_BIN" ] && [ -O "$HUD_BIN" ]; then
+                  : > "$STAMP" 2>/dev/null || true
+                  VAGAA_HUD_CACHE_DIR="$CACHE_DIR" "$HUD_BIN" --cache-dir "$CACHE_DIR" wake --daemon --self-wake </dev/null >/dev/null 2>&1 &
+                fi
+              fi
+              rmdir "$WAKE_LOCK" 2>/dev/null || true
             fi
           fi
         fi

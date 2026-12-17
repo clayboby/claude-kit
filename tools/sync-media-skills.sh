@@ -93,6 +93,15 @@ media_repo = Path(sys.argv[2])
 hooks_path = repo_root / "plugins/vagaa-media/hooks/hooks.json"
 notify_path = repo_root / "plugins/vagaa-media/scripts/asset-notify.sh"
 
+sys.path.insert(0, str(repo_root / "plugins/vagaa-media"))
+try:
+    from hud import model as _hud_model
+    expected_notify_tools = set(_hud_model.ASSET_NOTIFY_HOOK_TOOLS)
+    expected_hud_post_tools = set(_hud_model.HUD_POST_HOOK_TOOLS)
+except Exception as exc:
+    print(f"!! failed loading canonical hook tool sets from hud/model.py: {exc}", file=sys.stderr)
+    raise SystemExit(2)
+
 try:
     hooks_doc = json.loads(hooks_path.read_text(encoding="utf-8"))
     post_groups = hooks_doc["hooks"]["PostToolUse"]
@@ -100,9 +109,9 @@ except (OSError, ValueError, KeyError, TypeError) as exc:
     print(f"!! failed reading PostToolUse from hooks.json: {exc}", file=sys.stderr)
     raise SystemExit(2)
 
-if not isinstance(post_groups, list) or len(post_groups) not in (1, 2) or not all(isinstance(g, dict) for g in post_groups):
+if not isinstance(post_groups, list) or len(post_groups) != 2 or not all(isinstance(g, dict) for g in post_groups):
     print(
-        f"!! hooks.json PostToolUse must contain 1 or 2 matcher groups, got {type(post_groups).__name__} len={len(post_groups) if isinstance(post_groups, list) else 'n/a'}",
+        f"!! hooks.json PostToolUse must contain exactly 2 matcher groups, got {type(post_groups).__name__} len={len(post_groups) if isinstance(post_groups, list) else 'n/a'}",
         file=sys.stderr,
     )
     raise SystemExit(2)
@@ -114,8 +123,11 @@ if not isinstance(matcher, str):
     raise SystemExit(2)
 
 post_hooks = post_group.get("hooks")
-if not isinstance(post_hooks, list) or not post_hooks:
-    print("!! hooks.json PostToolUse[0].hooks must be a non-empty list", file=sys.stderr)
+if not isinstance(post_hooks, list) or len(post_hooks) != 1:
+    print(
+        f"!! hooks.json PostToolUse[0].hooks must be a non-empty list with exactly 1 command (got {len(post_hooks) if isinstance(post_hooks, list) else 'n/a'})",
+        file=sys.stderr,
+    )
     raise SystemExit(2)
 
 EXPECTED_NOTIFY_CMD_RE = re.compile(
@@ -148,34 +160,63 @@ def _invokes_hud_wake_post(h: object) -> bool:
     return bool(EXPECTED_HUD_POST_CMD_RE.match(cmd))
 
 
-if not any(_invokes_asset_notify(h) for h in post_hooks):
+if not _invokes_asset_notify(post_hooks[0]):
     print(
-        '!! hooks.json PostToolUse[0].hooks must invoke bash "${CLAUDE_PLUGIN_ROOT}/scripts/asset-notify.sh"',
+        '!! hooks.json PostToolUse[0].hooks must exclusively invoke bash "${CLAUDE_PLUGIN_ROOT}/scripts/asset-notify.sh"',
         file=sys.stderr,
     )
     raise SystemExit(2)
 
-if len(post_groups) == 2:
-    hud_group = post_groups[1]
-    hud_matcher = hud_group.get("matcher")
-    if not isinstance(hud_matcher, str) or not re.match(
-        r"^\^mcp__\(plugin_vagaa-media_media\|media\)__\(([a-z0-9_|]+)\)\$\Z", hud_matcher
-    ):
-        print(f"!! hooks.json PostToolUse[1] has invalid matcher format: {hud_matcher!r}", file=sys.stderr)
-        raise SystemExit(2)
-    hud_hooks = hud_group.get("hooks")
-    if not isinstance(hud_hooks, list) or not hud_hooks or not all(_invokes_hud_wake_post(h) for h in hud_hooks):
-        print(
-            '!! hooks.json PostToolUse[1].hooks must exclusively invoke bash "${CLAUDE_PLUGIN_ROOT}/scripts/hud-wake.sh" post',
-            file=sys.stderr,
-        )
-        raise SystemExit(2)
+hud_group = post_groups[1]
+hud_matcher = hud_group.get("matcher")
+hm = (
+    re.match(r"^\^mcp__\(plugin_vagaa-media_media\|media\)__\(([a-z0-9_|]+)\)\$\Z", hud_matcher)
+    if isinstance(hud_matcher, str)
+    else None
+)
+if not hm:
+    print(f"!! hooks.json PostToolUse[1] has invalid matcher format: {hud_matcher!r}", file=sys.stderr)
+    raise SystemExit(2)
+hud_tools_list = hm.group(1).split("|")
+if len(hud_tools_list) != len(set(hud_tools_list)):
+    print("!! hooks.json PostToolUse[1] matcher contains duplicate tool names", file=sys.stderr)
+    raise SystemExit(2)
+hud_tools = set(hud_tools_list)
+if hud_tools != expected_hud_post_tools:
+    missing_h = sorted(expected_hud_post_tools - hud_tools)
+    extra_h = sorted(hud_tools - expected_hud_post_tools)
+    print(
+        f"!! hooks.json PostToolUse[1] tool set mismatch vs shared HUD_POST_HOOK_TOOLS: "
+        f"missing={missing_h} extra={extra_h}",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+hud_hooks = hud_group.get("hooks")
+if not isinstance(hud_hooks, list) or len(hud_hooks) != 1 or not _invokes_hud_wake_post(hud_hooks[0]):
+    print(
+        '!! hooks.json PostToolUse[1].hooks must contain exactly 1 command invoking bash "${CLAUDE_PLUGIN_ROOT}/scripts/hud-wake.sh" post',
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
 
 m = re.match(r"^\^mcp__\(plugin_vagaa-media_media\|media\)__\(([a-z0-9_|]+)\)\$\Z", matcher)
 if not m:
     print(f"!! unexpected PostToolUse matcher format in hooks.json: {matcher!r}", file=sys.stderr)
     raise SystemExit(2)
-hooks_tools = set(m.group(1).split("|"))
+hooks_tools_list = m.group(1).split("|")
+if len(hooks_tools_list) != len(set(hooks_tools_list)):
+    print("!! hooks.json PostToolUse[0] matcher contains duplicate tool names", file=sys.stderr)
+    raise SystemExit(2)
+hooks_tools = set(hooks_tools_list)
+if hooks_tools != expected_notify_tools:
+    missing_n = sorted(expected_notify_tools - hooks_tools)
+    extra_n = sorted(hooks_tools - expected_notify_tools)
+    print(
+        f"!! hooks.json PostToolUse[0] tool set mismatch vs shared ASSET_NOTIFY_HOOK_TOOLS: "
+        f"missing={missing_n} extra={extra_n}",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
 
 if not notify_path.is_file():
     print(f"!! asset-notify.sh missing: {notify_path}", file=sys.stderr)

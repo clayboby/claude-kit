@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import getpass
 import json
 import os
@@ -13,13 +15,17 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Iterator
 
 from . import companion, creds, model, render, syncd
 
 _HISTORICAL_HUD_LINE_RE = re.compile(
     r"^.*/vagaa-media/(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)/scripts/vagaa-hud-line\Z"
 )
+_TRAMPOLINE_HUD_LINE_RE = re.compile(
+    r"^.*/vagaa-media/bin/vagaa-hud-line\Z"
+)
+_SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 
 _TRAMPOLINE_SCRIPT = """#!/bin/sh
 # Versionless stable trampoline for vagaa-media HUD (auto-updated on SessionStart).
@@ -43,8 +49,10 @@ if [ -n "$TARGET" ]; then
   export VAGAA_HUD_CACHE_DIR="$CACHE_DIR"
   exec "$TARGET" "$@"
 fi
-if [ -n "${VAGAA_HUD_WRAP_CMD:-}" ]; then
-  exec sh -c "$VAGAA_HUD_WRAP_CMD"
+if [ -n "${VAGAA_HUD_WRAP_CMD:-}" ] && [ "${VAGAA_HUD_WRAP_DEPTH:-0}" = "0" ]; then
+  _wcmd="$VAGAA_HUD_WRAP_CMD"
+  unset VAGAA_HUD_WRAP_CMD
+  VAGAA_HUD_WRAP_DEPTH=1 exec sh -c "$_wcmd" </dev/null
 fi
 exit 0
 """
@@ -81,22 +89,81 @@ def current_root_path(cache_dir: Path | None = None) -> Path:
     return cdir / "bin" / "current-plugin-root"
 
 
-def ensure_trampoline(cache_dir: Path | None = None, *, plugin_root: Path | None = None) -> Path:
-    """Atomically install or refresh the versionless 0700 trampoline & current-plugin-root."""
-    cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
-    root = (plugin_root or _plugin_root()).resolve()
+def _read_plugin_version_at(root: Path) -> tuple[int, int, int] | None:
+    pj = root / ".claude-plugin" / "plugin.json"
+    raw = model.read_regular_file(pj, max_bytes=32768)
+    if not raw:
+        return None
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        return None
+    v = doc.get("version") if isinstance(doc, dict) else None
+    if not isinstance(v, str):
+        return None
+    m = _SEMVER_RE.match(v.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def validate_hud_line_target(plugin_root: Path) -> Path:
+    """Validate that `<plugin_root>/scripts/vagaa-hud-line` is regular, non-symlink, user-owned & executable."""
+    root = plugin_root.resolve()
     target_script = root / "scripts" / "vagaa-hud-line"
-    st = os.lstat(target_script)
+    try:
+        st = os.lstat(target_script)
+    except OSError as exc:
+        raise ValueError(f"Missing vagaa-hud-line target: {target_script}") from exc
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise ValueError(f"Refusing non-regular vagaa-hud-line target: {target_script}")
     if st.st_uid != os.getuid():
         raise ValueError(f"Refusing foreign-owned vagaa-hud-line target: {target_script}")
+    if not os.access(target_script, os.X_OK) or (st.st_mode & 0o111) == 0:
+        raise ValueError(f"Refusing non-executable vagaa-hud-line target: {target_script}")
+    return target_script
+
+
+def ensure_trampoline(
+    cache_dir: Path | None = None,
+    *,
+    plugin_root: Path | None = None,
+    allow_downgrade: bool = False,
+) -> Path:
+    """Atomically and serially install/refresh the versionless 0700 trampoline & current-plugin-root.
+
+    Validates target executability (`-x`) and refuses semver downgrades when an already-valid
+    newer plugin root is registered (unless ``allow_downgrade=True``).
+    """
+    cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
+    root = (plugin_root or _plugin_root()).resolve()
+    validate_hud_line_target(root)
 
     bin_dir = model.ensure_secure_dir(cdir / "bin")
-    model.atomic_write_text(bin_dir / "current-plugin-root", f"{root}\n", mode=0o600)
-    tramp = bin_dir / "vagaa-hud-line"
-    model.atomic_write_text(tramp, _TRAMPOLINE_SCRIPT, mode=0o700)
-    return tramp
+    with model.publish_lock(bin_dir):
+        root_file = bin_dir / "current-plugin-root"
+        should_update_root = True
+        if not allow_downgrade:
+            cur_raw = model.read_regular_file(root_file, max_bytes=4096)
+            cur_str = (cur_raw or "").strip()
+            if cur_str:
+                cur_root = Path(cur_str)
+                try:
+                    validate_hud_line_target(cur_root)
+                except ValueError:
+                    cur_valid = False
+                else:
+                    cur_valid = True
+                if cur_valid:
+                    cur_ver = _read_plugin_version_at(cur_root)
+                    new_ver = _read_plugin_version_at(root)
+                    if cur_ver is not None and new_ver is not None and new_ver < cur_ver:
+                        should_update_root = False
+        if should_update_root:
+            model.atomic_write_text(root_file, f"{root}\n", mode=0o600)
+        tramp = bin_dir / "vagaa-hud-line"
+        model.atomic_write_text(tramp, _TRAMPOLINE_SCRIPT, mode=0o700)
+        return tramp
 
 
 def _settings_path(client: str) -> Path:
@@ -107,27 +174,54 @@ def _settings_path(client: str) -> Path:
     raise ValueError(f"Unknown client: {client}")
 
 
-def _extract_wrapped_cmd(cmd: str | None) -> str | None:
-    if not cmd or not isinstance(cmd, str):
-        return None
-    if not cmd.startswith("VAGAA_HUD_WRAP_CMD="):
-        return None
-    try:
-        toks = shlex.split(cmd)
-    except ValueError:
-        return None
-    if len(toks) == 2 and toks[0].startswith("VAGAA_HUD_WRAP_CMD="):
-        val = toks[0].split("=", 1)[1]
-        return val if val else None
-    return None
-
-
 def _is_managed_target(path_str: str, hud_line_path: str, extra_paths: tuple[str, ...]) -> bool:
     if path_str == hud_line_path or path_str in extra_paths:
         return True
     if _HISTORICAL_HUD_LINE_RE.match(path_str):
         return True
+    if _TRAMPOLINE_HUD_LINE_RE.match(path_str):
+        return True
     return False
+
+
+def _extract_wrapped_cmd(
+    cmd: str | None,
+    *,
+    hud_line_path: str = "",
+    extra_managed_paths: tuple[str, ...] = (),
+) -> str | None:
+    """Extract the underlying user command from VAGAA_HUD_WRAP_CMD, iteratively unwrapping any nested managed layers."""
+    cur = cmd
+    for _ in range(8):
+        if not cur or not isinstance(cur, str):
+            return None
+        if not cur.startswith("VAGAA_HUD_WRAP_CMD="):
+            return None
+        try:
+            toks = shlex.split(cur)
+        except ValueError:
+            return None
+        if len(toks) != 2 or not toks[0].startswith("VAGAA_HUD_WRAP_CMD="):
+            return None
+        val = toks[0].split("=", 1)[1]
+        if not val:
+            return None
+        # Check if `val` itself is a managed vagaa-hud-line / trampoline command (prevents cross-cache nesting!)
+        try:
+            inner_toks = shlex.split(val)
+        except ValueError:
+            return val
+        if len(inner_toks) == 1 and _is_managed_target(inner_toks[0], hud_line_path, extra_managed_paths):
+            return None
+        if (
+            len(inner_toks) == 2
+            and inner_toks[0].startswith("VAGAA_HUD_WRAP_CMD=")
+            and _is_managed_target(inner_toks[1], hud_line_path, extra_managed_paths)
+        ):
+            cur = val
+            continue
+        return val
+    return None
 
 
 def _is_plugin_managed_command(
@@ -137,18 +231,22 @@ def _is_plugin_managed_command(
     *,
     extra_managed_paths: tuple[str, ...] = (),
 ) -> bool:
-    """Strictly verify command was generated by THIS plugin's vagaa-hud install.
+    """Strictly verify command was generated by vagaa-media's vagaa-hud install.
 
     Trusts ONLY:
-      1. Exact match with `meta_doc['installed_command']` (bound to this settings file), OR
+      1. Exact match with `meta_doc['installed_command']` or `meta_doc['previous_installed_command']`, OR
       2. Exact resolved path of the versionless trampoline / THIS plugin's `scripts/vagaa-hud-line`, OR
-      3. Historical versioned cache path `.../vagaa-media/<X.Y.Z>/scripts/vagaa-hud-line`.
+      3. Historical versioned cache path `.../vagaa-media/<X.Y.Z>/scripts/vagaa-hud-line`, OR
+      4. Versionless trampoline path `.../vagaa-media/bin/vagaa-hud-line` across cache-dir migrations.
     NEVER matches arbitrary sibling/external directories that merely share the filename!
     """
     if not cmd or not isinstance(cmd, str):
         return False
-    if meta_doc and isinstance(meta_doc.get("installed_command"), str) and cmd == meta_doc["installed_command"]:
-        return True
+    if meta_doc:
+        for k in ("installed_command", "previous_installed_command"):
+            val = meta_doc.get(k)
+            if isinstance(val, str) and val and cmd == val:
+                return True
     try:
         toks = shlex.split(cmd)
     except ValueError:
@@ -171,7 +269,7 @@ def _compose_statusline_command(
     if not existing_cmd:
         return quoted
     if _is_plugin_managed_command(existing_cmd, hud_line_path, meta_doc, extra_managed_paths=extra_managed_paths):
-        wrapped = _extract_wrapped_cmd(existing_cmd)
+        wrapped = _extract_wrapped_cmd(existing_cmd, hud_line_path=hud_line_path, extra_managed_paths=extra_managed_paths)
         if wrapped:
             return f"VAGAA_HUD_WRAP_CMD={shlex.quote(wrapped)} {quoted}"
         return quoted
@@ -182,8 +280,24 @@ def _install_meta_path(cache_dir: Path, client: str) -> Path:
     return cache_dir / f"install-meta-{client}.json"
 
 
+@contextmanager
+def _client_install_lock(cache_dir: Path, client: str) -> Iterator[Path]:
+    """Per-client flock serializing install/uninstall transactions."""
+    cdir = model.ensure_secure_dir(cache_dir)
+    fd = model.open_lock_fd(cdir / f"install-{client}.lock")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield cdir
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
 def _load_install_meta(cache_dir: Path, client: str, settings_path: Path) -> dict[str, Any] | None:
-    raw = model.read_regular_file(_install_meta_path(cache_dir, client), max_bytes=8192)
+    raw = model.read_regular_file(_install_meta_path(cache_dir, client), max_bytes=16384)
     if not raw:
         return None
     try:
@@ -204,7 +318,7 @@ def install_statusline(
     settings_override: dict[str, Path] | None = None,
     cache_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Wire versionless statusLine trampoline in CC/Sema settings.json, init hud-mode.env & idle frame."""
+    """Wire versionless statusLine trampoline in CC/Sema settings.json with per-client transaction journal."""
     cdir = cache_dir or model.default_cache_dir()
     tramp = str(trampoline_path(cdir))
     legacy_line_script = str(_hud_line_script())
@@ -222,60 +336,70 @@ def install_statusline(
 
     for cl in clients:
         sp = (settings_override or {}).get(cl) or _settings_path(cl)
-        exists = sp.exists()
-        data: dict[str, Any] = {}
-        if exists:
-            data = json.loads(sp.read_text(encoding="utf-8"))
-        prev_sl = data.get("statusLine")
-        prev_cmd = prev_sl.get("command") if isinstance(prev_sl, dict) else None
-        meta_doc = _load_install_meta(cdir, cl, sp) if exists else None
-        already_managed = _is_plugin_managed_command(prev_cmd, tramp, meta_doc, extra_managed_paths=extra_managed)
-        new_cmd = _compose_statusline_command(prev_cmd, tramp, meta_doc, extra_managed_paths=extra_managed)
-        new_sl: dict[str, Any] = dict(prev_sl) if isinstance(prev_sl, dict) else {}
-        new_sl["type"] = "command"
-        new_sl["command"] = new_cmd
-        new_sl.setdefault("refreshInterval", 2)
-        new_sl.setdefault("padding", 1)
-        entry: dict[str, Any] = {
-            "client": cl,
-            "path": str(sp),
-            "trampoline": tramp,
-            "applied": False,
-            "previous": prev_sl,
-            "proposed": new_sl,
-        }
+
+        def _process_one() -> dict[str, Any]:
+            exists = sp.exists()
+            data: dict[str, Any] = {}
+            if exists:
+                data = json.loads(sp.read_text(encoding="utf-8"))
+            prev_sl = data.get("statusLine")
+            prev_cmd = prev_sl.get("command") if isinstance(prev_sl, dict) else None
+            meta_doc = _load_install_meta(cdir, cl, sp) if exists else None
+            already_managed = _is_plugin_managed_command(prev_cmd, tramp, meta_doc, extra_managed_paths=extra_managed)
+            new_cmd = _compose_statusline_command(prev_cmd, tramp, meta_doc, extra_managed_paths=extra_managed)
+            new_sl: dict[str, Any] = dict(prev_sl) if isinstance(prev_sl, dict) else {}
+            new_sl["type"] = "command"
+            new_sl["command"] = new_cmd
+            new_sl.setdefault("refreshInterval", 2)
+            new_sl.setdefault("padding", 1)
+            entry: dict[str, Any] = {
+                "client": cl,
+                "path": str(sp),
+                "trampoline": tramp,
+                "applied": False,
+                "previous": prev_sl,
+                "proposed": new_sl,
+            }
+            if apply:
+                sp.parent.mkdir(parents=True, exist_ok=True)
+                if exists and not already_managed:
+                    bak = sp.with_name(f"{sp.name}.vagaa-hud.bak")
+                    shutil.copy2(sp, bak)
+                    entry["backup"] = str(bak)
+
+                # M7: Write recoverable pre-commit journal BEFORE writing settings.json!
+                meta_p = _install_meta_path(cdir, cl)
+                if already_managed and meta_doc is not None and "original_statusLine" in meta_doc:
+                    orig_sl = meta_doc["original_statusLine"]
+                elif not already_managed:
+                    orig_sl = prev_sl
+                else:
+                    orig_sl = None
+                journal: dict[str, Any] = {
+                    "schema_version": 4,
+                    "client": cl,
+                    "settings_path": str(sp.resolve()),
+                    "state": "pending",
+                    "installed_command": new_cmd,
+                    "previous_installed_command": prev_cmd if already_managed else None,
+                    "original_statusLine": orig_sl,
+                    "has_original_statusLine": (not already_managed) or (meta_doc is not None and "original_statusLine" in meta_doc),
+                }
+                model.atomic_write_text(meta_p, json.dumps(journal, ensure_ascii=False) + "\n", mode=0o600)
+
+                data["statusLine"] = new_sl
+                model.atomic_write_text(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+
+                journal["state"] = "committed"
+                model.atomic_write_text(meta_p, json.dumps(journal, ensure_ascii=False) + "\n", mode=0o600)
+                entry["applied"] = True
+            return entry
+
         if apply:
-            sp.parent.mkdir(parents=True, exist_ok=True)
-            if exists and not already_managed:
-                bak = sp.with_name(f"{sp.name}.vagaa-hud.bak")
-                shutil.copy2(sp, bak)
-                entry["backup"] = str(bak)
-            data["statusLine"] = new_sl
-            model.atomic_write_text(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=0o600)
-            # Commit install metadata ONLY AFTER settings.json write succeeds so interrupted upgrades never break rollback
-            meta_p = _install_meta_path(cdir, cl)
-            if not already_managed:
-                model.atomic_write_text(
-                    meta_p,
-                    json.dumps(
-                        {
-                            "schema_version": 3,
-                            "client": cl,
-                            "settings_path": str(sp.resolve()),
-                            "installed_command": new_cmd,
-                            "original_statusLine": prev_sl,
-                        },
-                        ensure_ascii=False,
-                    )
-                    + "\n",
-                    mode=0o600,
-                )
-            elif meta_doc is not None:
-                meta_doc["installed_command"] = new_cmd
-                meta_doc["settings_path"] = str(sp.resolve())
-                model.atomic_write_text(meta_p, json.dumps(meta_doc, ensure_ascii=False) + "\n", mode=0o600)
-            entry["applied"] = True
-        report.append(entry)
+            with _client_install_lock(cdir, cl):
+                report.append(_process_one())
+        else:
+            report.append(_process_one())
     return report
 
 
@@ -286,46 +410,57 @@ def uninstall_statusline(
     settings_override: dict[str, Path] | None = None,
     cache_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Remove vagaa-hud-line ONLY when current command is verified plugin-managed; restore exact original."""
+    """Remove vagaa-hud-line ONLY when current command is verified plugin-managed; restore exact original object."""
     cdir = cache_dir or model.default_cache_dir()
     tramp = str(trampoline_path(cdir))
     extra_managed = (str(_hud_line_script()),)
     report: list[dict[str, Any]] = []
     for cl in clients:
         sp = (settings_override or {}).get(cl) or _settings_path(cl)
-        if not sp.exists():
-            report.append({"client": cl, "path": str(sp), "status": "missing", "applied": False})
-            continue
-        data = json.loads(sp.read_text(encoding="utf-8"))
-        prev_sl = data.get("statusLine")
-        prev_cmd = prev_sl.get("command") if isinstance(prev_sl, dict) else ""
-        meta_doc = _load_install_meta(cdir, cl, sp)
-        if not _is_plugin_managed_command(prev_cmd, tramp, meta_doc, extra_managed_paths=extra_managed):
-            report.append({"client": cl, "path": str(sp), "status": "unchanged", "applied": False})
-            continue
-        restored: dict[str, Any] | None = None
-        if meta_doc and "original_statusLine" in meta_doc and meta_doc.get("installed_command") in (None, prev_cmd):
-            orig_obj = meta_doc["original_statusLine"]
-            if isinstance(orig_obj, dict):
-                restored = orig_obj
-        if restored is None:
-            wrapped = _extract_wrapped_cmd(prev_cmd)
-            if wrapped:
-                restored = dict(prev_sl) if isinstance(prev_sl, dict) else {"type": "command"}
-                restored["command"] = wrapped
-        entry = {"client": cl, "path": str(sp), "previous": prev_sl, "restored": restored, "applied": False}
+
+        def _process_uninstall() -> dict[str, Any]:
+            if not sp.exists():
+                return {"client": cl, "path": str(sp), "status": "missing", "applied": False}
+            data = json.loads(sp.read_text(encoding="utf-8"))
+            prev_sl = data.get("statusLine")
+            prev_cmd = prev_sl.get("command") if isinstance(prev_sl, dict) else ""
+            meta_doc = _load_install_meta(cdir, cl, sp)
+            if not _is_plugin_managed_command(prev_cmd, tramp, meta_doc, extra_managed_paths=extra_managed):
+                return {"client": cl, "path": str(sp), "status": "unchanged", "applied": False}
+
+            restored: dict[str, Any] | None = None
+            used_journal_original = False
+            if meta_doc and "original_statusLine" in meta_doc and meta_doc.get("has_original_statusLine", True):
+                known_cmds = {meta_doc.get("installed_command"), meta_doc.get("previous_installed_command"), None}
+                if prev_cmd in known_cmds:
+                    used_journal_original = True
+                    orig_obj = meta_doc["original_statusLine"]
+                    if isinstance(orig_obj, dict):
+                        restored = orig_obj
+            if not used_journal_original and restored is None:
+                wrapped = _extract_wrapped_cmd(prev_cmd, hud_line_path=tramp, extra_managed_paths=extra_managed)
+                if wrapped:
+                    restored = dict(prev_sl) if isinstance(prev_sl, dict) else {"type": "command"}
+                    restored["command"] = wrapped
+            entry = {"client": cl, "path": str(sp), "previous": prev_sl, "restored": restored, "applied": False}
+            if apply:
+                if restored is not None:
+                    data["statusLine"] = restored
+                else:
+                    data.pop("statusLine", None)
+                model.atomic_write_text(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+                try:
+                    os.unlink(_install_meta_path(cdir, cl))
+                except OSError:
+                    pass
+                entry["applied"] = True
+            return entry
+
         if apply:
-            if restored is not None:
-                data["statusLine"] = restored
-            else:
-                data.pop("statusLine", None)
-            model.atomic_write_text(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=0o600)
-            try:
-                os.unlink(_install_meta_path(cdir, cl))
-            except OSError:
-                pass
-            entry["applied"] = True
-        report.append(entry)
+            with _client_install_lock(cdir, cl):
+                report.append(_process_uninstall())
+        else:
+            report.append(_process_uninstall())
     return report
 
 
@@ -348,8 +483,13 @@ def run_doctor(
     if tramp.exists() and not tramp.is_symlink() and os.access(tramp, os.X_OK):
         raw_root = model.read_regular_file(root_file, max_bytes=4096)
         tramp_target = (raw_root or "").strip()
-        if tramp_target and (Path(tramp_target) / "scripts" / "vagaa-hud-line").is_file():
-            tramp_ok = True
+        if tramp_target:
+            try:
+                validate_hud_line_target(Path(tramp_target))
+            except ValueError as exc:
+                issues.append(f"跳板指向的 vagaa-hud-line 不可用（{exc}），请执行 vagaa-hud install --apply 修复")
+            else:
+                tramp_ok = True
         else:
             issues.append("跳板 current-plugin-root 缺失或指向无效目录，请执行 vagaa-hud install --apply 修复")
     else:
@@ -489,6 +629,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_wake = sub.add_parser("wake", help="Wake per-scope syncd using stored credentials (zero argv secrets)")
     p_wake.add_argument("--daemon", action="store_true", help="Spawn detached syncd in background and return immediately")
+    p_wake.add_argument("--self-wake", action="store_true", help="Background keepalive wake (NEVER hijacks another active scope)")
     p_wake.add_argument("--parent-pid", type=int, default=None, help="Bind syncd lifetime to host parent PID")
     p_wake.add_argument("--once", action="store_true", help="Poll once and exit")
     p_wake.add_argument("--config-dir", default=None, help="Override credentials config dir")
@@ -500,9 +641,9 @@ def main(argv: list[str] | None = None) -> int:
     p_modui.add_argument("--surface", default="both", choices=("terminal", "desktop", "both"))
 
     p_desk = sub.add_parser("desktop", help="Start local 127.0.0.1 companion floating HUD")
-    p_desk.add_argument("--port", type=int, default=companion.DEFAULT_PORT)
+    p_desk.add_argument("--port", type=int, default=None)
     p_desk.add_argument("--open", action="store_true", help="Open browser / app window automatically")
-    p_desk.add_argument("--demo", action="store_true", help="Serve isolated demo scope without touching active-scope")
+    p_desk.add_argument("--demo", action="store_true", help="Serve isolated demo scope without touching active-scope or global mode")
 
     p_inst = sub.add_parser("install", help="Configure CC / Sema statusLine (dry-run unless --apply)")
     p_inst.add_argument("--client", default="both", choices=("claude", "sema", "both"))
@@ -528,7 +669,13 @@ def main(argv: list[str] | None = None) -> int:
             return
         sdir = model.scope_dir(cdir, sc, create=True)
         with model.publish_lock(sdir):
-            render.write_rendered_artifacts(model.load_snapshot(cdir, scope=sc), cache_dir=cdir, scope=sc, mode_cfg=cfg)
+            render.write_rendered_artifacts(
+                model.load_snapshot(cdir, scope=sc),
+                cache_dir=cdir,
+                scope=sc,
+                mode_cfg=cfg,
+                rerender=True,
+            )
 
     if args.cmd in ("off", "mini", "ribbon", "drawer"):
         with model.publish_lock(cdir):
@@ -551,26 +698,25 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "demo":
-        with model.publish_lock(cdir):
-            if args.mode:
-                cfg = model.save_mode(mode=args.mode, cache_dir=cdir)
-            else:
-                cfg = model.load_mode(cdir)
-                if cfg["mode"] == "off":
-                    cfg = model.save_mode(mode=model.DEFAULT_MODE, cache_dir=cdir)
-        # Isolated inside scopes/demo/ — NEVER overwrites real active-scope!
+        # M6: Isolated inside scopes/demo/ — NEVER touches global hud-mode.env or real active-scope!
         sdir = model.scope_dir(cdir, "demo", create=True)
         with model.publish_lock(sdir):
+            if args.mode:
+                cfg = model.save_mode(mode=args.mode, cache_dir=cdir, scope="demo")
+            else:
+                cfg = model.load_mode(cdir, scope="demo")
+                if cfg["mode"] == "off":
+                    cfg = model.save_mode(mode=model.DEFAULT_MODE, cache_dir=cdir, scope="demo")
             snap = model.demo_snapshot()
             art = render.write_rendered_artifacts(snap, cache_dir=cdir, scope="demo", mode_cfg=cfg)
-        print("[vagaa-hud] 已写入隔离演示快照（scope=demo，不污染真实 active-scope；用 `vagaa-hud show --demo` 查看）")
+        print("[vagaa-hud] 已写入隔离演示快照（scope=demo，不修改全局模式或真实 active-scope；用 `vagaa-hud show --demo` 查看）")
         print(f"  mini   : {art['mini']}")
         print(f"  ribbon : {art['ribbon']}")
         return 0
 
     if args.cmd == "show" or args.cmd is None:
-        cfg = model.load_mode(cdir)
         use_demo = bool(getattr(args, "demo", False))
+        cfg = model.load_mode(cdir, scope="demo") if use_demo else model.load_mode(cdir)
         snap = model.load_snapshot(cdir, scope="demo") if use_demo else model.load_snapshot(cdir)
         print(render.render_terminal_drawer(snap, mode_cfg=cfg, color=not getattr(args, "no_color", False)))
         return 0
@@ -648,50 +794,63 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "wake":
         cfg_dir = Path(args.config_dir).expanduser() if args.config_dir else None
+        is_self_wake = bool(getattr(args, "self_wake", False))
         url, token, _ = creds.resolve_credentials(config_dir=cfg_dir)
         if not url or not token:
-            render.write_idle_bootstrap_artifacts(cdir, health=model.HEALTH_NO_CREDENTIALS)
+            if not is_self_wake or not model.load_active_scope_id(cdir):
+                render.write_idle_bootstrap_artifacts(cdir, health=model.HEALTH_NO_CREDENTIALS)
             return 0
         mcp_url = creds.normalize_mcp_url(url)
         scope = model.compute_scope_id(mcp_url, token)
         if not scope:
             return 0
+        # H2: Background self-wake NEVER hijacks another account's active-scope!
+        if is_self_wake:
+            cur_active = model.load_active_scope_id(cdir)
+            if cur_active and cur_active != scope:
+                return 0
         if syncd.syncd_is_running(cdir, scope):
             syncd.bump_wake_seq(cdir, scope)
             return 0
+        activate_flag = not is_self_wake
         if args.daemon:
-            payload = json.dumps(
-                {
-                    "url": mcp_url,
-                    "token": token,
-                    "cache_dir": str(cdir),
-                    "activate": True,
-                    "once": bool(args.once),
-                    "parent_pid": args.parent_pid,
-                }
-            ).encode("utf-8")
-            runner = "import sys; sys.path.insert(0, sys.argv[1]); from hud import syncd; raise SystemExit(syncd.main_from_stdin())"
-            proc = subprocess.Popen(
-                [sys.executable, "-I", "-B", "-c", runner, str(_plugin_root())],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                close_fds=True,
-            )
-            try:
-                assert proc.stdin is not None
-                proc.stdin.write(payload)
-                proc.stdin.close()
-            except OSError:
-                pass
+            sdir = model.scope_dir(cdir, scope, create=True)
+            with model.publish_lock(sdir):
+                if syncd.syncd_is_running(cdir, scope):
+                    syncd.bump_wake_seq(cdir, scope)
+                    return 0
+                payload = json.dumps(
+                    {
+                        "url": mcp_url,
+                        "token": token,
+                        "cache_dir": str(cdir),
+                        "activate": activate_flag,
+                        "once": bool(args.once),
+                        "parent_pid": args.parent_pid,
+                    }
+                ).encode("utf-8")
+                runner = "import sys; sys.path.insert(0, sys.argv[1]); from hud import syncd; raise SystemExit(syncd.main_from_stdin())"
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-B", "-c", runner, str(_plugin_root())],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+                try:
+                    assert proc.stdin is not None
+                    proc.stdin.write(payload)
+                    proc.stdin.close()
+                except OSError:
+                    pass
             return 0
         return syncd.run_syncd(
             url=mcp_url,
             token=token,
             cache_dir=cdir,
             once=bool(args.once),
-            activate=True,
+            activate=activate_flag,
             parent_pid=args.parent_pid,
         )
 
@@ -710,17 +869,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "desktop":
         scope_ovr: str | None = None
+        eff_port = args.port if args.port is not None else (companion.DEFAULT_DEMO_PORT if args.demo else companion.DEFAULT_PORT)
         if args.demo:
             scope_ovr = "demo"
-            with model.publish_lock(cdir):
-                cfg = model.load_mode(cdir)
-                if cfg["mode"] == "off":
-                    cfg = model.save_mode(mode="drawer", cache_dir=cdir)
             sdir = model.scope_dir(cdir, "demo", create=True)
             with model.publish_lock(sdir):
+                cfg = model.load_mode(cdir, scope="demo")
+                if cfg["mode"] == "off":
+                    cfg = model.save_mode(mode="drawer", cache_dir=cdir, scope="demo")
                 render.write_rendered_artifacts(model.demo_snapshot(), cache_dir=cdir, scope="demo", mode_cfg=cfg)
-        # If a companion instance is already running for this user, seamlessly mint a fresh one-time launch page!
-        existing_uri = companion.try_relaunch_existing(cdir)
+        # M6: Reuse ONLY an existing companion matching the exact same scope_override!
+        existing_uri = companion.try_relaunch_existing(cdir, scope_override=scope_ovr)
         if existing_uri:
             print(f"[vagaa-hud] 检测到已在运行的伴生浮窗，已重签一次性启动页：{existing_uri}")
             if args.open:
@@ -728,7 +887,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         return companion.serve_forever(
             cache_dir=cdir,
-            port=args.port,
+            port=eff_port,
             on_ready=(_open_browser_app if args.open else None),
             scope_override=scope_ovr,
         )

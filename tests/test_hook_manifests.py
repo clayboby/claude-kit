@@ -94,7 +94,8 @@ class HookManifestTests(unittest.TestCase):
                                 )
                                 self.assertEqual(result.returncode, 0, result.stderr)
                                 if "hud-wake.sh" in hook["command"]:
-                                    self.assertEqual(result.stdout.strip(), "")
+                                    # Strict zero-byte stdout assertion (not .strip()!)
+                                    self.assertEqual(result.stdout, "")
                                 elif event == "SessionStart":
                                     self.assertIn("not configured", result.stdout)
                                 else:
@@ -104,20 +105,40 @@ class HookManifestTests(unittest.TestCase):
                                     )
 
     def test_fetch_matcher_covers_both_server_names_and_director_outputs(self):
+        sys.path.insert(0, str(ROOT / "plugins" / "vagaa-media"))
+        from hud import model as hud_model
+
         hooks = json.loads((ROOT / "plugins/vagaa-media/hooks/hooks.json").read_text())
         post_groups = hooks["hooks"]["PostToolUse"]
+        # M9: Strictly exactly 2 PostToolUse groups, each with exactly 1 command, matching shared canonical tool sets!
         self.assertEqual(len(post_groups), 2)
+        self.assertEqual(len(post_groups[0]["hooks"]), 1)
+        self.assertEqual(len(post_groups[1]["hooks"]), 1)
+
+        m0 = re.match(r"^\^mcp__\(plugin_vagaa-media_media\|media\)__\(([a-z0-9_|]+)\)\$\Z", post_groups[0]["matcher"])
+        self.assertIsNotNone(m0, post_groups[0]["matcher"])
+        tools0 = m0.group(1).split("|")
+        self.assertEqual(len(tools0), len(set(tools0)), "duplicate tools in PostToolUse[0]")
+        self.assertEqual(set(tools0), set(hud_model.ASSET_NOTIFY_HOOK_TOOLS))
+
+        m1 = re.match(r"^\^mcp__\(plugin_vagaa-media_media\|media\)__\(([a-z0-9_|]+)\)\$\Z", post_groups[1]["matcher"])
+        self.assertIsNotNone(m1, post_groups[1]["matcher"])
+        tools1 = m1.group(1).split("|")
+        self.assertEqual(len(tools1), len(set(tools1)), "duplicate tools in PostToolUse[1]")
+        self.assertEqual(set(tools1), set(hud_model.HUD_POST_HOOK_TOOLS))
+
+        pre_groups = hooks["hooks"]["PreToolUse"]
+        self.assertEqual(len(pre_groups), 1)
+        self.assertEqual(len(pre_groups[0]["hooks"]), 1)
+        mp = re.match(r"^\^mcp__\(plugin_vagaa-media_media\|media\)__\(([a-z0-9_|]+)\)\$\Z", pre_groups[0]["matcher"])
+        self.assertIsNotNone(mp, pre_groups[0]["matcher"])
+        tools_pre = mp.group(1).split("|")
+        self.assertEqual(len(tools_pre), len(set(tools_pre)), "duplicate tools in PreToolUse[0]")
+        self.assertEqual(set(tools_pre), set(hud_model.HUD_PRE_HOOK_TOOLS))
+
         pattern = re.compile(post_groups[0]["matcher"])
         for prefix in ("mcp__media__", "mcp__plugin_vagaa-media_media__"):
-            for name in (
-                "video_fetch",
-                "image_fetch",
-                "music_fetch",
-                "storyboard_fetch",
-                "director_fetch",
-                "workflow_fetch",
-                "tts",
-            ):
+            for name in hud_model.ASSET_NOTIFY_HOOK_TOOLS:
                 self.assertIsNotNone(pattern.search(prefix + name), prefix + name)
         for name in (
             "mcp__unrelated__video_fetch",
@@ -134,29 +155,13 @@ class HookManifestTests(unittest.TestCase):
         self.assertEqual([h["command"] for h in post_groups[0]["hooks"]], ['bash "${CLAUDE_PLUGIN_ROOT}/scripts/asset-notify.sh"'])
         self.assertEqual([h["command"] for h in post_groups[1]["hooks"]], ['bash "${CLAUDE_PLUGIN_ROOT}/scripts/hud-wake.sh" post'])
         hud_post_pat = re.compile(post_groups[1]["matcher"])
-        pre_pat = re.compile(hooks["hooks"]["PreToolUse"][0]["matcher"])
-        for tool in (
-            "image_submit",
-            "image_edit",
-            "image_upscale",
-            "video_submit",
-            "video_upscale",
-            "video_interpolate",
-            "character_swap",
-            "motion_animate",
-            "asset_upload",
-            "asset_again",
-            "image_status",
-            "video_status",
-            "storyboard_status",
-            "director_status",
-            "workflow_status",
-            "job_wait",
-            "jobs_list",
+        for bad_hud_tool in (
+            "mcp__unrelated__image_edit",
+            "mcp__media__assets_search",
+            "mcp__plugin_vagaa-media_media__ocr",
+            "mcp__plugin_vagaa-media_media__image_edit_extra",
         ):
-            full = "mcp__plugin_vagaa-media_media__" + tool
-            self.assertIsNotNone(pre_pat.search(full), f"PreToolUse missing {tool}")
-            self.assertIsNotNone(hud_post_pat.search(full), f"PostToolUse[1] missing {tool}")
+            self.assertIsNone(hud_post_pat.search(bad_hud_tool), bad_hud_tool)
 
         # Sensitive token declaration MUST remain intact in plugin.json
         pj = json.loads((ROOT / "plugins/vagaa-media/.claude-plugin/plugin.json").read_text(encoding="utf-8"))

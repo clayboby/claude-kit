@@ -59,50 +59,197 @@ def _emit_json(obj: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
-def _parse_png_dims(header: bytes) -> tuple[int | None, int | None]:
-    if len(header) >= 24 and header[:8] == b"\x89PNG\r\n\x1a\n" and header[12:16] == b"IHDR":
-        w, h = struct.unpack(">II", header[16:24])
-        if w > 0 and h > 0:
-            return (int(w), int(h))
-    return (None, None)
-
-
-def _parse_jpeg_dims(path: Path) -> tuple[int | None, int | None]:
-    """Read SOF marker dimensions from a JPEG stream (bounded to first 256 KiB)."""
+def _validate_png_stream(path: Path) -> tuple[bool, int | None, int | None, str, str]:
+    """Streaming PNG chunk boundary + CRC32 validator (O(1) memory, detects mid-stream corruption)."""
     try:
         with path.open("rb") as fh:
-            data = fh.read(256 * 1024)
-    except OSError:
-        return (None, None)
-    if len(data) < 4 or data[:2] != b"\xff\xd8":
-        return (None, None)
-    i = 2
-    n = len(data)
-    while i + 4 <= n:
-        if data[i] != 0xFF:
-            i += 1
-            continue
-        while i < n and data[i] == 0xFF:
-            i += 1
-        if i >= n:
-            break
-        marker = data[i]
-        i += 1
-        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
-            continue
-        if i + 2 > n:
-            break
-        seg_len = struct.unpack(">H", data[i : i + 2])[0]
-        if seg_len < 2 or i + seg_len > n:
-            break
-        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
-            if seg_len >= 7:
-                h, w = struct.unpack(">HH", data[i + 3 : i + 7])
-                if w > 0 and h > 0:
-                    return (int(w), int(h))
-            break
-        i += seg_len
-    return (None, None)
+            sig = fh.read(8)
+            if sig != b"\x89PNG\r\n\x1a\n":
+                return (False, None, None, "corrupted_png", "Invalid PNG signature")
+
+            width: int | None = None
+            height: int | None = None
+            seen_ihdr = False
+            seen_idat = False
+            seen_iend = False
+            chunk_idx = 0
+
+            while True:
+                hdr = fh.read(8)
+                if not hdr:
+                    break
+                if len(hdr) < 8:
+                    return (False, width, height, "truncated_png", "Truncated PNG chunk header")
+                length = struct.unpack(">I", hdr[:4])[0]
+                ctype = hdr[4:8]
+                if length > 0x7FFFFFFF:
+                    return (False, width, height, "corrupted_png", "Invalid PNG chunk length")
+
+                if chunk_idx == 0:
+                    if ctype != b"IHDR" or length != 13:
+                        return (False, None, None, "corrupted_png", "PNG missing valid leading IHDR chunk")
+                    seen_ihdr = True
+                elif ctype == b"IDAT":
+                    seen_idat = True
+
+                crc = zlib.crc32(ctype)
+                ihdr_buf = bytearray() if ctype == b"IHDR" else None
+                remaining = length
+                while remaining > 0:
+                    part = fh.read(min(CHUNK_SIZE, remaining))
+                    if not part:
+                        return (False, width, height, "truncated_png", f"Truncated PNG {ctype.decode('ascii', errors='replace')} chunk data")
+                    crc = zlib.crc32(part, crc)
+                    if ihdr_buf is not None:
+                        ihdr_buf.extend(part)
+                    remaining -= len(part)
+
+                crc_bytes = fh.read(4)
+                if len(crc_bytes) < 4:
+                    return (False, width, height, "truncated_png", f"Truncated PNG {ctype.decode('ascii', errors='replace')} chunk CRC")
+                expected_crc = struct.unpack(">I", crc_bytes)[0]
+                if (crc & 0xFFFFFFFF) != expected_crc:
+                    return (
+                        False,
+                        width,
+                        height,
+                        "corrupted_png",
+                        f"PNG chunk {ctype.decode('ascii', errors='replace')} CRC32 mismatch",
+                    )
+
+                if ihdr_buf is not None:
+                    w, h = struct.unpack(">II", ihdr_buf[:8])
+                    if w <= 0 or h <= 0:
+                        return (False, None, None, "corrupted_png", "PNG IHDR contains non-positive dimensions")
+                    width, height = int(w), int(h)
+
+                chunk_idx += 1
+                if ctype == b"IEND":
+                    if length != 0:
+                        return (False, width, height, "corrupted_png", "PNG IEND chunk has non-zero length")
+                    seen_iend = True
+                    break
+
+            if not seen_ihdr:
+                return (False, None, None, "corrupted_png", "PNG missing IHDR chunk")
+            if not seen_iend:
+                return (False, width, height, "truncated_png", "Truncated or corrupted PNG stream (missing IEND trailer)")
+            if not seen_idat:
+                return (False, width, height, "corrupted_png", "PNG stream contains no IDAT image data")
+            return (True, width, height, "", "")
+    except OSError as exc:
+        return (False, None, None, "read_error", f"Failed reading PNG stream: {exc.strerror or exc}")
+
+
+_JPEG_SOF_MARKERS = frozenset({0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF})
+
+
+def _validate_jpeg_stream(path: Path) -> tuple[bool, int | None, int | None, int, str, str]:
+    """Streaming JPEG marker & segment-length parser (supports >256 KiB APP/EXIF, progressive scans, and trailing bytes).
+
+    Trailing bytes policy: once a valid entropy-coded scan terminates with an authentic ``FF D9`` EOI
+    marker, any trailing container/camera trailer bytes after EOI are permitted and reported via
+    ``trailing_bytes`` rather than falsely rejected as truncation. Missing SOF dimensions with a valid
+    SOI->SOS->EOI stream remain valid with ``(None, None)`` dimensions.
+    """
+    try:
+        file_size = os.stat(path).st_size
+        with path.open("rb") as fh:
+            soi = fh.read(2)
+            if soi != b"\xff\xd8":
+                return (False, None, None, 0, "corrupted_jpeg", "Invalid JPEG SOI signature")
+
+            width: int | None = None
+            height: int | None = None
+            seen_sos = False
+            pending_marker: int | None = None
+
+            while True:
+                if pending_marker is not None:
+                    marker = pending_marker
+                    pending_marker = None
+                else:
+                    b = fh.read(1)
+                    if not b:
+                        return (False, width, height, 0, "truncated_jpeg", "Truncated JPEG stream before EOI marker")
+                    if b[0] != 0xFF:
+                        return (False, width, height, 0, "corrupted_jpeg", "Unexpected non-marker byte in JPEG header")
+                    while True:
+                        b = fh.read(1)
+                        if not b:
+                            return (False, width, height, 0, "truncated_jpeg", "Truncated JPEG marker prefix")
+                        if b[0] != 0xFF:
+                            marker = b[0]
+                            break
+
+                if marker == 0x00:
+                    return (False, width, height, 0, "corrupted_jpeg", "Invalid stuffed 0xFF00 outside JPEG entropy scan")
+                if marker == 0xD9:  # EOI
+                    if not seen_sos:
+                        return (False, width, height, 0, "corrupted_jpeg", "JPEG terminated at EOI before any SOS image scan")
+                    trailing = max(0, file_size - fh.tell())
+                    return (True, width, height, trailing, "", "")
+                if marker == 0xD8:
+                    return (False, width, height, 0, "corrupted_jpeg", "Unexpected duplicate SOI marker inside JPEG")
+                if marker == 0x01 or (0xD0 <= marker <= 0xD7):
+                    continue
+
+                len_bytes = fh.read(2)
+                if len(len_bytes) < 2:
+                    return (False, width, height, 0, "truncated_jpeg", "Truncated JPEG segment length")
+                seg_len = struct.unpack(">H", len_bytes)[0]
+                if seg_len < 2:
+                    return (False, width, height, 0, "corrupted_jpeg", "Invalid JPEG segment length (< 2)")
+                payload_len = seg_len - 2
+                cur_pos = fh.tell()
+                if cur_pos + payload_len > file_size:
+                    return (False, width, height, 0, "truncated_jpeg", "Truncated JPEG segment payload")
+
+                if marker in _JPEG_SOF_MARKERS:
+                    payload = fh.read(payload_len)
+                    if len(payload) < payload_len:
+                        return (False, width, height, 0, "truncated_jpeg", "Truncated JPEG SOF segment")
+                    if payload_len >= 5 and width is None and height is None:
+                        h, w = struct.unpack(">HH", payload[1:5])
+                        if w > 0 and h > 0:
+                            width, height = int(w), int(h)
+                else:
+                    # Skip arbitrarily large APP/EXIF/ICC/DQT/DHT/SOS header segments without 256 KiB cap
+                    fh.seek(cur_pos + payload_len)
+
+                if marker == 0xDA:  # SOS -> scan entropy-coded data until next non-stuffed/non-RST marker
+                    seen_sos = True
+                    saw_ff = False
+                    found_next_marker = False
+                    while not found_next_marker:
+                        chunk_start = fh.tell()
+                        buf = fh.read(CHUNK_SIZE)
+                        if not buf:
+                            return (False, width, height, 0, "truncated_jpeg", "Truncated or corrupted JPEG stream (missing FF D9 EOI marker)")
+                        i = 0
+                        n = len(buf)
+                        while i < n:
+                            if saw_ff:
+                                cur = buf[i]
+                                if cur == 0xFF:
+                                    i += 1
+                                    continue
+                                saw_ff = False
+                                if cur == 0x00 or (0xD0 <= cur <= 0xD7):
+                                    i += 1
+                                    continue
+                                # Real marker encountered (EOI 0xD9 or next progressive scan/table marker)
+                                pending_marker = cur
+                                fh.seek(chunk_start + i + 1)
+                                found_next_marker = True
+                                break
+                            idx = buf.find(b"\xff", i)
+                            if idx == -1:
+                                break
+                            saw_ff = True
+                            i = idx + 1
+    except OSError as exc:
+        return (False, None, None, 0, "read_error", f"Failed reading JPEG stream: {exc.strerror or exc}")
 
 
 def inspect_media_file(path: Path) -> dict[str, Any]:
@@ -158,26 +305,17 @@ def inspect_media_file(path: Path) -> dict[str, Any]:
     width: int | None = None
     height: int | None = None
 
+    trailing_bytes = 0
     if head_b.startswith(b"\x89PNG\r\n\x1a\n"):
         mime = "image/png"
-        width, height = _parse_png_dims(head_b)
-        # PNG must terminate with IEND chunk (\x00\x00\x00\x00IEND\xaeB`\x82)
-        if b"IEND\xaeB`\x82" not in tail_b and b"\x00\x00\x00\x00IEND" not in tail_b:
-            return {
-                "ok": False,
-                "error_code": "truncated_png",
-                "error": "Truncated or corrupted PNG stream (missing IEND trailer)",
-            }
-    elif head_b.startswith(b"\xff\xd8\xff"):
+        ok_png, width, height, err_code, err_msg = _validate_png_stream(path)
+        if not ok_png:
+            return {"ok": False, "error_code": err_code, "error": err_msg}
+    elif head_b.startswith(b"\xff\xd8"):
         mime = "image/jpeg"
-        stripped_tail = tail_b.rstrip(b"\x00")
-        if not stripped_tail.endswith(b"\xff\xd9"):
-            return {
-                "ok": False,
-                "error_code": "truncated_jpeg",
-                "error": "Truncated or corrupted JPEG stream (missing FF D9 EOI marker)",
-            }
-        width, height = _parse_jpeg_dims(path)
+        ok_jpg, width, height, trailing_bytes, err_code, err_msg = _validate_jpeg_stream(path)
+        if not ok_jpg:
+            return {"ok": False, "error_code": err_code, "error": err_msg}
     elif len(head_b) >= 12 and head_b[:4] == b"RIFF" and head_b[8:12] == b"WEBP":
         mime = "image/webp"
         riff_len = struct.unpack("<I", head_b[4:8])[0]
@@ -208,7 +346,7 @@ def inspect_media_file(path: Path) -> dict[str, Any]:
             "error": f"File extension {ext} does not match recognized image magic bytes",
         }
 
-    return {
+    out_meta: dict[str, Any] = {
         "ok": True,
         "sha256": h.hexdigest(),
         "size_bytes": size_bytes,
@@ -216,6 +354,9 @@ def inspect_media_file(path: Path) -> dict[str, Any]:
         "width": width,
         "height": height,
     }
+    if trailing_bytes > 0:
+        out_meta["trailing_bytes"] = trailing_bytes
+    return out_meta
 
 
 def _open_http_connection(target_url: str, *, timeout: float) -> tuple[http.client.HTTPConnection, str]:
@@ -344,7 +485,7 @@ def upload_file(
                 headers=headers,
                 timeout_s=timeout_s,
             )
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             if attempt < 2:
                 time.sleep(0.4 * (attempt + 1))
                 continue
@@ -409,7 +550,8 @@ def upload_file(
     if notify_hud:
         try:
             cdir = cache_dir or model.default_cache_dir()
-            scope = model.load_active_scope_id(cdir) or model.compute_scope_id(mcp_url, token)
+            # Strictly write receipt ONLY into the scope computed from THIS request's URL + token
+            scope = model.compute_scope_id(mcp_url, token)
             if scope:
                 syncd.record_upload_receipt(
                     {
@@ -431,48 +573,108 @@ def upload_file(
     return (0, result)
 
 
+def _doc_matches_job_id(doc: dict[str, Any], job_id: str) -> bool:
+    """Verify a status response actually corresponds to the requested job/run ID."""
+    ids = [
+        str(doc.get(k) or "").strip()
+        for k in ("job_id", "run_id", "id")
+        if isinstance(doc.get(k), str) and str(doc.get(k)).strip()
+    ]
+    if not ids:
+        return True
+    return job_id in ids
+
+
+def _extract_final_asset_id(doc: dict[str, Any], *, tool_name: str) -> str:
+    """Extract only explicit final artifact asset_id (never mistake per-shot clips for final film)."""
+    for key in ("final_asset_id", "output_asset_id", "asset_id"):
+        aid = model.sanitize_id(doc.get(key))
+        if aid and aid.startswith("as-"):
+            return aid
+    for container_key in ("final", "output"):
+        sub = doc.get(container_key)
+        if isinstance(sub, dict):
+            aid = model.sanitize_id(sub.get("asset_id"))
+            if aid and aid.startswith("as-"):
+                return aid
+
+    # Never fall back to `shots[]` (those are per-shot intermediates, not the final assembled film).
+    # For workflow/director outputs, inspect `artifacts[]` only for explicit final marker or single artifact.
+    if tool_name in ("workflow_status", "director_status") and not doc.get("shots"):
+        arts = doc.get("artifacts")
+        if isinstance(arts, list) and arts:
+            for item in arts:
+                if isinstance(item, dict) and (
+                    item.get("is_final") is True
+                    or str(item.get("role") or "").lower() == "final"
+                    or str(item.get("kind") or "").lower() == "final"
+                ):
+                    aid = model.sanitize_id(item.get("asset_id"))
+                    if aid and aid.startswith("as-"):
+                        return aid
+            if len(arts) == 1 and isinstance(arts[0], dict):
+                aid = model.sanitize_id(arts[0].get("asset_id"))
+                if aid and aid.startswith("as-"):
+                    return aid
+    return ""
+
+
+def _probes_for_job_id(job_id: str) -> list[tuple[str, dict[str, Any]]]:
+    """Map real media-mcp job/run ID prefixes (and legacy shorthands) to MCP status tools."""
+    if job_id.startswith(("image-", "img-")):
+        return [("image_status", {"job_id": job_id})]
+    if job_id.startswith(("video-", "vid-")):
+        return [("video_status", {"job_id": job_id}), ("workflow_status", {"job_id": job_id})]
+    if job_id.startswith(("music-", "mus-")):
+        return [("music_status", {"job_id": job_id})]
+    if job_id.startswith(("run-", "storyboard-", "sb-")):
+        return [("storyboard_status", {"run_id": job_id}), ("director_status", {"run_id": job_id})]
+    if job_id.startswith(("director-", "dir-")):
+        return [("director_status", {"run_id": job_id}), ("workflow_status", {"job_id": job_id})]
+    if job_id.startswith(("workflow-", "wf-", "chain-")):
+        return [
+            ("workflow_status", {"job_id": job_id}),
+            ("director_status", {"run_id": job_id}),
+            ("storyboard_status", {"run_id": job_id}),
+        ]
+    if job_id.startswith("shot-"):
+        return [("video_status", {"job_id": job_id}), ("workflow_status", {"job_id": job_id})]
+    return [
+        ("image_status", {"job_id": job_id}),
+        ("video_status", {"job_id": job_id}),
+        ("music_status", {"job_id": job_id}),
+        ("workflow_status", {"job_id": job_id}),
+        ("storyboard_status", {"run_id": job_id}),
+        ("director_status", {"run_id": job_id}),
+    ]
+
+
 def _resolve_asset_id_from_job(mcp_url: str, token: str, job_id: str) -> str:
     client = syncd.StreamableMcpClient(mcp_url, token, timeout_s=15.0)
-    probes: list[tuple[str, dict[str, Any]]] = []
-    if job_id.startswith("sb-"):
-        probes.append(("storyboard_status", {"run_id": job_id}))
-    elif job_id.startswith("dir-"):
-        probes.append(("director_status", {"run_id": job_id}))
-    elif job_id.startswith("wf-"):
-        probes.append(("workflow_status", {"job_id": job_id}))
-    elif job_id.startswith("vid-"):
-        probes.append(("video_status", {"job_id": job_id}))
-    else:
-        probes.append(("image_status", {"job_id": job_id}))
-        probes.append(("workflow_status", {"job_id": job_id}))
-    for t_name, t_args in probes:
+    for t_name, t_args in _probes_for_job_id(job_id):
         try:
             doc = client.call_tool(t_name, t_args)
-        except syncd.PermanentAuthError:
-            raise
-        if isinstance(doc, dict):
-            aid = model.sanitize_id(doc.get("asset_id"))
+        except syncd.PermanentAuthError as exc:
+            if exc.is_token_invalid:
+                raise
+            # Scope-limited token may lack e.g. workflow.raw while holding director scope -> try next probe
+            continue
+        if isinstance(doc, dict) and _doc_matches_job_id(doc, job_id):
+            aid = _extract_final_asset_id(doc, tool_name=t_name)
             if aid:
                 return aid
-            for lst_key in ("artifacts", "shots"):
-                lst = doc.get(lst_key)
-                if isinstance(lst, list):
-                    for item in lst:
-                        if isinstance(item, dict):
-                            aid2 = model.sanitize_id(item.get("asset_id"))
-                            if aid2:
-                                return aid2
-    # Fallback: scan jobs_list
+    # Fallback: scan jobs_list with exact job_id identity verification
     try:
         jlist = client.call_tool("jobs_list", {"limit": 30})
     except syncd.PermanentAuthError:
         raise
     if isinstance(jlist, dict) and isinstance(jlist.get("jobs"), list):
         for j in jlist["jobs"]:
-            if isinstance(j, dict) and str(j.get("job_id") or j.get("id") or "") == job_id:
-                aid = model.sanitize_id(j.get("asset_id"))
-                if aid:
-                    return aid
+            if isinstance(j, dict) and _doc_matches_job_id(j, job_id):
+                if str(j.get("job_id") or j.get("run_id") or j.get("id") or "") == job_id:
+                    aid = _extract_final_asset_id(j, tool_name="jobs_list")
+                    if aid:
+                        return aid
     return ""
 
 
@@ -541,13 +743,46 @@ def fetch_asset(
                     "error": f"Refused HTTP {status} redirect on credentialed download",
                 },
             )
-        if status < 200 or status >= 300:
+        if status == 206:
+            return (
+                1,
+                {
+                    "ok": False,
+                    "error_code": "unexpected_partial_content",
+                    "status": status,
+                    "error": "Refused unexpected HTTP 206 Partial Content response",
+                },
+            )
+        if status != 200:
             err_body = resp.read(4096).decode("utf-8", errors="replace")
             code = "auth_failed" if status == 401 else ("forbidden" if status == 403 else f"http_{status}")
             return (1, {"ok": False, "error_code": code, "status": status, "error": model.sanitize_error(err_body or f"HTTP {status}", 120)})
 
         mime = (resp.getheader("Content-Type") or "application/octet-stream").split(";", 1)[0].strip().lower()
         expected_sha = (resp.getheader("X-Media-SHA256") or resp.getheader("X-Content-SHA256") or "").strip().lower()
+        raw_cl = resp.getheader("Content-Length")
+        expected_len: int | None = None
+        if raw_cl is not None:
+            raw_cl_s = raw_cl.strip()
+            if not raw_cl_s.isdigit():
+                return (
+                    1,
+                    {
+                        "ok": False,
+                        "error_code": "invalid_content_length",
+                        "error": "Server returned malformed Content-Length header",
+                    },
+                )
+            expected_len = int(raw_cl_s)
+            if expected_len <= 0:
+                return (
+                    1,
+                    {
+                        "ok": False,
+                        "error_code": "empty_response",
+                        "error": "Server declared empty (0-byte) asset body",
+                    },
+                )
 
         if out_path is not None:
             dest = out_path.expanduser().resolve()
@@ -582,13 +817,29 @@ def fetch_asset(
             if fd >= 0:
                 os.close(fd)
 
+        if expected_len is not None and total != expected_len:
+            return (
+                1,
+                {
+                    "ok": False,
+                    "error_code": "truncated_download",
+                    "expected_bytes": expected_len,
+                    "received_bytes": total,
+                    "error": f"Downloaded size ({total} B) did not match Content-Length ({expected_len} B)",
+                },
+            )
+        if total <= 0:
+            return (
+                1,
+                {
+                    "ok": False,
+                    "error_code": "empty_response",
+                    "error": "Downloaded asset stream was empty (0 bytes)",
+                },
+            )
+
         actual_sha = h.hexdigest()
         if expected_sha and actual_sha != expected_sha:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            tmp_path = None
             return (
                 1,
                 {
@@ -611,7 +862,16 @@ def fetch_asset(
                 "mime": mime,
             },
         )
-    except OSError as exc:
+    except http.client.IncompleteRead as exc:
+        return (
+            1,
+            {
+                "ok": False,
+                "error_code": "truncated_download",
+                "error": f"Download stream interrupted before completion: {exc}",
+            },
+        )
+    except (OSError, http.client.HTTPException) as exc:
         return (1, {"ok": False, "error_code": "network_error", "error": f"Fetch failed: {exc}"})
     finally:
         conn.close()
@@ -832,30 +1092,32 @@ def diff_images(
                 backend = "stdlib-png"
 
     if not backend:
-        # Pure stdlib byte-level degraded fallback when Pillow is absent and inputs aren't same-size PNGs
+        # Honest failure when pixel decoding is unavailable (never impersonate rgb_mae with file byte diffs,
+        # and never silently report ok:true when --out was requested without producing a triptych!)
         b1 = before_path.read_bytes()
         b2 = after_path.read_bytes()
         n_min = min(len(b1), len(b2))
         n_max = max(len(b1), len(b2), 1)
-        diff_sum = sum(abs(b1[i] - b2[i]) for i in range(n_min)) + (n_max - n_min) * 255
-        high_cnt = sum(1 for i in range(n_min) if abs(b1[i] - b2[i]) > DIFF_HIGH_THRESHOLD) + (n_max - n_min)
-        mae = diff_sum / float(n_max)
+        diff_bytes = sum(1 for i in range(n_min) if b1[i] != b2[i]) + (n_max - n_min)
         return (
-            0,
+            1,
             {
-                "ok": True,
+                "ok": False,
+                "error_code": "pixel_decode_unsupported",
+                "error": (
+                    "Pixel diff requires Pillow for non-PNG or mismatched-dimension images "
+                    "(cannot compute RGB MAE or render triptych without pixel decoding)"
+                ),
                 "before": str(before_path.resolve()),
                 "after": str(after_path.resolve()),
                 "out": None,
+                "requested_out": str(out_path.expanduser().resolve()) if out_path is not None else None,
                 "width": None,
                 "height": None,
-                "rgb_mae": round(mae, 4),
-                "rgb_mae_norm": round(mae / 255.0, 6),
-                "high_diff_ratio": round(high_cnt / float(n_max), 6),
-                "threshold": DIFF_HIGH_THRESHOLD,
-                "backend": "stdlib-fallback",
-                "pillow_unavailable": True,
-                "note": "Pillow not installed; fell back to byte-level metrics without triptych image",
+                "byte_equal": b1 == b2,
+                "byte_diff_ratio": round(diff_bytes / float(n_max), 6),
+                "backend": "unsupported",
+                "pillow_unavailable": pil_image is None,
             },
         )
 
