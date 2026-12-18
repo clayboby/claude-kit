@@ -858,30 +858,40 @@ def _clear_legacy_probe_ok(cache_dir: Path, scope_override: str | None) -> None:
         pass
 
 
+def current_lifecycle_lock_fd(cache_dir: Path | None = None, scope_override: str | None = None) -> int | None:
+    """Return the currently held lifecycle lock FD for `(cache_dir, scope_override)` on this thread, if any."""
+    cdir = (cache_dir or model.default_cache_dir()).expanduser().resolve()
+    lock_key = str(_lifecycle_lock_path(cdir, scope_override).resolve())
+    held: dict[str, int] | None = getattr(_HELD_LIFECYCLE_LOCKS, "fds", None)
+    if not held:
+        return None
+    return held.get(lock_key)
+
+
 @contextmanager
 def companion_lifecycle_lock(cache_dir: Path | None = None, scope_override: str | None = None) -> Iterator[Path]:
-    """Per-scope exclusive flock serializing discover -> start -> wait_ready -> stop transitions."""
+    """Per-scope exclusive flock serializing discover -> start -> wait_ready -> stop transitions.
+
+    Releases the lock solely by `os.close(fd)` (WITHOUT `LOCK_UN`) so a spawned companion child
+    that inherited `fd` via `pass_fds` retains the exact same `flock` until its registry is committed.
+    """
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
     lock_path = _lifecycle_lock_path(cdir, scope_override)
     lock_key = str(lock_path.resolve())
-    held: set[str] | None = getattr(_HELD_LIFECYCLE_LOCKS, "keys", None)
+    held: dict[str, int] | None = getattr(_HELD_LIFECYCLE_LOCKS, "fds", None)
     if held is None:
-        held = set()
-        _HELD_LIFECYCLE_LOCKS.keys = held
+        held = {}
+        _HELD_LIFECYCLE_LOCKS.fds = held
     if lock_key in held:
         yield lock_path
         return
     fd = model.open_lock_fd(lock_path)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        held.add(lock_key)
+        held[lock_key] = fd
         yield lock_path
     finally:
-        held.discard(lock_key)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
+        held.pop(lock_key, None)
         os.close(fd)
 
 
@@ -2328,24 +2338,44 @@ def serve_forever(
     port: int = DEFAULT_PORT,
     on_ready: Any = None,
     scope_override: str | None = None,
+    hold_lock_fd: int | None = None,
 ) -> int:
-    cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
-    srv, serve_thread, record, file_url = start_bound_server_ready(
-        cache_dir=cdir, port=port, scope_override=scope_override
+    lock_fd_open = (
+        hold_lock_fd
+        if (isinstance(hold_lock_fd, int) and not isinstance(hold_lock_fd, bool) and hold_lock_fd >= 0)
+        else None
     )
-    actual_port = int(record["port"])
-    control_secret = str(record["control_secret"])
-    launcher = Path(str(record["launcher"]))
+
+    def _release_inherited_lock_fd() -> None:
+        nonlocal lock_fd_open
+        if lock_fd_open is not None:
+            fd_to_close = lock_fd_open
+            lock_fd_open = None
+            try:
+                os.close(fd_to_close)
+            except OSError:
+                pass
+
     try:
-        _write_companion_registry(cdir, record, scope_override=scope_override)
-        print(
-            f"vagaa-media 伴生暗房浮窗已就绪：127.0.0.1:{actual_port}（一次性启动页 {launcher}，0600 仅本用户可读）",
-            flush=True,
+        cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
+        srv, serve_thread, record, file_url = start_bound_server_ready(
+            cache_dir=cdir, port=port, scope_override=scope_override
         )
-    except BaseException:
-        shutdown_bound_server(srv, serve_thread)
-        _cleanup_companion_registry_if_owner(cdir, control_secret, scope_override=scope_override)
-        raise
+        actual_port = int(record["port"])
+        control_secret = str(record["control_secret"])
+        launcher = Path(str(record["launcher"]))
+        try:
+            _write_companion_registry(cdir, record, scope_override=scope_override)
+            print(
+                f"vagaa-media 伴生暗房浮窗已就绪：127.0.0.1:{actual_port}（一次性启动页 {launcher}，0600 仅本用户可读）",
+                flush=True,
+            )
+        except BaseException:
+            shutdown_bound_server(srv, serve_thread)
+            _cleanup_companion_registry_if_owner(cdir, control_secret, scope_override=scope_override)
+            raise
+    finally:
+        _release_inherited_lock_fd()
 
     return wait_and_cleanup_server(
         srv,

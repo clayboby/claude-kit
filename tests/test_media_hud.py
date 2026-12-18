@@ -4777,6 +4777,357 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                 companion.stop_companion(proj_a / ".hud", scope_override="demo")
                 companion.stop_companion(proj_b / ".hud", scope_override="demo")
 
+    def test_astra_r5_all_3_regressions(self):
+        """R5 regressions: 0b05f6f legacy trampoline upgrade (old dir intact & deleted),
+        child-inherited lifecycle lock FD across parent kill, and os.link atomic publish + non-blocking --stop."""
+        import fcntl
+        import hashlib
+        import io
+        import shutil
+        import socket
+        from unittest import mock
+
+        hud_bin = str(PLUGIN_ROOT / "scripts" / "vagaa-hud")
+
+        def _free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return int(s.getsockname()[1])
+
+        baseline_0b_tramp = cli._TRAMPOLINE_SCRIPT.replace(
+            '# Versionless stable trampoline for vagaa-media HUD (immutable O_EXCL; reads ../.vagaa-hud-meta/current-plugin-root).\n'
+            'set -eu\n'
+            'SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"\n'
+            'SELF_CACHE="$(CDPATH= cd -- "$SELF_DIR/.." && pwd -P)"\n'
+            'CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-$SELF_CACHE}"\n'
+            'ROOT_FILE="$SELF_CACHE/.vagaa-hud-meta/current-plugin-root"',
+            '# Versionless stable trampoline for vagaa-media HUD (auto-updated on SessionStart).\n'
+            'set -eu\n'
+            'SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"\n'
+            'CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-$(CDPATH= cd -- "$SELF_DIR/.." && pwd -P)}"\n'
+            'ROOT_FILE="$SELF_DIR/current-plugin-root"',
+        )
+        self.assertEqual(
+            hashlib.sha256(baseline_0b_tramp.encode("utf-8")).hexdigest(),
+            "370399ca4bb6eb97725f30bebcb23f6657ab45ce2fe573a06c763c9c4fa51ad7",
+        )
+
+        def _seed_0b05f6f_cache(cdir: Path, old_root: Path) -> None:
+            bdir = cdir / "bin"
+            bdir.mkdir(parents=True, mode=0o700)
+            os.chmod(cdir, 0o700)
+            os.chmod(bdir, 0o700)
+            t = bdir / "vagaa-hud-line"
+            t.write_text(baseline_0b_tramp, encoding="utf-8")
+            t.chmod(0o700)
+            cpr = bdir / "current-plugin-root"
+            cpr.write_text(f"{old_root}\n", encoding="utf-8")
+            cpr.chmod(0o600)
+            pl = bdir / "publish.lock"
+            pl.write_text("", encoding="utf-8")
+            pl.chmod(0o600)
+
+        def _make_fake_old_plugin(root: Path, version: str = "0.5.5") -> Path:
+            (root / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+            (root / ".claude-plugin" / "plugin.json").write_text(
+                json.dumps({"name": "vagaa-media", "version": version}) + "\n", encoding="utf-8"
+            )
+            (root / "scripts").mkdir(parents=True, exist_ok=True)
+            hl = root / "scripts" / "vagaa-hud-line"
+            hl.write_text("#!/bin/sh\necho OLD_0B05F6F_PLUGIN_EXECUTED\n", encoding="utf-8")
+            hl.chmod(0o700)
+            return root
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            fake_home.mkdir()
+
+            # ------------------------------------------------------------------
+            # 1a. [High 1] Baseline 0b05f6f upgrade when old plugin dir STILL exists:
+            #     bin/vagaa-hud-line MUST upgrade to V2 reading .vagaa-hud-meta/current-plugin-root,
+            #     so statusLine executes the NEW plugin (not OLD_0B05F6F_PLUGIN_EXECUTED)!
+            # ------------------------------------------------------------------
+            old_plug_intact = _make_fake_old_plugin(base / "old-plugin-intact", version="0.5.5")
+            cdir_1a = base / "cache-0b-intact"
+            _seed_0b05f6f_cache(cdir_1a, old_plug_intact)
+            env_1a = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(fake_home)}
+
+            # Sanity: before upgrade, 0b05f6f trampoline executes old plugin
+            r_pre = subprocess.run([str(cdir_1a / "bin" / "vagaa-hud-line")], input="{}", capture_output=True, text=True, env=env_1a, timeout=10)
+            self.assertIn("OLD_0B05F6F_PLUGIN_EXECUTED", r_pre.stdout)
+
+            r_upg_1a = subprocess.run(
+                [hud_bin, "--cache-dir", str(cdir_1a), "install", "--apply"],
+                capture_output=True, text=True, env=env_1a, timeout=10,
+            )
+            self.assertEqual(r_upg_1a.returncode, 0, r_upg_1a.stdout + r_upg_1a.stderr)
+            self.assertEqual(
+                hashlib.sha256((cdir_1a / "bin" / "vagaa-hud-line").read_bytes()).hexdigest(),
+                cli._sha256_text(cli._TRAMPOLINE_SCRIPT),
+            )
+            self.assertEqual(
+                Path(cli.current_root_path(cdir_1a).read_text(encoding="utf-8").strip()).resolve(),
+                PLUGIN_ROOT.resolve(),
+            )
+            r_post = subprocess.run([str(cdir_1a / "bin" / "vagaa-hud-line")], input="{}", capture_output=True, text=True, env=env_1a, timeout=10)
+            self.assertEqual(r_post.returncode, 0, r_post.stderr)
+            self.assertNotIn("OLD_0B05F6F_PLUGIN_EXECUTED", r_post.stdout)
+
+            # ------------------------------------------------------------------
+            # 1b. [High 1] Baseline 0b05f6f upgrade when old plugin dir WAS DELETED:
+            #     Neither `web --stop` nor `install --apply` may be blocked by the stale
+            #     legacy `bin/current-plugin-root`; trampoline upgrades cleanly to V2!
+            # ------------------------------------------------------------------
+            old_plug_del = _make_fake_old_plugin(base / "old-plugin-deleted", version="0.5.5")
+            cdir_1b = base / "cache-0b-deleted"
+            _seed_0b05f6f_cache(cdir_1b, old_plug_del)
+            shutil.rmtree(old_plug_del)
+            self.assertFalse(old_plug_del.exists())
+
+            r_stop_1b = subprocess.run(
+                [hud_bin, "--cache-dir", str(cdir_1b), "web", "--demo", "--stop", "--json"],
+                capture_output=True, text=True, env=env_1a, timeout=10,
+            )
+            self.assertEqual(r_stop_1b.returncode, 0, r_stop_1b.stdout + r_stop_1b.stderr)
+
+            r_upg_1b = subprocess.run(
+                [hud_bin, "--cache-dir", str(cdir_1b), "install", "--apply"],
+                capture_output=True, text=True, env=env_1a, timeout=10,
+            )
+            self.assertEqual(r_upg_1b.returncode, 0, r_upg_1b.stdout + r_upg_1b.stderr)
+            self.assertEqual(
+                hashlib.sha256((cdir_1b / "bin" / "vagaa-hud-line").read_bytes()).hexdigest(),
+                cli._sha256_text(cli._TRAMPOLINE_SCRIPT),
+            )
+            self.assertEqual(
+                Path(cli.current_root_path(cdir_1b).read_text(encoding="utf-8").strip()).resolve(),
+                PLUGIN_ROOT.resolve(),
+            )
+            r_post_1b = subprocess.run([str(cdir_1b / "bin" / "vagaa-hud-line")], input="{}", capture_output=True, text=True, env=env_1a, timeout=10)
+            self.assertEqual(r_post_1b.returncode, 0, r_post_1b.stderr)
+
+            # 1c. User-modified 0b05f6f trampoline MUST still be strictly refused (ZERO overwrites)!
+            cdir_1c = base / "cache-0b-user-edited"
+            _seed_0b05f6f_cache(cdir_1c, old_plug_intact)
+            edited_body = baseline_0b_tramp + "# user customization\n"
+            (cdir_1c / "bin" / "vagaa-hud-line").write_text(edited_body, encoding="utf-8")
+            (cdir_1c / "bin" / "vagaa-hud-line").chmod(0o700)
+            r_refuse = subprocess.run(
+                [hud_bin, "--cache-dir", str(cdir_1c), "install", "--apply"],
+                capture_output=True, text=True, env=env_1a, timeout=10,
+            )
+            self.assertEqual(r_refuse.returncode, 2, r_refuse.stdout + r_refuse.stderr)
+            self.assertEqual(json.loads(r_refuse.stdout)["error"], "cache_dir_foreign_command")
+            self.assertEqual((cdir_1c / "bin" / "vagaa-hud-line").read_text(encoding="utf-8"), edited_body)
+
+            # ------------------------------------------------------------------
+            # 2. [High 2] Parent killed BEFORE child commits registry:
+            #    Child MUST continue holding inherited lifecycle flock FD until
+            #    `_write_companion_registry` finishes so an immediate concurrent
+            #    retry blocks and reuses child (ZERO double instances)!
+            # ------------------------------------------------------------------
+            cdir_h2 = base / "cache-r5-h2-lock-inherit"
+            p_h2 = _free_port()
+            bound_marker = base / "h2-bound.txt"
+            child_pid_file = base / "h2-child-pid.txt"
+
+            # Parent acquires companion_lifecycle_lock, spawns child passing lock_fd via pass_fds
+            # where child binds p_h2, signals bound_marker, sleeps 0.35s BEFORE _write_companion_registry,
+            # and parent immediately kills itself (os._exit(99)) as soon as child binds p_h2!
+            child_script = (
+                "import os, sys, time\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from hud import companion\n"
+                "orig_write = companion._write_companion_registry\n"
+                "def delayed_write(*a, **kw):\n"
+                "    Path(sys.argv[4]).write_text(str(os.getpid()), encoding='utf-8')\n"
+                "    time.sleep(0.35)\n"
+                "    return orig_write(*a, **kw)\n"
+                "companion._write_companion_registry = delayed_write\n"
+                "raise SystemExit(companion.serve_forever(\n"
+                "    cache_dir=Path(sys.argv[2]),\n"
+                "    port=int(sys.argv[3]),\n"
+                "    scope_override='demo',\n"
+                "    hold_lock_fd=int(sys.argv[5]),\n"
+                "))\n"
+            )
+            parent_script = (
+                "import os, subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from hud import companion\n"
+                "cdir = Path(sys.argv[2])\n"
+                "port = int(sys.argv[3])\n"
+                "bound_f = Path(sys.argv[4])\n"
+                "pid_f = Path(sys.argv[5])\n"
+                "child_code = sys.argv[6]\n"
+                "with companion.companion_lifecycle_lock(cdir, 'demo'):\n"
+                "    lock_fd = companion.current_lifecycle_lock_fd(cdir, 'demo')\n"
+                "    assert lock_fd is not None and lock_fd >= 0\n"
+                "    proc = subprocess.Popen(\n"
+                "        [sys.executable, '-I', '-B', '-c', child_code, sys.argv[1], str(cdir), str(port), str(bound_f), str(lock_fd)],\n"
+                "        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+                "        start_new_session=True, close_fds=True, pass_fds=(lock_fd,),\n"
+                "    )\n"
+                "    pid_f.write_text(str(proc.pid), encoding='utf-8')\n"
+                "    deadline = time.monotonic() + 5.0\n"
+                "    while time.monotonic() < deadline and not bound_f.exists():\n"
+                "        time.sleep(0.01)\n"
+                "    os._exit(99)\n"
+            )
+            try:
+                p_parent = subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", parent_script, str(PLUGIN_ROOT), str(cdir_h2), str(p_h2), str(bound_marker), str(child_pid_file), child_script],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(p_parent.returncode, 99, p_parent.stderr)
+                self.assertTrue(bound_marker.exists(), "Child should have bound port before parent exited")
+                child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+                # Registry MUST NOT exist yet when parent was killed — proving lock inheritance bridges the gap!
+                self.assertFalse((cdir_h2 / "companion-demo.json").exists())
+
+                # Immediately retry with implicit port (would fall back to random port if lock were released early!)
+                t0 = time.monotonic()
+                retry_info = cli._start_companion_daemon(
+                    cdir_h2, port=p_h2, explicit_port=False, scope_override="demo", timeout_s=4.0
+                )
+                elapsed = time.monotonic() - t0
+                self.assertTrue(retry_info["reused"], "Retry MUST block on child's inherited flock and reuse child!")
+                self.assertEqual(int(retry_info["pid"]), child_pid)
+                self.assertEqual(int(retry_info["port"]), p_h2)
+                self.assertGreaterEqual(elapsed, 0.15, "Retry should have waited for child to commit registry")
+            finally:
+                companion.stop_companion(cdir_h2, scope_override="demo")
+
+            # Also verify real `_start_companion_daemon` passes `pass_fds=(lock_fd,)` & `--hold-lock-fd`
+            cdir_h2_wire = base / "cache-r5-h2-wire"
+            p_h2_wire = _free_port()
+            seen_popen: list[tuple[list[str], tuple[int, ...]]] = []
+            real_popen = subprocess.Popen
+
+            def _spy_popen(cmd, *a, **kw):
+                seen_popen.append((list(cmd), tuple(kw.get("pass_fds") or ())))
+                return real_popen(cmd, *a, **kw)
+
+            try:
+                with mock.patch("subprocess.Popen", side_effect=_spy_popen):
+                    wire_info = cli._start_companion_daemon(
+                        cdir_h2_wire, port=p_h2_wire, explicit_port=True, scope_override="demo"
+                    )
+                self.assertEqual(len(seen_popen), 1)
+                sp_cmd, sp_fds = seen_popen[0]
+                self.assertEqual(len(sp_fds), 1)
+                self.assertIn("--hold-lock-fd", sp_cmd)
+                self.assertEqual(sp_cmd[sp_cmd.index("--hold-lock-fd") + 1], str(sp_fds[0]))
+                self.assertEqual(int(wire_info["port"]), p_h2_wire)
+            finally:
+                companion.stop_companion(cdir_h2_wire, scope_override="demo")
+
+            # Also verify serve_forever closes hold_lock_fd in finally on exception!
+            cdir_h2_err = base / "cache-r5-h2-err-close"
+            model.ensure_secure_dir(cdir_h2_err)
+            lfd_path = companion._lifecycle_lock_path(cdir_h2_err, "demo")
+            held_fd = model.open_lock_fd(lfd_path)
+            fcntl.flock(held_fd, fcntl.LOCK_EX)
+            with mock.patch.object(companion, "_write_companion_registry", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    companion.serve_forever(
+                        cache_dir=cdir_h2_err, port=_free_port(), scope_override="demo", hold_lock_fd=held_fd
+                    )
+            # held_fd MUST be closed & flock released!
+            probe_fd = model.open_lock_fd(lfd_path)
+            try:
+                fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(probe_fd)
+
+            # ------------------------------------------------------------------
+            # 3. [Medium 1] `_atomic_create_exclusive` uses temp + fsync + os.link
+            #    (mid-write failure leaves ZERO empty/truncated target) AND
+            #    unrelated trampoline corruption NEVER blocks web/desktop --stop|--status, show, or doctor!
+            # ------------------------------------------------------------------
+            cdir_m1 = base / "cache-r5-m1-link"
+            (cdir_m1 / "bin").mkdir(parents=True, mode=0o700)
+            target_excl = cdir_m1 / "bin" / "vagaa-hud-line"
+            with mock.patch("os.fsync", side_effect=OSError("simulated crash mid-write")):
+                with self.assertRaises(OSError):
+                    cli._atomic_create_exclusive(target_excl, cli._TRAMPOLINE_SCRIPT, mode=0o700)
+            self.assertFalse(target_excl.exists(), "Crash before os.link MUST NOT leave empty/truncated target!")
+            self.assertEqual(list((cdir_m1 / "bin").iterdir()), [], "Temp file MUST be cleaned up in finally")
+
+            # Leftover hidden dot temp file from SIGKILL MUST NOT block subsequent install --apply
+            (cdir_m1 / "bin" / ".vagaa-hud-line.excl.99999.1.abcd").write_text("partial", encoding="utf-8")
+            self.assertTrue(cli._atomic_create_exclusive(target_excl, cli._TRAMPOLINE_SCRIPT, mode=0o700))
+            st_excl = os.lstat(target_excl)
+            # Second exclusive attempt MUST return False via os.link FileExistsError without modifying target!
+            self.assertFalse(cli._atomic_create_exclusive(target_excl, "#!/bin/sh\necho overwrite\n", mode=0o700))
+            st_excl2 = os.lstat(target_excl)
+            self.assertEqual((st_excl.st_dev, st_excl.st_ino), (st_excl2.st_dev, st_excl2.st_ino))
+            self.assertEqual(target_excl.read_text(encoding="utf-8"), cli._TRAMPOLINE_SCRIPT)
+
+            # Corrupted/foreign trampoline MUST NOT block web/desktop --stop|--status, show, or doctor!
+            cdir_m1_stop = base / "cache-r5-m1-stop-unblocked"
+            p_m1 = _free_port()
+            env_m1 = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(fake_home),
+                "VAGAA_HUD_NO_OPEN": "1",
+            }
+            try:
+                r_start = subprocess.run(
+                    [hud_bin, "--cache-dir", str(cdir_m1_stop), "web", "--demo", "--port", str(p_m1), "--no-open", "--json"],
+                    capture_output=True, text=True, env=env_m1, timeout=10,
+                )
+                self.assertEqual(r_start.returncode, 0, r_start.stderr)
+                # Inject a broken/empty trampoline in cdir_m1_stop/bin/
+                (cdir_m1_stop / "bin").mkdir(parents=True, exist_ok=True)
+                broken_tramp = cdir_m1_stop / "bin" / "vagaa-hud-line"
+                broken_tramp.write_text("", encoding="utf-8")
+                broken_tramp.chmod(0o700)
+
+                # install --apply MUST still reject broken/foreign trampoline (exit 2)
+                r_inst_bad = subprocess.run(
+                    [hud_bin, "--cache-dir", str(cdir_m1_stop), "install", "--apply"],
+                    capture_output=True, text=True, env=env_m1, timeout=10,
+                )
+                self.assertEqual(r_inst_bad.returncode, 2)
+                self.assertEqual(json.loads(r_inst_bad.stdout)["error"], "cache_dir_foreign_command")
+
+                # web --status / desktop --status / show / doctor / web --stop / desktop --stop MUST all work!
+                for cmd_args in (
+                    ["web", "--demo", "--status", "--json"],
+                    ["desktop", "--demo", "--status", "--json"],
+                    ["show", "--demo"],
+                ):
+                    r_ok = subprocess.run(
+                        [hud_bin, "--cache-dir", str(cdir_m1_stop), *cmd_args],
+                        capture_output=True, text=True, env=env_m1, timeout=10,
+                    )
+                    self.assertEqual(r_ok.returncode, 0, f"{cmd_args}: {r_ok.stdout} {r_ok.stderr}")
+                r_doc = subprocess.run(
+                    [hud_bin, "--cache-dir", str(cdir_m1_stop), "doctor", "--json"],
+                    capture_output=True, text=True, env=env_m1, timeout=10,
+                )
+                self.assertIn(r_doc.returncode, (0, 1), r_doc.stdout + r_doc.stderr)
+                self.assertIn("trampoline", json.loads(r_doc.stdout))
+
+                r_stop_ok = subprocess.run(
+                    [hud_bin, "--cache-dir", str(cdir_m1_stop), "web", "--demo", "--stop", "--json"],
+                    capture_output=True, text=True, env=env_m1, timeout=10,
+                )
+                self.assertEqual(r_stop_ok.returncode, 0, r_stop_ok.stdout + r_stop_ok.stderr)
+                self.assertTrue(json.loads(r_stop_ok.stdout).get("stopped"))
+
+                r_dstop_ok = subprocess.run(
+                    [hud_bin, "--cache-dir", str(cdir_m1_stop), "desktop", "--demo", "--stop", "--json"],
+                    capture_output=True, text=True, env=env_m1, timeout=10,
+                )
+                self.assertEqual(r_dstop_ok.returncode, 0, r_dstop_ok.stdout + r_dstop_ok.stderr)
+            finally:
+                companion.stop_companion(cdir_m1_stop, scope_override="demo")
+
 
 if __name__ == "__main__":
     unittest.main()

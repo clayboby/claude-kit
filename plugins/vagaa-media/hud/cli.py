@@ -569,18 +569,13 @@ def _validate_cache_dir_no_foreign_commands(cache_dir: Path) -> None:
                         continue
                     if entry.name == "publish.lock" and _is_empty_owned_lock_file(bin_dir / entry.name):
                         continue
-                    # Pre-R4 installs may still contain an untouched legacy `bin/current-plugin-root`
-                    # alongside a verified official `bin/vagaa-hud-line`. Allow ONLY when verified as a
-                    # valid plugin root pointer (and NEVER write to or modify `bin/current-plugin-root`).
+                    # Pre-R4 installs may still contain a legacy `bin/current-plugin-root` alongside a
+                    # verified official `bin/vagaa-hud-line`. Allow as long as it is a regular single
+                    # absolute path line even after the old plugin directory has been deleted
+                    # (and NEVER write to or modify `bin/current-plugin-root`).
                     if entry.name == "current-plugin-root" and has_verified_line:
-                        legacy_root = _read_single_abs_path_line(bin_dir / entry.name)
-                        if legacy_root:
-                            try:
-                                validate_hud_line_target(Path(legacy_root))
-                            except ValueError:
-                                pass
-                            else:
-                                continue
+                        if _read_single_abs_path_line(bin_dir / entry.name) is not None:
+                            continue
                     raise ValueError(
                         f"缓存目录 {cache_dir} 的 bin 目录包含非 vagaa-media 工具文件（{entry.name}），"
                         "已拒绝接管以保护已有目录权限与命令"
@@ -621,16 +616,23 @@ def _ensure_immutable_cache_trampoline(
     *,
     mode: int = 0o700,
 ) -> bool:
-    """Create cache trampoline once via O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW (ZERO os.replace / ZERO overwrites).
+    """Create cache trampoline atomically via temp+fsync+os.link; upgrade ONLY unmodified legacy official templates.
 
-    If target already exists, verifies its full content SHA-256 belongs to an unmodified known official
-    template; otherwise raises ValueError without modifying the existing file.
+    - Absent target: atomic `_atomic_create_exclusive` (ZERO overwrites, ZERO truncated files on crash).
+    - Existing target matching current template SHA-256: ZERO writes / ZERO `os.replace`.
+    - Existing target matching an unmodified historical official template SHA-256 (e.g. 0b05f6f reading
+      `bin/current-plugin-root`): atomically upgrade to current template reading `.vagaa-hud-meta/current-plugin-root`.
+    - Any user-modified or foreign file (digest not in `allowed_digests`): raises ValueError without modifying it.
     """
     if _atomic_create_exclusive(path, text, mode=mode):
         return True
+    cur_digest = _sha256_text(text)
+    if _check_existing_trampoline_sha256(path, frozenset({cur_digest}), require_exec=True):
+        return False
     if not _check_existing_trampoline_sha256(path, allowed_digests, require_exec=True):
         raise ValueError(f"拒绝覆盖非 vagaa-media 官方模板命令或已修改脚本：{path}")
-    return False
+    model.atomic_write_text(path, text, mode=mode)
+    return True
 
 
 def _format_cli_cmd(
@@ -727,37 +729,33 @@ def inspect_local_bin_trampoline(
 
 
 def _atomic_create_exclusive(path: Path, text: str, mode: int = 0o700) -> bool:
-    """Create `path` atomically with O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW; returns False on FileExistsError."""
+    """Atomically create `path` via same-dir O_EXCL hidden temp + fsync + `os.link` (never overwrites or truncates)."""
+    tmp = path.parent / f".{path.name}.excl.{os.getpid()}.{time.monotonic_ns()}.{secrets.token_hex(4)}"
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _O_NOFOLLOW, mode)
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _O_NOFOLLOW, mode)
-    except FileExistsError:
-        return False
-    created_dev = -1
-    created_ino = -1
-    try:
-        fst = os.fstat(fd)
-        created_dev = fst.st_dev
-        created_ino = fst.st_ino
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fd = -1
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-            os.fchmod(fh.fileno(), mode)
-    except BaseException:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
         try:
-            cur_st = os.lstat(path)
-            if cur_st.st_dev == created_dev and cur_st.st_ino == created_ino:
-                os.unlink(path)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = -1
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+                os.fchmod(fh.fileno(), mode)
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        try:
+            os.unlink(tmp)
         except OSError:
             pass
-        raise
-    return True
 
 
 def install_local_bin_trampoline(
@@ -891,6 +889,8 @@ def ensure_trampoline_detailed(
         if not allow_downgrade:
             cur_raw = model.read_regular_file(root_file, max_bytes=4096)
             cur_str = (cur_raw or "").strip()
+            if not cur_str and _check_existing_trampoline_sha256(tramp, _KNOWN_LINE_TRAMPOLINE_SHA256, require_exec=True):
+                cur_str = _read_single_abs_path_line(bin_dir / "current-plugin-root") or ""
             if cur_str:
                 cur_root = Path(cur_str)
                 try:
@@ -1595,8 +1595,9 @@ def _spawn_companion_process(
     bind_port: int,
     scope_override: str | None = None,
     timeout_s: float = 3.5,
+    hold_lock_fd: int | None = None,
 ) -> dict[str, Any] | None:
-    """Spawn a detached companion daemon (child writes its own registry under caller's lifecycle lock).
+    """Spawn a detached companion daemon inheriting the lifecycle lock FD until its registry is committed.
 
     Polls the scope registry + authenticated `/api/ping` confirming `pid == proc.pid` and `port == reg['port']`
     (matching `bind_port` when non-zero). Terminates the child and cleans up its owned registry on timeout/error.
@@ -1606,29 +1607,49 @@ def _spawn_companion_process(
         "import sys; sys.path.insert(0, sys.argv[1]); "
         "from pathlib import Path; "
         "from hud import companion; "
+        "hold_fd = int(sys.argv[6]) if len(sys.argv) > 6 and sys.argv[5] == '--hold-lock-fd' else None; "
         "raise SystemExit(companion.serve_forever("
         "cache_dir=Path(sys.argv[2]), "
         "port=int(sys.argv[3]), "
-        "scope_override=(sys.argv[4] or None)))"
+        "scope_override=(sys.argv[4] or None), "
+        "hold_lock_fd=hold_fd))"
     )
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-I",
-            "-B",
-            "-c",
-            runner,
-            str(_plugin_root()),
-            str(cdir_abs),
-            str(bind_port),
-            scope_override or "",
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-        close_fds=True,
-    )
+    cmd = [
+        sys.executable,
+        "-I",
+        "-B",
+        "-c",
+        runner,
+        str(_plugin_root()),
+        str(cdir_abs),
+        str(bind_port),
+        scope_override or "",
+    ]
+    pass_fds: tuple[int, ...] = ()
+    dup_lock_fd: int | None = None
+    if isinstance(hold_lock_fd, int) and not isinstance(hold_lock_fd, bool) and hold_lock_fd >= 0:
+        pass_fd = hold_lock_fd
+        if pass_fd <= 2:
+            dup_lock_fd = fcntl.fcntl(pass_fd, fcntl.F_DUPFD_CLOEXEC, 3)
+            pass_fd = dup_lock_fd
+        cmd.extend(["--hold-lock-fd", str(pass_fd)])
+        pass_fds = (pass_fd,)
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+            pass_fds=pass_fds,
+        )
+    finally:
+        if dup_lock_fd is not None:
+            try:
+                os.close(dup_lock_fd)
+            except OSError:
+                pass
     owned_reg: dict[str, Any] | None = None
 
     def _cleanup_owned() -> None:
@@ -1756,13 +1777,24 @@ def _start_companion_daemon(
             if old_sec:
                 companion._cleanup_companion_registry_if_owner(cdir_abs, old_sec, scope_override=scope_override)
 
-        # Only ABSENT or confirmed-dead DEAD_STALE may spawn a fresh instance or fall back to random port
+        # Only ABSENT or confirmed-dead DEAD_STALE may spawn a fresh instance or fall back to random port.
+        # Pass the held lifecycle lock FD to the child so even if this CLI parent is killed before
+        # registration completes, the child continues holding the exact same flock until registry commit!
+        lock_fd = companion.current_lifecycle_lock_fd(cdir_abs, scope_override)
         info = _spawn_companion_process(
-            cdir_abs, bind_port=port, scope_override=scope_override, timeout_s=timeout_s
+            cdir_abs,
+            bind_port=port,
+            scope_override=scope_override,
+            timeout_s=timeout_s,
+            hold_lock_fd=lock_fd,
         )
         if info is None and not explicit_port and port != 0:
             info = _spawn_companion_process(
-                cdir_abs, bind_port=0, scope_override=scope_override, timeout_s=timeout_s
+                cdir_abs,
+                bind_port=0,
+                scope_override=scope_override,
+                timeout_s=timeout_s,
+                hold_lock_fd=lock_fd,
             )
         if info is None:
             raise RuntimeError(f"暗房网页监视器未能在 127.0.0.1:{port} 启动（端口可能被占用）")
@@ -1991,8 +2023,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     cdir = Path(args.cache_dir).expanduser() if args.cache_dir else model.default_cache_dir()
 
-    # Hard-block any cache dir overlapping user PATH bin dirs or containing foreign commands
-    # BEFORE any directory creation / chmod / file write!
+    # Hard-block any cache dir overlapping user PATH bin dirs BEFORE any directory creation / chmod / write;
+    # run trampoline foreign-command validation ONLY on commands that write cache trampolines (`install --apply`)
+    # so unrelated trampoline issues NEVER block `web/desktop --stop|--status`, `show`, or `doctor`!
     if args.cmd in ("off", "mini", "ribbon", "drawer", "auto", "theme", "demo", "wake", "desktop", "web", "install", "sync"):
         want_json = (args.cmd == "install") or bool(getattr(args, "json", False))
         try:
@@ -2003,14 +2036,15 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"[vagaa-hud] {exc}", file=sys.stderr)
             return 2
-        try:
-            _validate_cache_dir_no_foreign_commands(cdir)
-        except ValueError as exc:
-            if want_json:
-                print(json.dumps({"ok": False, "error": "cache_dir_foreign_command", "message": str(exc)}, ensure_ascii=False, indent=2))
-            else:
-                print(f"[vagaa-hud] {exc}", file=sys.stderr)
-            return 2
+        if args.cmd == "install" and bool(getattr(args, "apply", False)):
+            try:
+                _validate_cache_dir_no_foreign_commands(cdir)
+            except ValueError as exc:
+                if want_json:
+                    print(json.dumps({"ok": False, "error": "cache_dir_foreign_command", "message": str(exc)}, ensure_ascii=False, indent=2))
+                else:
+                    print(f"[vagaa-hud] {exc}", file=sys.stderr)
+                return 2
 
     def _rerender_active_scope(cfg: dict[str, Any]) -> None:
         sc = model.load_active_scope_id(cdir)
