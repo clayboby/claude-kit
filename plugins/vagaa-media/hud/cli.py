@@ -30,9 +30,11 @@ _SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 
 _TRAMPOLINE_MAGIC = "# VAGAA_HUD_TRAMPOLINE_V2"
 _LEGACY_TRAMPOLINE_MAGIC = "# Versionless stable trampoline for vagaa-media HUD"
+_TRAMPOLINE_LINE_MARKERS = (_TRAMPOLINE_MAGIC, _LEGACY_TRAMPOLINE_MAGIC)
 _HUD_CLI_TRAMPOLINE_MAGIC = "# VAGAA_HUD_CLI_TRAMPOLINE_V1"
 _LOCAL_BIN_PERMANENT_MAGIC = "# VAGAA_HUD_LOCAL_BIN_TRAMPOLINE_V1"
 _LOCAL_BIN_PERMANENT_MARKERS = (_LOCAL_BIN_PERMANENT_MAGIC, _HUD_CLI_TRAMPOLINE_MAGIC)
+_MANAGED_CACHE_BIN_FILES = frozenset({"vagaa-hud", "vagaa-hud-line", "current-plugin-root", "publish.lock"})
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 _LOCAL_BIN_TRAMPOLINE_SCRIPT = r"""#!/bin/sh
@@ -397,6 +399,125 @@ def _validate_cache_dir_no_path_overlap(
         )
 
 
+def _check_existing_managed_file(path: Path, markers: tuple[str, ...]) -> bool:
+    """Read-only O_NOFOLLOW regular-file verification that `path` belongs to vagaa-media HUD."""
+    try:
+        rfd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        fst = os.fstat(rfd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != os.getuid() or fst.st_size > 32768:
+            return False
+        with os.fdopen(rfd, "r", encoding="utf-8") as fh:
+            rfd = -1
+            existing = fh.read(32769)
+    except (OSError, UnicodeDecodeError):
+        return False
+    finally:
+        if rfd >= 0:
+            try:
+                os.close(rfd)
+            except OSError:
+                pass
+    return bool(existing and any(m in existing for m in markers))
+
+
+def _validate_cache_dir_no_foreign_commands(cache_dir: Path) -> None:
+    """Refuse to take over any `--cache-dir` whose `bin/` contains non-HUD commands BEFORE any mkdir/chmod/write."""
+    raw_cdir = Path(cache_dir).expanduser()
+    try:
+        cst = os.lstat(raw_cdir)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ValueError(f"无法检查缓存目录 {cache_dir}（{exc}），已拒绝接管") from exc
+    if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode) or cst.st_uid != os.getuid():
+        raise ValueError(f"缓存目录 {cache_dir} 不安全或非当前用户目录，已拒绝接管")
+
+    bin_dir = raw_cdir / "bin"
+    try:
+        bst = os.lstat(bin_dir)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ValueError(f"无法检查缓存 bin 目录 {bin_dir}（{exc}），已拒绝接管") from exc
+    if stat.S_ISLNK(bst.st_mode) or not stat.S_ISDIR(bst.st_mode) or bst.st_uid != os.getuid():
+        raise ValueError(f"缓存目录 {cache_dir} 的 bin 目录不安全（{bin_dir}），已拒绝接管")
+
+    for name, markers in (
+        ("vagaa-hud", _LOCAL_BIN_PERMANENT_MARKERS),
+        ("vagaa-hud-line", _TRAMPOLINE_LINE_MARKERS),
+    ):
+        cand = bin_dir / name
+        try:
+            st = os.lstat(cand)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ValueError(f"无法检查 {cand}（{exc}），已拒绝接管以保护已有命令") from exc
+        if (
+            stat.S_ISLNK(st.st_mode)
+            or not stat.S_ISREG(st.st_mode)
+            or st.st_uid != os.getuid()
+            or not _check_existing_managed_file(cand, markers)
+        ):
+            raise ValueError(
+                f"缓存目录 {cache_dir} 的 bin/{name} 已存在非 vagaa-media 插件管理的命令（{cand}），"
+                "已拒绝接管以保护目录权限与已有命令"
+            )
+
+    try:
+        with os.scandir(bin_dir) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                if entry.name not in _MANAGED_CACHE_BIN_FILES:
+                    raise ValueError(
+                        f"缓存目录 {cache_dir} 的 bin 目录包含非 vagaa-media 工具文件（{entry.name}），"
+                        "已拒绝接管以保护已有目录权限与命令"
+                    )
+    except OSError as exc:
+        raise ValueError(f"无法扫描缓存 bin 目录 {bin_dir}（{exc}），已拒绝接管") from exc
+
+
+def _write_managed_cache_trampoline(
+    path: Path,
+    text: str,
+    markers: tuple[str, ...],
+    *,
+    mode: int = 0o700,
+) -> None:
+    """Create cache trampoline exclusively via O_CREAT|O_EXCL|O_NOFOLLOW; only update if verified HUD-managed."""
+    if _atomic_create_exclusive(path, text, mode=mode):
+        return
+    if not _check_existing_managed_file(path, markers):
+        raise ValueError(f"拒绝覆盖非 vagaa-media 插件管理的命令：{path}")
+    model.atomic_write_text(path, text, mode=mode)
+
+
+def _format_cli_cmd(
+    cache_dir: Path | None,
+    custom_cache_dir: str | None,
+    subcmd: str,
+    *,
+    demo: bool = False,
+    extra_args: tuple[str, ...] = (),
+) -> str:
+    """Format a shell-safe `vagaa-hud ...` follow-up command preserving explicit `--cache-dir` and `--demo`."""
+    parts = ["vagaa-hud"]
+    if custom_cache_dir:
+        raw_arg = str(cache_dir) if cache_dir is not None else str(custom_cache_dir)
+        parts.extend(["--cache-dir", shlex.quote(raw_arg)])
+    parts.append(subcmd)
+    if demo:
+        parts.append("--demo")
+    for tok in extra_args:
+        if tok:
+            parts.append(tok)
+    return " ".join(parts)
+
+
 def _format_local_bin_note(reason: str, dst: Path, fallback: str) -> str:
     if reason == "exists_other":
         return f"保留了已有 {dst} 未覆盖（{reason}）；请使用兜底命令 {fallback}"
@@ -638,6 +759,7 @@ def ensure_trampoline_detailed(
     global _LAST_LOCAL_BIN_STATUS
     raw_cdir = cache_dir or model.default_cache_dir()
     _validate_cache_dir_no_path_overlap(raw_cdir, local_bin_dir=local_bin_dir)
+    _validate_cache_dir_no_foreign_commands(raw_cdir)
     cdir = model.ensure_secure_dir(raw_cdir)
     root = (plugin_root or _plugin_root()).resolve()
     validate_hud_line_target(root)
@@ -675,9 +797,11 @@ def ensure_trampoline_detailed(
         )
         local_bin_status: dict[str, Any]
         if should_update:
+            _write_managed_cache_trampoline(tramp, _TRAMPOLINE_SCRIPT, _TRAMPOLINE_LINE_MARKERS, mode=0o700)
+            _write_managed_cache_trampoline(
+                cli_tramp, _HUD_CLI_TRAMPOLINE_SCRIPT, _LOCAL_BIN_PERMANENT_MARKERS, mode=0o700
+            )
             model.atomic_write_text(root_file, f"{root}\n", mode=0o600)
-            model.atomic_write_text(tramp, _TRAMPOLINE_SCRIPT, mode=0o700)
-            model.atomic_write_text(cli_tramp, _HUD_CLI_TRAMPOLINE_SCRIPT, mode=0o700)
             if want_local_bin:
                 local_bin_status = install_local_bin_trampoline(local_bin_dir, cache_dir=cdir)
             else:
@@ -921,6 +1045,7 @@ def install_statusline(
 
     if apply:
         _validate_cache_dir_no_path_overlap(cdir, local_bin_dir=local_bin_dir)
+        _validate_cache_dir_no_foreign_commands(cdir)
         tramp_info = ensure_trampoline_detailed(
             cdir,
             install_local_bin=install_local_bin,
@@ -1368,12 +1493,77 @@ def _spawn_staged_companion(
             time.sleep(0.025)
         _terminate_staged_process(proc, staged_doc, scope_override=scope_override)
         return None
+    except BaseException:
+        _terminate_staged_process(proc, staged_doc, scope_override=scope_override)
+        raise
     finally:
         try:
             if ready_file.exists() and not ready_file.is_symlink():
                 ready_file.unlink()
         except OSError:
             pass
+
+
+def _should_rollback_new_after_stop(
+    stop_res: dict[str, Any],
+    old_reg: dict[str, Any],
+    *,
+    scope_override: str | None = None,
+) -> bool:
+    """Decide whether a port-switch must roll back the new instance after attempting to stop the old one.
+
+    Returns True ONLY when the old instance refused/did-not-accept shutdown and is still able to serve
+    (preserving old registry). Once the old instance has ACCEPTED `/api/shutdown` (even on `shutdown_timeout`
+    while waiting to clean registry) or has stopped listening (`connection_refused`), returns False so we
+    NEVER double-kill both old and new instances into a zero-instance outage!
+    """
+    if stop_res.get("stopped") or not stop_res.get("was_running"):
+        return False
+    if stop_res.get("shutdown_accepted") is True:
+        return False
+    err_code = str(stop_res.get("error") or "")
+    if err_code in ("legacy_unsupported_shutdown", "auth_failed", "scope_mismatch"):
+        return True
+    # Unconfirmed stop failure (e.g. request timeout before acceptance): verify whether old is still serving
+    old_port = companion._validate_registry_port(old_reg.get("port"))
+    old_secret = old_reg.get("control_secret")
+    if old_port is None or not isinstance(old_secret, str) or not old_secret:
+        return True
+    _p_out, _p_code, p_err = companion._control_post(
+        old_port, old_secret, "/api/ping", scope_override=scope_override, timeout_s=0.8
+    )
+    if p_err == "connection_refused":
+        return False
+    return True
+
+
+def _verify_staged_alive_for_commit(
+    new_proc: subprocess.Popen[bytes],
+    staged_doc: dict[str, Any],
+    *,
+    scope_override: str | None = None,
+) -> bool:
+    """Bounded short retry verifying a staged daemon didn't crash; never kills a live server on one slow ping."""
+    if new_proc.poll() is not None:
+        return False
+    new_port = int(staged_doc["port"])
+    new_secret = str(staged_doc["control_secret"])
+    refused_all = True
+    for attempt in range(3):
+        if new_proc.poll() is not None:
+            return False
+        recheck, _rc_code, rc_err = companion._control_post(
+            new_port, new_secret, "/api/ping", scope_override=scope_override, timeout_s=0.8
+        )
+        if recheck and recheck.get("ok"):
+            return int(recheck.get("pid") or 0) == new_proc.pid
+        if rc_err != "connection_refused":
+            refused_all = False
+        if attempt < 2:
+            time.sleep(0.08)
+    if new_proc.poll() is not None:
+        return False
+    return not refused_all
 
 
 def _finalize_staged_info(
@@ -1475,30 +1665,26 @@ def _start_companion_daemon(
                     f"已保留原暗房监视器（127.0.0.1:{insp['port']}，PID {insp['pid']}）"
                 )
             new_proc, staged_doc = spawned
+            try:
+                stop_res = companion.stop_companion_record(cdir_abs, old_reg, scope_override=scope_override)
+                if _should_rollback_new_after_stop(stop_res, old_reg, scope_override=scope_override):
+                    err_code = stop_res.get("error") or "stop_failed"
+                    raise RuntimeError(
+                        f"无法停止原暗房监视器（127.0.0.1:{insp['port']}，PID {insp['pid']}，原因：{err_code}），"
+                        "已终止新实例回滚并保留原注册表"
+                    )
 
-            stop_res = companion.stop_companion_record(cdir_abs, old_reg, scope_override=scope_override)
-            if stop_res.get("error") or (stop_res.get("was_running") and not stop_res.get("stopped")):
+                if not _verify_staged_alive_for_commit(new_proc, staged_doc, scope_override=scope_override):
+                    raise RuntimeError(f"新暗房监视器（127.0.0.1:{port}）在切换确认前异常退出")
+
+                companion._write_companion_registry(cdir_abs, staged_doc, scope_override=scope_override)
+                return _finalize_staged_info(cdir_abs, staged_doc, scope_override=scope_override)
+            except BaseException:
                 _terminate_staged_process(new_proc, staged_doc, scope_override=scope_override)
-                err_code = stop_res.get("error") or "stop_failed"
-                raise RuntimeError(
-                    f"无法停止原暗房监视器（127.0.0.1:{insp['port']}，PID {insp['pid']}，原因：{err_code}），"
-                    "已终止新实例回滚并保留原注册表"
+                companion._cleanup_companion_registry_if_owner(
+                    cdir_abs, str(staged_doc.get("control_secret") or ""), scope_override=scope_override
                 )
-
-            # Re-verify new daemon is still healthy right before committing the scope registry
-            recheck, _rc_code, _rc_err = companion._control_post(
-                int(staged_doc["port"]),
-                str(staged_doc["control_secret"]),
-                "/api/ping",
-                scope_override=scope_override,
-                timeout_s=0.8,
-            )
-            if not recheck or not recheck.get("ok") or int(recheck.get("pid") or 0) != new_proc.pid:
-                _terminate_staged_process(new_proc, staged_doc, scope_override=scope_override)
-                raise RuntimeError(f"新暗房监视器（127.0.0.1:{port}）在切换确认前异常退出")
-
-            companion._write_companion_registry(cdir_abs, staged_doc, scope_override=scope_override)
-            return _finalize_staged_info(cdir_abs, staged_doc, scope_override=scope_override)
+                raise
 
         if state == companion.STATE_DEAD_STALE:
             old_reg = insp.get("registry") or {}
@@ -1516,9 +1702,16 @@ def _start_companion_daemon(
             )
         if spawned is None:
             raise RuntimeError(f"暗房网页监视器未能在 127.0.0.1:{port} 启动（端口可能被占用）")
-        _new_proc, staged_doc = spawned
-        companion._write_companion_registry(cdir_abs, staged_doc, scope_override=scope_override)
-        return _finalize_staged_info(cdir_abs, staged_doc, scope_override=scope_override)
+        new_proc, staged_doc = spawned
+        try:
+            companion._write_companion_registry(cdir_abs, staged_doc, scope_override=scope_override)
+            return _finalize_staged_info(cdir_abs, staged_doc, scope_override=scope_override)
+        except BaseException:
+            _terminate_staged_process(new_proc, staged_doc, scope_override=scope_override)
+            companion._cleanup_companion_registry_if_owner(
+                cdir_abs, str(staged_doc.get("control_secret") or ""), scope_override=scope_override
+            )
+            raise
 
 
 def _run_foreground_desktop(
@@ -1529,6 +1722,7 @@ def _run_foreground_desktop(
     do_open: bool,
     scope_override: str | None = None,
     demo_flag: str = "",
+    custom_cache_dir: str | None = None,
 ) -> int:
     """Run foreground `vagaa-hud desktop` under the EXACT same `companion_lifecycle_lock` and 4-state machine as daemon."""
     cdir_abs = model.ensure_secure_dir(cdir).resolve()
@@ -1587,26 +1781,31 @@ def _run_foreground_desktop(
                         file=sys.stderr,
                     )
                     return 1
-                stop_res = companion.stop_companion_record(cdir_abs, old_reg, scope_override=scope_override)
-                if stop_res.get("error") or (stop_res.get("was_running") and not stop_res.get("stopped")):
-                    srv.shutdown()
-                    serve_thread.join(timeout=2.0)
-                    srv.server_close()
-                    with srv.launch_lock:
-                        for lf in list(srv.owned_launchers):
-                            try:
-                                if lf.exists() and not lf.is_symlink():
-                                    lf.unlink()
-                            except OSError:
-                                pass
-                    err_code = stop_res.get("error") or "stop_failed"
-                    print(
-                        f"[vagaa-hud] 无法停止原暗房监视器（127.0.0.1:{insp['port']}，PID {insp['pid']}，原因：{err_code}），"
-                        "已回滚并保留原注册表",
-                        file=sys.stderr,
+                try:
+                    stop_res = companion.stop_companion_record(cdir_abs, old_reg, scope_override=scope_override)
+                    if _should_rollback_new_after_stop(stop_res, old_reg, scope_override=scope_override):
+                        companion.shutdown_bound_server(srv, serve_thread)
+                        err_code = stop_res.get("error") or "stop_failed"
+                        print(
+                            f"[vagaa-hud] 无法停止原暗房监视器（127.0.0.1:{insp['port']}，PID {insp['pid']}，原因：{err_code}），"
+                            "已回滚并保留原注册表",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    companion._write_companion_registry(cdir_abs, record, scope_override=scope_override)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    companion.shutdown_bound_server(srv, serve_thread)
+                    companion._cleanup_companion_registry_if_owner(
+                        cdir_abs, str(record.get("control_secret") or ""), scope_override=scope_override
                     )
+                    print(f"[vagaa-hud] 写入暗房监视器注册表失败（{exc}），已关闭新实例", file=sys.stderr)
                     return 1
-                companion._write_companion_registry(cdir_abs, record, scope_override=scope_override)
+                except BaseException:
+                    companion.shutdown_bound_server(srv, serve_thread)
+                    companion._cleanup_companion_registry_if_owner(
+                        cdir_abs, str(record.get("control_secret") or ""), scope_override=scope_override
+                    )
+                    raise
         else:
             if state == companion.STATE_DEAD_STALE:
                 old_sec = str((insp.get("registry") or {}).get("control_secret") or "")
@@ -1630,7 +1829,21 @@ def _run_foreground_desktop(
             except RuntimeError as exc:
                 print(f"[vagaa-hud] {exc}", file=sys.stderr)
                 return 1
-            companion._write_companion_registry(cdir_abs, record, scope_override=scope_override)
+            try:
+                companion._write_companion_registry(cdir_abs, record, scope_override=scope_override)
+            except (OSError, RuntimeError, ValueError) as exc:
+                companion.shutdown_bound_server(srv, serve_thread)
+                companion._cleanup_companion_registry_if_owner(
+                    cdir_abs, str(record.get("control_secret") or ""), scope_override=scope_override
+                )
+                print(f"[vagaa-hud] 写入暗房监视器注册表失败（{exc}），已关闭新实例", file=sys.stderr)
+                return 1
+            except BaseException:
+                companion.shutdown_bound_server(srv, serve_thread)
+                companion._cleanup_companion_registry_if_owner(
+                    cdir_abs, str(record.get("control_secret") or ""), scope_override=scope_override
+                )
+                raise
 
     # Lock released ONLY AFTER server is bound, live-pinged, and registry committed!
     if reuse_uri:
@@ -1638,10 +1851,17 @@ def _run_foreground_desktop(
         open_note = "no_open"
         if do_open:
             launch_requested, open_note = _open_browser_app(reuse_uri)
+        manual_cmd = _format_cli_cmd(
+            cdir,
+            custom_cache_dir,
+            "web",
+            demo=(scope_override == "demo" or bool(demo_flag.strip())),
+            extra_args=("--no-open",),
+        )
         if launch_requested:
             print(
                 "[vagaa-hud] 检测到已在运行的伴生浮窗，已向系统发起打开浏览器请求；"
-                f"如未自动弹出或需手动链接，请运行：vagaa-hud web{demo_flag} --no-open 签发一次性启动页"
+                f"如未自动弹出或需手动链接，请运行：{manual_cmd} 签发一次性启动页"
             )
         else:
             if do_open:
@@ -1744,14 +1964,23 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     cdir = Path(args.cache_dir).expanduser() if args.cache_dir else model.default_cache_dir()
 
-    # Hard-block any cache dir overlapping user PATH bin dirs BEFORE any directory creation / chmod / file write!
+    # Hard-block any cache dir overlapping user PATH bin dirs or containing foreign commands
+    # BEFORE any directory creation / chmod / file write!
     if args.cmd in ("off", "mini", "ribbon", "drawer", "auto", "theme", "demo", "wake", "desktop", "web", "install", "sync"):
+        want_json = (args.cmd == "install") or bool(getattr(args, "json", False))
         try:
             _validate_cache_dir_no_path_overlap(cdir)
         except ValueError as exc:
-            want_json = (args.cmd == "install") or bool(getattr(args, "json", False))
             if want_json:
                 print(json.dumps({"ok": False, "error": "cache_dir_path_overlap", "message": str(exc)}, ensure_ascii=False, indent=2))
+            else:
+                print(f"[vagaa-hud] {exc}", file=sys.stderr)
+            return 2
+        try:
+            _validate_cache_dir_no_foreign_commands(cdir)
+        except ValueError as exc:
+            if want_json:
+                print(json.dumps({"ok": False, "error": "cache_dir_foreign_command", "message": str(exc)}, ensure_ascii=False, indent=2))
             else:
                 print(f"[vagaa-hud] {exc}", file=sys.stderr)
             return 2
@@ -1803,7 +2032,8 @@ def main(argv: list[str] | None = None) -> int:
                     cfg = model.save_mode(mode=model.DEFAULT_MODE, cache_dir=cdir, scope="demo")
             snap = model.demo_snapshot()
             art = render.write_rendered_artifacts(snap, cache_dir=cdir, scope="demo", mode_cfg=cfg)
-        print("[vagaa-hud] 已写入隔离演示快照（scope=demo，不修改全局模式或真实 active-scope；用 `vagaa-hud show --demo` 查看）")
+        show_demo_cmd = _format_cli_cmd(cdir, args.cache_dir, "show", demo=True)
+        print(f"[vagaa-hud] 已写入隔离演示快照（scope=demo，不修改全局模式或真实 active-scope；用 `{show_demo_cmd}` 查看）")
         print(f"  mini   : {art['mini']}")
         print(f"  ribbon : {art['ribbon']}")
         return 0
@@ -2064,7 +2294,8 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
             else:
-                print(f"[vagaa-hud] 暗房网页监视器未运行（可执行 `vagaa-hud web{demo_flag}` 一键启动）")
+                start_cmd = _format_cli_cmd(cdir, args.cache_dir, "web", demo=bool(args.demo))
+                print(f"[vagaa-hud] 暗房网页监视器未运行（可执行 `{start_cmd}` 一键启动）")
             return 0
 
         if args.port is not None:
@@ -2092,7 +2323,7 @@ def main(argv: list[str] | None = None) -> int:
                     explicit_port=(args.port is not None),
                     scope_override=scope_ovr,
                 )
-            except RuntimeError as exc:
+            except (RuntimeError, OSError, ValueError) as exc:
                 if args.json:
                     print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
                 else:
@@ -2102,14 +2333,18 @@ def main(argv: list[str] | None = None) -> int:
             open_note = "no_open"
             if do_open and info.get("file_url"):
                 launch_requested, open_note = _open_browser_app(str(info["file_url"]))
+            reopen_cmd = _format_cli_cmd(cdir, args.cache_dir, "web", demo=bool(args.demo))
+            manual_cmd = _format_cli_cmd(cdir, args.cache_dir, "web", demo=bool(args.demo), extra_args=("--no-open",))
+            stop_cmd = _format_cli_cmd(cdir, args.cache_dir, "web", demo=bool(args.demo), extra_args=("--stop",))
             info["browser_launch_requested"] = bool(launch_requested)
             info["opened"] = bool(launch_requested)
             info["open_note"] = open_note
             # Never fabricate `launcher_consumed=True`: Popen only submits an OS launch request,
             # it does NOT prove the browser rendered or redeemed the one-time token!
             info["launcher_consumed"] = False
-            info["reopen_command"] = f"vagaa-hud web{demo_flag}"
-            info["manual_open_command"] = f"vagaa-hud web{demo_flag} --no-open"
+            info["reopen_command"] = reopen_cmd
+            info["manual_open_command"] = manual_cmd
+            info["stop_command"] = stop_cmd
             if args.json:
                 print(json.dumps(info, ensure_ascii=False, indent=2))
             else:
@@ -2118,14 +2353,14 @@ def main(argv: list[str] | None = None) -> int:
                 if launch_requested:
                     print(
                         "  已向系统发起打开浏览器请求；如未自动弹出或需手动链接，"
-                        f"请运行：vagaa-hud web{demo_flag} --no-open 签发一次性启动页"
+                        f"请运行：{manual_cmd} 签发一次性启动页"
                     )
                 else:
                     if do_open:
                         print(f"[vagaa-hud] 未能发起打开浏览器请求（{open_note}），请手动打开下方一次性启动页", file=sys.stderr)
                     print(f"  手动一次性认证启动页（仅一次性有效，60s 内有效）：{info['file_url']}")
-                    print(f"  重新签发启动页：vagaa-hud web{demo_flag} --no-open")
-                print(f"  停止服务：vagaa-hud web{demo_flag} --stop")
+                    print(f"  重新签发启动页：{manual_cmd}")
+                print(f"  停止服务：{stop_cmd}")
             return 0
 
         # Foreground desktop mode shares the exact same lifecycle flock & 4-state machine!
@@ -2136,6 +2371,7 @@ def main(argv: list[str] | None = None) -> int:
             do_open=do_open,
             scope_override=scope_ovr,
             demo_flag=demo_flag,
+            custom_cache_dir=args.cache_dir,
         )
 
     if args.cmd == "install":

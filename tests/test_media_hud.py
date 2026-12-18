@@ -3437,7 +3437,7 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                 self.assertEqual(rc_m3a, 0)
                 txt_open = buf_open_out.getvalue()
                 self.assertNotIn("file://", txt_open)
-                self.assertIn("vagaa-hud web --demo --no-open", txt_open)
+                self.assertIn(f"vagaa-hud --cache-dir {shlex.quote(str(cdir_web))} web --demo --no-open", txt_open)
 
                 # M3b: --no-open prints fresh one-time file:// link marked as one-time
                 buf_noopen = io.StringIO()
@@ -3903,6 +3903,483 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                     self.assertIn("已向系统发起打开浏览器请求", md_txt, md_name)
             finally:
                 companion.stop_companion(cdir_m24, scope_override="demo")
+
+    def test_astra_r3_final_3_high_and_3_medium_regressions(self):
+        """R3 final regressions: 3 High + 3 Medium closed with real subprocess, socket, and protocol coverage."""
+        import http.server
+        import io
+        import socket
+        from unittest import mock
+        import urllib.request
+
+        hud_bin = str(PLUGIN_ROOT / "scripts" / "vagaa-hud")
+
+        def _free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return int(s.getsockname()[1])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # ------------------------------------------------------------------
+            # 1. [High 1] Custom --cache-dir pointing at a venv / tool prefix
+            #    containing a non-HUD bin/vagaa-hud MUST fail BEFORE any chmod
+            #    or write, preserving permissions & foreign command; fresh cache
+            #    creation uses O_CREAT|O_EXCL|O_NOFOLLOW!
+            # ------------------------------------------------------------------
+            tmp_venv = base / "tmp_venv"
+            venv_bin = tmp_venv / "bin"
+            venv_bin.mkdir(parents=True, mode=0o755)
+            os.chmod(tmp_venv, 0o755)
+            os.chmod(venv_bin, 0o755)
+            foreign_hud = venv_bin / "vagaa-hud"
+            foreign_hud.write_text("#!/bin/sh\necho custom-venv-tool\n", encoding="utf-8")
+            foreign_hud.chmod(0o755)
+            foreign_st0 = os.lstat(foreign_hud)
+
+            with self.assertRaises(ValueError):
+                cli.ensure_trampoline(tmp_venv)
+            r_venv = subprocess.run(
+                [hud_bin, "--cache-dir", str(tmp_venv), "install", "--apply"],
+                capture_output=True,
+                text=True,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": tmp},
+                timeout=10,
+            )
+            self.assertEqual(r_venv.returncode, 2, r_venv.stdout + r_venv.stderr)
+            venv_err = json.loads(r_venv.stdout)
+            self.assertFalse(venv_err["ok"])
+            self.assertEqual(venv_err["error"], "cache_dir_foreign_command")
+            self.assertEqual(stat.S_IMODE(os.lstat(tmp_venv).st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(os.lstat(venv_bin).st_mode), 0o755)
+            self.assertIn("custom-venv-tool", foreign_hud.read_text(encoding="utf-8"))
+            foreign_st1 = os.lstat(foreign_hud)
+            self.assertEqual((foreign_st0.st_dev, foreign_st0.st_ino), (foreign_st1.st_dev, foreign_st1.st_ino))
+            self.assertFalse((venv_bin / "current-plugin-root").exists())
+
+            # Symlink at bin/vagaa-hud-line MUST also be rejected before chmod
+            sym_venv = base / "sym_venv"
+            sym_bin = sym_venv / "bin"
+            sym_bin.mkdir(parents=True, mode=0o755)
+            os.chmod(sym_venv, 0o755)
+            os.chmod(sym_bin, 0o755)
+            (sym_bin / "vagaa-hud-line").symlink_to("/bin/echo")
+            with self.assertRaises(ValueError):
+                cli.ensure_trampoline(sym_venv)
+            self.assertEqual(stat.S_IMODE(os.lstat(sym_bin).st_mode), 0o755)
+            self.assertTrue((sym_bin / "vagaa-hud-line").is_symlink())
+
+            # Fresh cache dir creates trampolines exclusively via _atomic_create_exclusive (O_CREAT|O_EXCL|O_NOFOLLOW)
+            fresh_cdir = base / "fresh-cache-excl"
+            excl_calls: list[Path] = []
+            real_excl = cli._atomic_create_exclusive
+
+            def _spy_excl(path: Path, text: str, mode: int = 0o700) -> bool:
+                excl_calls.append(path)
+                return real_excl(path, text, mode=mode)
+
+            with mock.patch.object(cli, "_atomic_create_exclusive", side_effect=_spy_excl):
+                cli.ensure_trampoline(fresh_cdir, install_local_bin=False)
+            self.assertIn(fresh_cdir / "bin" / "vagaa-hud", excl_calls)
+            self.assertIn(fresh_cdir / "bin" / "vagaa-hud-line", excl_calls)
+
+            # ------------------------------------------------------------------
+            # 2. [High 2] Registry commit failure MUST tear down new server
+            #    (daemon & foreground), foreground serve_thread is daemon=True,
+            #    and defer_registry child self-destructs if parent crashes!
+            # ------------------------------------------------------------------
+            # 2a: Daemon registry write fails (e.g. publish.lock failure) -> new process killed & port freed
+            cdir_h2a = base / "cache-h2a-daemon-fail"
+            p_h2a = _free_port()
+            with mock.patch.object(
+                companion, "_write_companion_registry", side_effect=PermissionError("publish.lock denied")
+            ):
+                with self.assertRaises(PermissionError):
+                    cli._start_companion_daemon(cdir_h2a, port=p_h2a, explicit_port=True, scope_override="demo")
+            with self.assertRaises(OSError):
+                with socket.create_connection(("127.0.0.1", p_h2a), timeout=0.4):
+                    pass
+            self.assertFalse((cdir_h2a / "companion-demo.json").exists())
+            self.assertEqual(list(cdir_h2a.glob(".companion-ready-*")), [])
+
+            # 2b: Foreground desktop serve_thread is daemon=True + commit failure cleans up server & port
+            cdir_h2b = base / "cache-h2b-fg-fail"
+            p_h2b = _free_port()
+            srv_chk, th_chk, _rec_chk, _url_chk = companion.start_bound_server_ready(
+                cache_dir=cdir_h2b, port=0, scope_override="demo"
+            )
+            try:
+                self.assertTrue(th_chk.daemon, "Foreground companion serve_thread MUST be daemon=True")
+            finally:
+                companion.shutdown_bound_server(srv_chk, th_chk)
+
+            buf_h2b_err = io.StringIO()
+            with (
+                mock.patch.object(companion, "_write_companion_registry", side_effect=OSError("publish.lock busy")),
+                mock.patch("sys.stderr", buf_h2b_err),
+            ):
+                rc_h2b = cli._run_foreground_desktop(
+                    cdir_h2b, port=p_h2b, explicit_port=True, do_open=False, scope_override="demo"
+                )
+            self.assertEqual(rc_h2b, 1)
+            with self.assertRaises(OSError):
+                with socket.create_connection(("127.0.0.1", p_h2b), timeout=0.4):
+                    pass
+            self.assertFalse((cdir_h2b / "companion-demo.json").exists())
+
+            # 2c: defer_registry orphan watchdog self-destructs when parent crashes before writing registry
+            cdir_h2c = base / "cache-h2c-orphan"
+            model.ensure_secure_dir(cdir_h2c)
+            p_h2c = _free_port()
+            ready_h2c = cdir_h2c / ".companion-ready-demo-orphan.json"
+            orphan_runner = (
+                "import sys; sys.path.insert(0, sys.argv[1]); "
+                "from pathlib import Path; from hud import companion; "
+                "raise SystemExit(companion.serve_forever("
+                "cache_dir=Path(sys.argv[2]), port=int(sys.argv[3]), "
+                "scope_override='demo', defer_registry=True, "
+                "ready_file=Path(sys.argv[4]), commit_grace_s=0.6))"
+            )
+            orphan_proc = subprocess.Popen(
+                [sys.executable, "-I", "-B", "-c", orphan_runner, str(PLUGIN_ROOT), str(cdir_h2c), str(p_h2c), str(ready_h2c)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+            try:
+                # Wait until child writes ready_file and answers /api/ping
+                r_deadline = time.monotonic() + 4.0
+                r_doc = None
+                while time.monotonic() < r_deadline:
+                    raw_r = model.read_regular_file(ready_h2c, max_bytes=4096)
+                    if raw_r:
+                        r_doc = json.loads(raw_r)
+                        p_ok, _pc, _pe = companion._control_post(
+                            int(r_doc["port"]), str(r_doc["control_secret"]), "/api/ping", scope_override="demo", timeout_s=0.5
+                        )
+                        if p_ok and p_ok.get("ok"):
+                            break
+                    time.sleep(0.03)
+                self.assertIsNotNone(r_doc, "Orphan child never became ready")
+                # Intentionally do NOT commit companion-demo.json -> child MUST self-destruct after ~0.6s grace!
+                rc_orphan = orphan_proc.wait(timeout=4.0)
+                self.assertEqual(rc_orphan, 0)
+                with self.assertRaises(OSError):
+                    with socket.create_connection(("127.0.0.1", p_h2c), timeout=0.4):
+                        pass
+                self.assertFalse(ready_h2c.exists())
+            finally:
+                if orphan_proc.poll() is None:
+                    orphan_proc.kill()
+                    orphan_proc.wait(timeout=2)
+
+            # ------------------------------------------------------------------
+            # 3. [High 3] Explicit port switch NEVER double-kills both old & new:
+            #    - Old ACCEPTED /api/shutdown (even on shutdown_timeout) -> keep & publish NEW!
+            #    - Transient slow ping on NEW after old stopped -> keep & publish NEW!
+            #    - Old REFUSED /api/shutdown (auth_failed) -> roll back NEW & preserve OLD!
+            # ------------------------------------------------------------------
+            cdir_h3 = base / "cache-h3-switch"
+            p_old = _free_port()
+            p_new = _free_port()
+            p_new2 = _free_port()
+            p_refuse = _free_port()
+            try:
+                info_old = cli._start_companion_daemon(cdir_h3, port=p_old, explicit_port=True, scope_override="demo")
+                old_pid = int(info_old["pid"])
+                old_reg_path = cdir_h3 / "companion-demo.json"
+                old_reg_doc = json.loads(old_reg_path.read_text(encoding="utf-8"))
+
+                # 3a: Real /api/shutdown accepted by old server, then stop_companion_record reports shutdown_timeout
+                #     (e.g. old closed listener and is finishing cleanup) -> MUST commit NEW and NEVER double-kill!
+                def _accepted_then_timeout(cdir_arg, doc_arg, *, scope_override=None, timeout_s=3.5):
+                    out, _sc, _ek = companion._control_post(
+                        int(doc_arg["port"]),
+                        str(doc_arg["control_secret"]),
+                        "/api/shutdown",
+                        scope_override=scope_override,
+                        timeout_s=1.0,
+                    )
+                    self.assertIsNotNone(out)
+                    return {
+                        "stopped": False,
+                        "was_running": True,
+                        "shutdown_accepted": True,
+                        "pid": int(doc_arg["pid"]),
+                        "port": int(doc_arg["port"]),
+                        "scope_override": scope_override,
+                        "error": "shutdown_timeout",
+                    }
+
+                with mock.patch.object(companion, "stop_companion_record", side_effect=_accepted_then_timeout):
+                    info_new = cli._start_companion_daemon(cdir_h3, port=p_new, explicit_port=True, scope_override="demo")
+                self.assertEqual(info_new["port"], p_new)
+                self.assertNotEqual(info_new["pid"], old_pid)
+                # Give old daemon a moment to finish cleanup; it MUST NOT delete new registry!
+                time.sleep(0.25)
+                st_new = companion.ping_companion(cdir_h3, scope_override="demo")
+                self.assertIsNotNone(st_new)
+                self.assertEqual(st_new["port"], p_new)
+                self.assertEqual(st_new["pid"], info_new["pid"])
+
+                # 3b: Transient single ping timeout on NEW after old stopped -> MUST NOT kill healthy NEW!
+                real_ctrl_post = companion._control_post
+                ping_calls = {"new2": 0}
+
+                def _flaky_new2_ping(port_arg, secret_arg, endpoint_arg, **kw):
+                    if port_arg == p_new2 and endpoint_arg == "/api/ping":
+                        ping_calls["new2"] += 1
+                        # Let _spawn_staged_companion's 1st ping succeed, then fail the 2nd (post-stop check) with timeout
+                        if ping_calls["new2"] == 2:
+                            return (None, None, "timeout")
+                    return real_ctrl_post(port_arg, secret_arg, endpoint_arg, **kw)
+
+                with mock.patch.object(companion, "_control_post", side_effect=_flaky_new2_ping):
+                    info_new2 = cli._start_companion_daemon(cdir_h3, port=p_new2, explicit_port=True, scope_override="demo")
+                self.assertEqual(info_new2["port"], p_new2)
+                st_new2 = companion.ping_companion(cdir_h3, scope_override="demo")
+                self.assertIsNotNone(st_new2)
+                self.assertEqual(st_new2["port"], p_new2)
+
+                # 3c: Old refuses shutdown (auth_failed, shutdown_accepted=False) -> roll back NEW, keep OLD intact!
+                reg_before_refuse = old_reg_path.read_text(encoding="utf-8")
+                with mock.patch.object(
+                    companion,
+                    "stop_companion_record",
+                    return_value={
+                        "stopped": False,
+                        "was_running": True,
+                        "shutdown_accepted": False,
+                        "pid": info_new2["pid"],
+                        "port": p_new2,
+                        "error": "auth_failed",
+                    },
+                ):
+                    with self.assertRaises(RuntimeError):
+                        cli._start_companion_daemon(cdir_h3, port=p_refuse, explicit_port=True, scope_override="demo")
+                self.assertEqual(old_reg_path.read_text(encoding="utf-8"), reg_before_refuse)
+                self.assertEqual(companion.ping_companion(cdir_h3, scope_override="demo")["port"], p_new2)
+                with self.assertRaises(OSError):
+                    with socket.create_connection(("127.0.0.1", p_refuse), timeout=0.4):
+                        pass
+            finally:
+                companion.stop_companion(cdir_h3, scope_override="demo")
+
+            # ------------------------------------------------------------------
+            # 4. [Medium 1] Strict registry PID validation: missing / bool / <=1 /
+            #    non-numeric PID MUST classify as UNKNOWN_BUSY (NEVER DEAD_STALE
+            #    and NEVER ValueError) in both discover and stop paths!
+            # ------------------------------------------------------------------
+            cdir_m1 = base / "cache-m1-bad-pid"
+            model.ensure_secure_dir(cdir_m1)
+            dead_port = _free_port()
+            reg_m1 = companion._registry_path(cdir_m1, "demo")
+            bad_pid_docs = [
+                {"port": dead_port, "control_secret": "sec-m1", "scope_override": "demo"},
+                {"pid": True, "port": dead_port, "control_secret": "sec-m1", "scope_override": "demo"},
+                {"pid": False, "port": dead_port, "control_secret": "sec-m1", "scope_override": "demo"},
+                {"pid": 0, "port": dead_port, "control_secret": "sec-m1", "scope_override": "demo"},
+                {"pid": 1, "port": dead_port, "control_secret": "sec-m1", "scope_override": "demo"},
+                {"pid": -42, "port": dead_port, "control_secret": "sec-m1", "scope_override": "demo"},
+                {"pid": "not-a-pid", "port": dead_port, "control_secret": "sec-m1", "scope_override": "demo"},
+                {"pid": "12345", "port": dead_port, "control_secret": "sec-m1", "scope_override": "demo"},
+            ]
+            for bad_doc in bad_pid_docs:
+                model.atomic_write_text(reg_m1, json.dumps(bad_doc) + "\n", mode=0o600)
+                insp_bad_pid = companion.inspect_existing_companion(cdir_m1, demo=True)
+                self.assertEqual(insp_bad_pid["state"], companion.STATE_UNKNOWN_BUSY, bad_doc)
+                self.assertEqual(insp_bad_pid["reason"], "invalid_registry", bad_doc)
+
+                stop_rec_bad = companion.stop_companion_record(cdir_m1, bad_doc, scope_override="demo")
+                self.assertEqual(stop_rec_bad["error"], "invalid_registry", bad_doc)
+                self.assertFalse(stop_rec_bad["stopped"], bad_doc)
+
+                stop_bad = companion.stop_companion(cdir_m1, scope_override="demo")
+                self.assertEqual(stop_bad["error"], "invalid_registry", bad_doc)
+                self.assertTrue(reg_m1.exists(), f"Registry must be preserved for {bad_doc}")
+
+                buf_m1 = io.StringIO()
+                with mock.patch("sys.stdout", buf_m1):
+                    rc_m1 = cli.main(["--cache-dir", str(cdir_m1), "web", "--demo", "--status", "--json"])
+                self.assertEqual(rc_m1, 0)
+                m1_st = json.loads(buf_m1.getvalue())
+                self.assertEqual(m1_st["state"], companion.STATE_UNKNOWN_BUSY)
+                self.assertFalse(m1_st["running"])
+
+            # ------------------------------------------------------------------
+            # 5. [Medium 2] Repeated `--status` polling against legacy 0b05f6f
+            #    MUST use cached (pid, port, sha16(secret)) and NEVER exhaust
+            #    the legacy 8-token launch queue!
+            # ------------------------------------------------------------------
+            cdir_m2 = base / "cache-m2-legacy-queue"
+            model.ensure_secure_dir(cdir_m2)
+            sec_m2 = "legacy-secret-queue-0b05f6f"
+            token_queue: list[str] = ["user-initial-tok-000"]
+            relaunch_hits = {"count": 0}
+            launcher_m2 = companion.write_launcher_html(cdir_m2, 18799, token_queue[0], scope_override="demo")
+
+            class _Legacy8TokenQueueHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    return
+
+                def do_POST(self):
+                    if self.path == "/api/relaunch":
+                        if (self.headers.get("X-HUD-Control") or "").strip() != sec_m2:
+                            self.send_error(403, "Control secret required")
+                            return
+                        if (self.headers.get("X-HUD-Scope") or "").strip() != "demo":
+                            self.send_error(409, "Companion scope mismatch")
+                            return
+                        relaunch_hits["count"] += 1
+                        new_tok = f"relaunch-tok-{relaunch_hits['count']}"
+                        token_queue.append(new_tok)
+                        while len(token_queue) > 8:
+                            token_queue.pop(0)
+                        body = json.dumps(
+                            {
+                                "launcher": str(launcher_m2),
+                                "file_url": launcher_m2.resolve().as_uri(),
+                                "scope_override": "demo",
+                            }
+                        ).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if self.path == "/launch":
+                        length = int(self.headers.get("Content-Length") or "0")
+                        raw_body = self.rfile.read(length).decode("utf-8")
+                        tok_val = raw_body.split("token=", 1)[-1].strip()
+                        if tok_val in token_queue:
+                            token_queue.remove(tok_val)
+                            self.send_response(200)
+                            self.end_headers()
+                            self.wfile.write(b"ok")
+                            return
+                        self.send_error(403, "Expired or evicted launch token")
+                        return
+                    # Authentic 0b05f6f returns 403 on /api/ping and /api/shutdown
+                    self.send_error(403, "Invalid HUD session token")
+
+            srv_m2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Legacy8TokenQueueHandler)
+            port_m2 = srv_m2.server_address[1]
+            threading.Thread(target=srv_m2.serve_forever, daemon=True).start()
+            try:
+                companion._write_companion_registry(
+                    cdir_m2,
+                    {
+                        "pid": os.getpid(),
+                        "port": port_m2,
+                        "launcher": str(launcher_m2),
+                        "control_secret": sec_m2,
+                        "scope_override": "demo",
+                    },
+                    scope_override="demo",
+                )
+                for _i in range(12):
+                    buf_poll = io.StringIO()
+                    with mock.patch("sys.stdout", buf_poll):
+                        rc_poll = cli.main(["--cache-dir", str(cdir_m2), "web", "--demo", "--status", "--json"])
+                    self.assertEqual(rc_poll, 0)
+                    poll_doc = json.loads(buf_poll.getvalue())
+                    self.assertTrue(poll_doc["running"])
+                    self.assertTrue(poll_doc["legacy"])
+                self.assertEqual(
+                    relaunch_hits["count"],
+                    1,
+                    f"12 status polls should only call /api/relaunch ONCE (got {relaunch_hits['count']})",
+                )
+                # Cache file must exist and MUST NOT contain raw control_secret
+                cache_f = companion._legacy_probe_cache_path(cdir_m2, "demo")
+                self.assertTrue(cache_f.exists())
+                cache_txt = cache_f.read_text(encoding="utf-8")
+                self.assertNotIn(sec_m2, cache_txt)
+                self.assertIn(companion._control_secret_sha16(sec_m2), cache_txt)
+                # Original user launch token MUST still be redeemable in the 8-token queue!
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                req_launch = urllib.request.Request(
+                    f"http://127.0.0.1:{port_m2}/launch",
+                    data=b"token=user-initial-tok-000",
+                    method="POST",
+                )
+                with opener.open(req_launch, timeout=2.0) as resp:
+                    self.assertEqual(resp.status, 200)
+            finally:
+                srv_m2.shutdown()
+                srv_m2.server_close()
+
+            # ------------------------------------------------------------------
+            # 6. [Medium 3] Custom --cache-dir (including spaces) MUST propagate
+            #    with shlex.quote to reopen_command / manual_open_command /
+            #    stop_command & foreground reuse hints; executing emitted stop
+            #    command stops ONLY the custom instance while default stays alive!
+            # ------------------------------------------------------------------
+            fake_home_m3 = base / "home-m3-dual"
+            cdir_default_m3 = fake_home_m3 / ".cache" / "vagaa-media"
+            cdir_custom_m3 = base / "custom hud cache"
+            p_def_m3 = _free_port()
+            p_cust_m3 = _free_port()
+            try:
+                with mock.patch("pathlib.Path.home", return_value=fake_home_m3), mock.patch.dict(
+                    os.environ, {"HOME": str(fake_home_m3), "VAGAA_HUD_NO_OPEN": "1"}, clear=False
+                ):
+                    os.environ.pop("VAGAA_HUD_CACHE_DIR", None)
+                    os.environ.pop("XDG_CACHE_HOME", None)
+
+                    buf_def = io.StringIO()
+                    with mock.patch("sys.stdout", buf_def):
+                        rc_def = cli.main(["web", "--demo", "--port", str(p_def_m3), "--no-open", "--json"])
+                    self.assertEqual(rc_def, 0)
+                    def_doc = json.loads(buf_def.getvalue())
+                    self.assertEqual(def_doc["reopen_command"], "vagaa-hud web --demo")
+                    self.assertEqual(def_doc["manual_open_command"], "vagaa-hud web --demo --no-open")
+                    self.assertEqual(def_doc["stop_command"], "vagaa-hud web --demo --stop")
+
+                    buf_cust = io.StringIO()
+                    with mock.patch("sys.stdout", buf_cust):
+                        rc_cust = cli.main(
+                            ["--cache-dir", str(cdir_custom_m3), "web", "--demo", "--port", str(p_cust_m3), "--no-open", "--json"]
+                        )
+                    self.assertEqual(rc_cust, 0)
+                    cust_doc = json.loads(buf_cust.getvalue())
+                    quoted_custom = shlex.quote(str(cdir_custom_m3))
+                    self.assertEqual(cust_doc["reopen_command"], f"vagaa-hud --cache-dir {quoted_custom} web --demo")
+                    self.assertEqual(
+                        cust_doc["manual_open_command"], f"vagaa-hud --cache-dir {quoted_custom} web --demo --no-open"
+                    )
+                    self.assertEqual(cust_doc["stop_command"], f"vagaa-hud --cache-dir {quoted_custom} web --demo --stop")
+
+                    # Foreground reuse prompt MUST also preserve --cache-dir!
+                    buf_fg_reuse = io.StringIO()
+                    with (
+                        mock.patch.object(cli, "_open_browser_app", return_value=(True, "browser_app")),
+                        mock.patch("sys.stdout", buf_fg_reuse),
+                    ):
+                        rc_fg_reuse = cli.main(
+                            ["--cache-dir", str(cdir_custom_m3), "desktop", "--demo", "--port", str(p_cust_m3), "--open"]
+                        )
+                    self.assertEqual(rc_fg_reuse, 0)
+                    self.assertIn(cust_doc["manual_open_command"], buf_fg_reuse.getvalue())
+
+                    # Running the emitted custom stop_command MUST stop ONLY custom, leaving default running!
+                    stop_argv = shlex.split(cust_doc["stop_command"])
+                    self.assertEqual(stop_argv[0], "vagaa-hud")
+                    buf_stop_cust = io.StringIO()
+                    with mock.patch("sys.stdout", buf_stop_cust):
+                        rc_stop_cust = cli.main(stop_argv[1:])
+                    self.assertEqual(rc_stop_cust, 0)
+                    self.assertIsNone(companion.ping_companion(cdir_custom_m3, scope_override="demo"))
+                    st_def_still = companion.ping_companion(cdir_default_m3, scope_override="demo")
+                    self.assertIsNotNone(st_def_still, "Stopping custom cache instance MUST NOT stop default instance!")
+                    self.assertEqual(st_def_still["port"], p_def_m3)
+            finally:
+                companion.stop_companion(cdir_custom_m3, scope_override="demo")
+                companion.stop_companion(cdir_default_m3, scope_override="demo")
 
 
 if __name__ == "__main__":
