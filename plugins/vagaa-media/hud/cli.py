@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager
 import fcntl
 import getpass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -30,11 +31,8 @@ _SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 
 _TRAMPOLINE_MAGIC = "# VAGAA_HUD_TRAMPOLINE_V2"
 _LEGACY_TRAMPOLINE_MAGIC = "# Versionless stable trampoline for vagaa-media HUD"
-_TRAMPOLINE_LINE_MARKERS = (_TRAMPOLINE_MAGIC, _LEGACY_TRAMPOLINE_MAGIC)
-_HUD_CLI_TRAMPOLINE_MAGIC = "# VAGAA_HUD_CLI_TRAMPOLINE_V1"
+_HUD_CLI_TRAMPOLINE_MAGIC = "# VAGAA_HUD_CLI_TRAMPOLINE_V2"
 _LOCAL_BIN_PERMANENT_MAGIC = "# VAGAA_HUD_LOCAL_BIN_TRAMPOLINE_V1"
-_LOCAL_BIN_PERMANENT_MARKERS = (_LOCAL_BIN_PERMANENT_MAGIC, _HUD_CLI_TRAMPOLINE_MAGIC)
-_MANAGED_CACHE_BIN_FILES = frozenset({"vagaa-hud", "vagaa-hud-line", "current-plugin-root", "publish.lock"})
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 _LOCAL_BIN_TRAMPOLINE_SCRIPT = r"""#!/bin/sh
@@ -51,15 +49,12 @@ exit 127
 """
 
 _HUD_CLI_TRAMPOLINE_SCRIPT = r"""#!/bin/sh
-# VAGAA_HUD_CLI_TRAMPOLINE_V1
-# Versionless stable CLI trampoline for vagaa-media HUD (stored exclusively inside private cache dir).
+# VAGAA_HUD_CLI_TRAMPOLINE_V2
+# Immutable stable CLI trampoline for vagaa-media HUD (created once via O_EXCL; reads ../.vagaa-hud-meta/current-plugin-root).
 set -eu
 SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
-CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/vagaa-media}"
-ROOT_FILE="$SELF_DIR/current-plugin-root"
-if [ ! -f "$ROOT_FILE" ] || [ -L "$ROOT_FILE" ] || [ ! -O "$ROOT_FILE" ]; then
-  ROOT_FILE="$CACHE_DIR/bin/current-plugin-root"
-fi
+SELF_CACHE="$(CDPATH= cd -- "$SELF_DIR/.." && pwd -P)"
+ROOT_FILE="$SELF_CACHE/.vagaa-hud-meta/current-plugin-root"
 TARGET=""
 if [ -f "$ROOT_FILE" ] && [ ! -L "$ROOT_FILE" ] && [ -O "$ROOT_FILE" ]; then
   IFS= read -r _pr < "$ROOT_FILE" 2>/dev/null || true
@@ -81,11 +76,12 @@ exit 127
 
 _TRAMPOLINE_SCRIPT = r"""#!/bin/sh
 # VAGAA_HUD_TRAMPOLINE_V2
-# Versionless stable trampoline for vagaa-media HUD (auto-updated on SessionStart).
+# Versionless stable trampoline for vagaa-media HUD (immutable O_EXCL; reads ../.vagaa-hud-meta/current-plugin-root).
 set -eu
 SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
-CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-$(CDPATH= cd -- "$SELF_DIR/.." && pwd -P)}"
-ROOT_FILE="$SELF_DIR/current-plugin-root"
+SELF_CACHE="$(CDPATH= cd -- "$SELF_DIR/.." && pwd -P)"
+CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-$SELF_CACHE}"
+ROOT_FILE="$SELF_CACHE/.vagaa-hud-meta/current-plugin-root"
 TARGET=""
 if [ -f "$ROOT_FILE" ] && [ ! -L "$ROOT_FILE" ] && [ -O "$ROOT_FILE" ]; then
   IFS= read -r _pr < "$ROOT_FILE" 2>/dev/null || true
@@ -320,6 +316,41 @@ exit 0
 """
 
 
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+# Exact full-content SHA-256 digests of known unmodified official trampoline templates
+# (current V2 + historical published releases). Any user-modified or foreign file is rejected.
+_KNOWN_LOCAL_BIN_SHA256 = frozenset(
+    {
+        _sha256_text(_LOCAL_BIN_TRAMPOLINE_SCRIPT),
+        _sha256_text(_HUD_CLI_TRAMPOLINE_SCRIPT),
+        "6aac802f9b4c73f3900d4ff51a0f3c855d827af7c0d0d33e644c9a18136757d6",
+        "74430ad78020b7177bad3eea44a6d04db1d89ede87df814ba3b607d636f9ba43",
+    }
+)
+_KNOWN_CACHE_CLI_TRAMPOLINE_SHA256 = frozenset(
+    {
+        _sha256_text(_HUD_CLI_TRAMPOLINE_SCRIPT),
+        "74430ad78020b7177bad3eea44a6d04db1d89ede87df814ba3b607d636f9ba43",
+        "6aac802f9b4c73f3900d4ff51a0f3c855d827af7c0d0d33e644c9a18136757d6",
+    }
+)
+_KNOWN_LINE_TRAMPOLINE_SHA256 = frozenset(
+    {
+        _sha256_text(_TRAMPOLINE_SCRIPT),
+        "370399ca4bb6eb97725f30bebcb23f6657ab45ce2fe573a06c763c9c4fa51ad7",
+        "c34849c5ac8b8d8070a86b2294c9317007b61e3e048c640418eed21ab0d21ec3",
+        "9c97f821032ab0e9e42a4e39a18f0bd424dcd83fa3e8395ea836ce23069456f0",
+        "349a4621a394f7ff87b62515c9b050537e9b376efbfa34eed27edc9915546363",
+        "35385152256d5a6f9d3954aed5cc8467abb2a13b9936eac60f2bbf05a82a89f4",
+        "1a8e47bffdbb6c0cecfb9b349e3efaa14811cca024e153649185893550282ef2",
+    }
+)
+_META_DIR_NAME = ".vagaa-hud-meta"
+
+
 def _plugin_root() -> Path:
     return Path(__file__).resolve().parents[1]
 
@@ -356,9 +387,13 @@ def local_bin_hud_path(local_bin_dir: Path | None = None) -> Path:
     return base.expanduser() / "vagaa-hud"
 
 
-def current_root_path(cache_dir: Path | None = None) -> Path:
+def meta_dir_path(cache_dir: Path | None = None) -> Path:
     cdir = cache_dir or model.default_cache_dir()
-    return cdir / "bin" / "current-plugin-root"
+    return cdir / _META_DIR_NAME
+
+
+def current_root_path(cache_dir: Path | None = None) -> Path:
+    return meta_dir_path(cache_dir) / "current-plugin-root"
 
 
 _LOCAL_BIN_CONFLICT_REASONS = frozenset(
@@ -399,8 +434,13 @@ def _validate_cache_dir_no_path_overlap(
         )
 
 
-def _check_existing_managed_file(path: Path, markers: tuple[str, ...]) -> bool:
-    """Read-only O_NOFOLLOW regular-file verification that `path` belongs to vagaa-media HUD."""
+def _check_existing_trampoline_sha256(
+    path: Path,
+    allowed_digests: frozenset[str],
+    *,
+    require_exec: bool = False,
+) -> bool:
+    """Read-only O_NOFOLLOW verification that `path`'s FULL SHA-256 matches an unmodified official template."""
     try:
         rfd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
     except OSError:
@@ -409,10 +449,12 @@ def _check_existing_managed_file(path: Path, markers: tuple[str, ...]) -> bool:
         fst = os.fstat(rfd)
         if not stat.S_ISREG(fst.st_mode) or fst.st_uid != os.getuid() or fst.st_size > 32768:
             return False
-        with os.fdopen(rfd, "r", encoding="utf-8") as fh:
+        if require_exec and (fst.st_mode & 0o100) == 0:
+            return False
+        with os.fdopen(rfd, "rb") as fh:
             rfd = -1
-            existing = fh.read(32769)
-    except (OSError, UnicodeDecodeError):
+            raw = fh.read(32769)
+    except OSError:
         return False
     finally:
         if rfd >= 0:
@@ -420,11 +462,57 @@ def _check_existing_managed_file(path: Path, markers: tuple[str, ...]) -> bool:
                 os.close(rfd)
             except OSError:
                 pass
-    return bool(existing and any(m in existing for m in markers))
+    if not raw or len(raw) > 32768:
+        return False
+    return hashlib.sha256(raw).hexdigest() in allowed_digests
+
+
+def _read_single_abs_path_line(path: Path) -> str | None:
+    """Read-only O_NOFOLLOW check that `path` is a small user-owned file containing one absolute path line."""
+    try:
+        rfd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        fst = os.fstat(rfd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != os.getuid() or fst.st_size <= 0 or fst.st_size > 4096:
+            return None
+        with os.fdopen(rfd, "rb") as fh:
+            rfd = -1
+            raw = fh.read(4097)
+    except OSError:
+        return None
+    finally:
+        if rfd >= 0:
+            try:
+                os.close(rfd)
+            except OSError:
+                pass
+    if len(raw) > 4096 or b"\x00" in raw:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    lines = text.splitlines()
+    if len(lines) != 1:
+        return None
+    line = lines[0].strip()
+    if not line or not line.startswith("/"):
+        return None
+    return line
+
+
+def _is_empty_owned_lock_file(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode) and st.st_uid == os.getuid() and st.st_size == 0
 
 
 def _validate_cache_dir_no_foreign_commands(cache_dir: Path) -> None:
-    """Refuse to take over any `--cache-dir` whose `bin/` contains non-HUD commands BEFORE any mkdir/chmod/write."""
+    """Refuse to take over any `--cache-dir` containing non-HUD or user-modified commands BEFORE any mkdir/chmod/write."""
     raw_cdir = Path(cache_dir).expanduser()
     try:
         cst = os.lstat(raw_cdir)
@@ -439,61 +527,110 @@ def _validate_cache_dir_no_foreign_commands(cache_dir: Path) -> None:
     try:
         bst = os.lstat(bin_dir)
     except FileNotFoundError:
-        return
+        bst = None
     except OSError as exc:
         raise ValueError(f"无法检查缓存 bin 目录 {bin_dir}（{exc}），已拒绝接管") from exc
-    if stat.S_ISLNK(bst.st_mode) or not stat.S_ISDIR(bst.st_mode) or bst.st_uid != os.getuid():
-        raise ValueError(f"缓存目录 {cache_dir} 的 bin 目录不安全（{bin_dir}），已拒绝接管")
 
-    for name, markers in (
-        ("vagaa-hud", _LOCAL_BIN_PERMANENT_MARKERS),
-        ("vagaa-hud-line", _TRAMPOLINE_LINE_MARKERS),
-    ):
-        cand = bin_dir / name
-        try:
-            st = os.lstat(cand)
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            raise ValueError(f"无法检查 {cand}（{exc}），已拒绝接管以保护已有命令") from exc
-        if (
-            stat.S_ISLNK(st.st_mode)
-            or not stat.S_ISREG(st.st_mode)
-            or st.st_uid != os.getuid()
-            or not _check_existing_managed_file(cand, markers)
+    if bst is not None:
+        if stat.S_ISLNK(bst.st_mode) or not stat.S_ISDIR(bst.st_mode) or bst.st_uid != os.getuid():
+            raise ValueError(f"缓存目录 {cache_dir} 的 bin 目录不安全（{bin_dir}），已拒绝接管")
+
+        has_verified_line = False
+        for name, allowed in (
+            ("vagaa-hud", _KNOWN_CACHE_CLI_TRAMPOLINE_SHA256),
+            ("vagaa-hud-line", _KNOWN_LINE_TRAMPOLINE_SHA256),
         ):
-            raise ValueError(
-                f"缓存目录 {cache_dir} 的 bin/{name} 已存在非 vagaa-media 插件管理的命令（{cand}），"
-                "已拒绝接管以保护目录权限与已有命令"
-            )
+            cand = bin_dir / name
+            try:
+                st = os.lstat(cand)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ValueError(f"无法检查 {cand}（{exc}），已拒绝接管以保护已有命令") from exc
+            if (
+                stat.S_ISLNK(st.st_mode)
+                or not stat.S_ISREG(st.st_mode)
+                or st.st_uid != os.getuid()
+                or not _check_existing_trampoline_sha256(cand, allowed, require_exec=True)
+            ):
+                raise ValueError(
+                    f"缓存目录 {cache_dir} 的 bin/{name} 已存在非 vagaa-media 官方模板命令或已被用户修改（{cand}），"
+                    "已拒绝接管以保护目录权限与已有命令"
+                )
+            if name == "vagaa-hud-line":
+                has_verified_line = True
 
-    try:
-        with os.scandir(bin_dir) as it:
-            for entry in it:
-                if entry.name.startswith("."):
-                    continue
-                if entry.name not in _MANAGED_CACHE_BIN_FILES:
+        try:
+            with os.scandir(bin_dir) as it:
+                for entry in it:
+                    if entry.name.startswith("."):
+                        continue
+                    if entry.name in ("vagaa-hud", "vagaa-hud-line"):
+                        continue
+                    if entry.name == "publish.lock" and _is_empty_owned_lock_file(bin_dir / entry.name):
+                        continue
+                    # Pre-R4 installs may still contain an untouched legacy `bin/current-plugin-root`
+                    # alongside a verified official `bin/vagaa-hud-line`. Allow ONLY when verified as a
+                    # valid plugin root pointer (and NEVER write to or modify `bin/current-plugin-root`).
+                    if entry.name == "current-plugin-root" and has_verified_line:
+                        legacy_root = _read_single_abs_path_line(bin_dir / entry.name)
+                        if legacy_root:
+                            try:
+                                validate_hud_line_target(Path(legacy_root))
+                            except ValueError:
+                                pass
+                            else:
+                                continue
                     raise ValueError(
                         f"缓存目录 {cache_dir} 的 bin 目录包含非 vagaa-media 工具文件（{entry.name}），"
                         "已拒绝接管以保护已有目录权限与命令"
                     )
+        except OSError as exc:
+            raise ValueError(f"无法扫描缓存 bin 目录 {bin_dir}（{exc}），已拒绝接管") from exc
+
+    meta_dir = raw_cdir / _META_DIR_NAME
+    try:
+        mst = os.lstat(meta_dir)
+    except FileNotFoundError:
+        return
     except OSError as exc:
-        raise ValueError(f"无法扫描缓存 bin 目录 {bin_dir}（{exc}），已拒绝接管") from exc
+        raise ValueError(f"无法检查缓存元数据目录 {meta_dir}（{exc}），已拒绝接管") from exc
+    if stat.S_ISLNK(mst.st_mode) or not stat.S_ISDIR(mst.st_mode) or mst.st_uid != os.getuid():
+        raise ValueError(f"缓存目录 {cache_dir} 的 {_META_DIR_NAME} 目录不安全（{meta_dir}），已拒绝接管")
+    try:
+        with os.scandir(meta_dir) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                if entry.name == "publish.lock" and _is_empty_owned_lock_file(meta_dir / entry.name):
+                    continue
+                if entry.name == "current-plugin-root" and _read_single_abs_path_line(meta_dir / entry.name) is not None:
+                    continue
+                raise ValueError(
+                    f"缓存目录 {cache_dir} 的 {_META_DIR_NAME} 目录包含非受管文件（{entry.name}），"
+                    "已拒绝接管以保护已有文件"
+                )
+    except OSError as exc:
+        raise ValueError(f"无法扫描缓存元数据目录 {meta_dir}（{exc}），已拒绝接管") from exc
 
 
-def _write_managed_cache_trampoline(
+def _ensure_immutable_cache_trampoline(
     path: Path,
     text: str,
-    markers: tuple[str, ...],
+    allowed_digests: frozenset[str],
     *,
     mode: int = 0o700,
-) -> None:
-    """Create cache trampoline exclusively via O_CREAT|O_EXCL|O_NOFOLLOW; only update if verified HUD-managed."""
+) -> bool:
+    """Create cache trampoline once via O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW (ZERO os.replace / ZERO overwrites).
+
+    If target already exists, verifies its full content SHA-256 belongs to an unmodified known official
+    template; otherwise raises ValueError without modifying the existing file.
+    """
     if _atomic_create_exclusive(path, text, mode=mode):
-        return
-    if not _check_existing_managed_file(path, markers):
-        raise ValueError(f"拒绝覆盖非 vagaa-media 插件管理的命令：{path}")
-    model.atomic_write_text(path, text, mode=mode)
+        return True
+    if not _check_existing_trampoline_sha256(path, allowed_digests, require_exec=True):
+        raise ValueError(f"拒绝覆盖非 vagaa-media 官方模板命令或已修改脚本：{path}")
+    return False
 
 
 def _format_cli_cmd(
@@ -504,11 +641,12 @@ def _format_cli_cmd(
     demo: bool = False,
     extra_args: tuple[str, ...] = (),
 ) -> str:
-    """Format a shell-safe `vagaa-hud ...` follow-up command preserving explicit `--cache-dir` and `--demo`."""
+    """Format a shell-safe `vagaa-hud ...` follow-up command preserving resolved canonical `--cache-dir` and `--demo`."""
     parts = ["vagaa-hud"]
     if custom_cache_dir:
-        raw_arg = str(cache_dir) if cache_dir is not None else str(custom_cache_dir)
-        parts.extend(["--cache-dir", shlex.quote(raw_arg)])
+        raw_path = cache_dir if cache_dir is not None else Path(custom_cache_dir)
+        norm_arg = str(Path(raw_path).expanduser().resolve())
+        parts.extend(["--cache-dir", shlex.quote(norm_arg)])
     parts.append(subcmd)
     if demo:
         parts.append("--demo")
@@ -535,29 +673,8 @@ def _is_local_bin_conflict(reason: str) -> bool:
 
 
 def _check_existing_permanent_local_bin(dst: Path) -> bool:
-    """Read-only O_NOFOLLOW regular-file verification for an existing permanent trampoline (ZERO writes)."""
-    try:
-        rfd = os.open(dst, os.O_RDONLY | _O_NOFOLLOW)
-    except OSError:
-        return False
-    try:
-        fst = os.fstat(rfd)
-        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != os.getuid() or fst.st_size > 8192:
-            return False
-        if (fst.st_mode & 0o100) == 0:
-            return False
-        with os.fdopen(rfd, "r", encoding="utf-8") as fh:
-            rfd = -1
-            existing = fh.read(8193)
-    except (OSError, UnicodeDecodeError):
-        return False
-    finally:
-        if rfd >= 0:
-            try:
-                os.close(rfd)
-            except OSError:
-                pass
-    return bool(existing and any(m in existing for m in _LOCAL_BIN_PERMANENT_MARKERS))
+    """Read-only O_NOFOLLOW full-SHA-256 verification for an existing permanent trampoline (ZERO writes)."""
+    return _check_existing_trampoline_sha256(dst, _KNOWN_LOCAL_BIN_SHA256, require_exec=True)
 
 
 def inspect_local_bin_trampoline(
@@ -765,8 +882,9 @@ def ensure_trampoline_detailed(
     validate_hud_line_target(root)
 
     bin_dir = model.ensure_secure_dir(cdir / "bin")
-    with model.publish_lock(bin_dir):
-        root_file = bin_dir / "current-plugin-root"
+    meta_dir = model.ensure_secure_dir(cdir / _META_DIR_NAME)
+    with model.publish_lock(meta_dir):
+        root_file = meta_dir / "current-plugin-root"
         tramp = bin_dir / "vagaa-hud-line"
         cli_tramp = bin_dir / "vagaa-hud"
         should_update = True
@@ -785,7 +903,7 @@ def ensure_trampoline_detailed(
                     cur_ver = _read_plugin_version_at(cur_root)
                     new_ver = _read_plugin_version_at(root)
                     # M8: Refuse BOTH version downgrade AND unparseable target version when a valid root exists;
-                    # skip BOTH root pointer and trampoline script update as one atomic decision!
+                    # skip BOTH root pointer and trampoline creation/update as one atomic decision!
                     if new_ver is None or (cur_ver is not None and new_ver < cur_ver):
                         should_update = False
         want_local_bin = install_local_bin is True or (
@@ -797,9 +915,9 @@ def ensure_trampoline_detailed(
         )
         local_bin_status: dict[str, Any]
         if should_update:
-            _write_managed_cache_trampoline(tramp, _TRAMPOLINE_SCRIPT, _TRAMPOLINE_LINE_MARKERS, mode=0o700)
-            _write_managed_cache_trampoline(
-                cli_tramp, _HUD_CLI_TRAMPOLINE_SCRIPT, _LOCAL_BIN_PERMANENT_MARKERS, mode=0o700
+            _ensure_immutable_cache_trampoline(tramp, _TRAMPOLINE_SCRIPT, _KNOWN_LINE_TRAMPOLINE_SHA256, mode=0o700)
+            _ensure_immutable_cache_trampoline(
+                cli_tramp, _HUD_CLI_TRAMPOLINE_SCRIPT, _KNOWN_CACHE_CLI_TRAMPOLINE_SHA256, mode=0o700
             )
             model.atomic_write_text(root_file, f"{root}\n", mode=0o600)
             if want_local_bin:
@@ -856,18 +974,13 @@ def _settings_path(client: str) -> Path:
 
 
 def _is_verified_trampoline_file(path_str: str) -> bool:
-    """Verify an arbitrary custom `--cache-dir` trampoline via owner + regular file + magic marker."""
+    """Verify an arbitrary custom `--cache-dir` trampoline via owner + regular file + full template SHA-256."""
     if not path_str or not os.path.isabs(path_str):
         return False
     p = Path(path_str)
     if p.name != "vagaa-hud-line":
         return False
-    raw = model.read_regular_file(p, max_bytes=8192)
-    if not raw:
-        return False
-    if not raw.startswith("#!/bin/sh\n"):
-        return False
-    return (_TRAMPOLINE_MAGIC in raw) or (_LEGACY_TRAMPOLINE_MAGIC in raw)
+    return _check_existing_trampoline_sha256(p, _KNOWN_LINE_TRAMPOLINE_SHA256, require_exec=False)
 
 
 def _is_managed_target(path_str: str, hud_line_path: str, extra_paths: tuple[str, ...]) -> bool:
@@ -1385,18 +1498,51 @@ def _validate_explicit_port(port: int) -> int:
     return port
 
 
-def _terminate_staged_process(
+class CompanionPortConflictError(RuntimeError):
+    """Raised when an ALIVE companion already runs on a different port than explicitly requested."""
+
+    def __init__(
+        self,
+        *,
+        running_port: int,
+        requested_port: int,
+        running_pid: int,
+        stop_command: str,
+    ) -> None:
+        self.running_port = int(running_port)
+        self.requested_port = int(requested_port)
+        self.running_pid = int(running_pid)
+        self.stop_command = stop_command
+        msg = (
+            f"暗房监视器已在 127.0.0.1:{self.running_port} 运行；"
+            f"如需换用端口 {self.requested_port}，请先运行 `{self.stop_command}` 再启动"
+        )
+        super().__init__(msg)
+
+    def to_json_payload(self) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error": "port_in_use_by_existing",
+            "running_port": self.running_port,
+            "requested_port": self.requested_port,
+            "running_pid": self.running_pid,
+            "stop_command": self.stop_command,
+            "message": str(self),
+        }
+
+
+def _terminate_companion_process(
     proc: subprocess.Popen[bytes],
-    staged_doc: dict[str, Any] | None = None,
+    reg_doc: dict[str, Any] | None = None,
     *,
     scope_override: str | None = None,
 ) -> None:
-    """Cleanly shut down and reap a staged companion child process on rollback or timeout."""
-    if staged_doc is not None and proc.poll() is None:
+    """Cleanly shut down and reap a spawned companion child process on timeout or interruption."""
+    if reg_doc is not None and proc.poll() is None:
         try:
             companion._control_post(
-                int(staged_doc["port"]),
-                str(staged_doc["control_secret"]),
+                int(reg_doc["port"]),
+                str(reg_doc["control_secret"]),
                 "/api/shutdown",
                 scope_override=scope_override,
                 timeout_s=0.6,
@@ -1418,21 +1564,44 @@ def _terminate_staged_process(
             pass
 
 
-def _spawn_staged_companion(
+def _finalize_companion_info(
+    cdir: Path,
+    reg_doc: dict[str, Any],
+    *,
+    scope_override: str | None = None,
+) -> dict[str, Any]:
+    cdir_abs = cdir.expanduser().resolve()
+    lp = companion._validate_launcher_path(cdir_abs, reg_doc.get("launcher"), scope_override=scope_override)
+    file_url = lp.as_uri() if lp is not None else ""
+    launcher_str = str(lp) if lp is not None else str(reg_doc.get("launcher") or "")
+    if not file_url:
+        reinfo, _code, _err = companion.relaunch_companion_record(cdir_abs, reg_doc, scope_override=scope_override)
+        if reinfo:
+            file_url = str(reinfo["file_url"])
+            launcher_str = str(reinfo["launcher"])
+    return {
+        "pid": int(reg_doc["pid"]),
+        "port": int(reg_doc["port"]),
+        "launcher": launcher_str,
+        "file_url": file_url,
+        "scope_override": scope_override,
+        "reused": False,
+    }
+
+
+def _spawn_companion_process(
     cdir: Path,
     *,
     bind_port: int,
     scope_override: str | None = None,
     timeout_s: float = 3.5,
-) -> tuple[subprocess.Popen[bytes], dict[str, Any]] | None:
-    """Spawn a detached companion with `defer_registry=True`, writing readiness metadata to a private staging file.
+) -> dict[str, Any] | None:
+    """Spawn a detached companion daemon (child writes its own registry under caller's lifecycle lock).
 
-    Verifies via authenticated `/api/ping` that `pid == proc.pid` and `port == bind_port` (or >0 when 0)
-    BEFORE returning, without touching any existing scope registry file!
+    Polls the scope registry + authenticated `/api/ping` confirming `pid == proc.pid` and `port == reg['port']`
+    (matching `bind_port` when non-zero). Terminates the child and cleans up its owned registry on timeout/error.
     """
     cdir_abs = model.ensure_secure_dir(cdir).resolve()
-    scope_tag = model.validate_scope_id(scope_override) if scope_override else "live"
-    ready_file = cdir_abs / f".companion-ready-{scope_tag}-{secrets.token_hex(6)}.json"
     runner = (
         "import sys; sys.path.insert(0, sys.argv[1]); "
         "from pathlib import Path; "
@@ -1440,9 +1609,7 @@ def _spawn_staged_companion(
         "raise SystemExit(companion.serve_forever("
         "cache_dir=Path(sys.argv[2]), "
         "port=int(sys.argv[3]), "
-        "scope_override=(sys.argv[4] or None), "
-        "defer_registry=True, "
-        "ready_file=Path(sys.argv[5])))"
+        "scope_override=(sys.argv[4] or None)))"
     )
     proc = subprocess.Popen(
         [
@@ -1455,7 +1622,6 @@ def _spawn_staged_companion(
             str(cdir_abs),
             str(bind_port),
             scope_override or "",
-            str(ready_file),
         ],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -1463,132 +1629,50 @@ def _spawn_staged_companion(
         start_new_session=True,
         close_fds=True,
     )
-    staged_doc: dict[str, Any] | None = None
+    owned_reg: dict[str, Any] | None = None
+
+    def _cleanup_owned() -> None:
+        nonlocal owned_reg
+        if owned_reg is None:
+            st_cur, _rc, doc_cur = companion._read_registry_state(cdir_abs, scope_override=scope_override)
+            if st_cur == "valid" and doc_cur is not None and doc_cur.get("pid") == proc.pid:
+                owned_reg = doc_cur
+        _terminate_companion_process(proc, owned_reg, scope_override=scope_override)
+        if owned_reg is not None:
+            companion._cleanup_companion_registry_if_owner(
+                cdir_abs, str(owned_reg.get("control_secret") or ""), scope_override=scope_override
+            )
+
     try:
         deadline = time.monotonic() + max(1.0, float(timeout_s))
         while time.monotonic() < deadline:
-            raw = model.read_regular_file(ready_file, max_bytes=4096)
-            if raw:
-                try:
-                    cand = json.loads(raw)
-                except ValueError:
-                    cand = None
-                if isinstance(cand, dict) and int(cand.get("pid") or 0) == proc.pid:
-                    reg_port = int(cand.get("port") or 0)
-                    secret = str(cand.get("control_secret") or "")
-                    if reg_port > 0 and secret and (bind_port == 0 or reg_port == int(bind_port)):
-                        ping_out, _code, _err = companion._control_post(
-                            reg_port, secret, "/api/ping", scope_override=scope_override, timeout_s=0.6
-                        )
-                        if (
-                            ping_out
-                            and ping_out.get("ok")
-                            and int(ping_out.get("pid") or 0) == proc.pid
-                            and int(ping_out.get("port") or 0) == reg_port
-                        ):
-                            staged_doc = cand
-                            return (proc, cand)
+            reg_state, _rc, cand = companion._read_registry_state(cdir_abs, scope_override=scope_override)
+            if reg_state == "valid" and cand is not None and cand.get("pid") == proc.pid:
+                owned_reg = cand
+                reg_port = int(cand["port"])
+                secret = str(cand["control_secret"])
+                if reg_port > 0 and secret and (bind_port == 0 or reg_port == int(bind_port)):
+                    ping_out, _code, _err = companion._control_post(
+                        reg_port, secret, "/api/ping", scope_override=scope_override, timeout_s=0.6
+                    )
+                    if (
+                        ping_out
+                        and ping_out.get("ok") is True
+                        and ping_out.get("pid") == proc.pid
+                        and not isinstance(ping_out.get("pid"), bool)
+                        and ping_out.get("port") == reg_port
+                        and not isinstance(ping_out.get("port"), bool)
+                    ):
+                        return _finalize_companion_info(cdir_abs, cand, scope_override=scope_override)
             if proc.poll() is not None:
+                _cleanup_owned()
                 return None
             time.sleep(0.025)
-        _terminate_staged_process(proc, staged_doc, scope_override=scope_override)
+        _cleanup_owned()
         return None
     except BaseException:
-        _terminate_staged_process(proc, staged_doc, scope_override=scope_override)
+        _cleanup_owned()
         raise
-    finally:
-        try:
-            if ready_file.exists() and not ready_file.is_symlink():
-                ready_file.unlink()
-        except OSError:
-            pass
-
-
-def _should_rollback_new_after_stop(
-    stop_res: dict[str, Any],
-    old_reg: dict[str, Any],
-    *,
-    scope_override: str | None = None,
-) -> bool:
-    """Decide whether a port-switch must roll back the new instance after attempting to stop the old one.
-
-    Returns True ONLY when the old instance refused/did-not-accept shutdown and is still able to serve
-    (preserving old registry). Once the old instance has ACCEPTED `/api/shutdown` (even on `shutdown_timeout`
-    while waiting to clean registry) or has stopped listening (`connection_refused`), returns False so we
-    NEVER double-kill both old and new instances into a zero-instance outage!
-    """
-    if stop_res.get("stopped") or not stop_res.get("was_running"):
-        return False
-    if stop_res.get("shutdown_accepted") is True:
-        return False
-    err_code = str(stop_res.get("error") or "")
-    if err_code in ("legacy_unsupported_shutdown", "auth_failed", "scope_mismatch"):
-        return True
-    # Unconfirmed stop failure (e.g. request timeout before acceptance): verify whether old is still serving
-    old_port = companion._validate_registry_port(old_reg.get("port"))
-    old_secret = old_reg.get("control_secret")
-    if old_port is None or not isinstance(old_secret, str) or not old_secret:
-        return True
-    _p_out, _p_code, p_err = companion._control_post(
-        old_port, old_secret, "/api/ping", scope_override=scope_override, timeout_s=0.8
-    )
-    if p_err == "connection_refused":
-        return False
-    return True
-
-
-def _verify_staged_alive_for_commit(
-    new_proc: subprocess.Popen[bytes],
-    staged_doc: dict[str, Any],
-    *,
-    scope_override: str | None = None,
-) -> bool:
-    """Bounded short retry verifying a staged daemon didn't crash; never kills a live server on one slow ping."""
-    if new_proc.poll() is not None:
-        return False
-    new_port = int(staged_doc["port"])
-    new_secret = str(staged_doc["control_secret"])
-    refused_all = True
-    for attempt in range(3):
-        if new_proc.poll() is not None:
-            return False
-        recheck, _rc_code, rc_err = companion._control_post(
-            new_port, new_secret, "/api/ping", scope_override=scope_override, timeout_s=0.8
-        )
-        if recheck and recheck.get("ok"):
-            return int(recheck.get("pid") or 0) == new_proc.pid
-        if rc_err != "connection_refused":
-            refused_all = False
-        if attempt < 2:
-            time.sleep(0.08)
-    if new_proc.poll() is not None:
-        return False
-    return not refused_all
-
-
-def _finalize_staged_info(
-    cdir: Path,
-    staged_doc: dict[str, Any],
-    *,
-    scope_override: str | None = None,
-) -> dict[str, Any]:
-    cdir_abs = cdir.expanduser().resolve()
-    lp = companion._validate_launcher_path(cdir_abs, staged_doc.get("launcher"), scope_override=scope_override)
-    file_url = lp.as_uri() if lp is not None else ""
-    launcher_str = str(lp) if lp is not None else str(staged_doc.get("launcher") or "")
-    if not file_url:
-        reinfo, _code, _err = companion.relaunch_companion_record(cdir_abs, staged_doc, scope_override=scope_override)
-        if reinfo:
-            file_url = str(reinfo["file_url"])
-            launcher_str = str(reinfo["launcher"])
-    return {
-        "pid": int(staged_doc["pid"]),
-        "port": int(staged_doc["port"]),
-        "launcher": launcher_str,
-        "file_url": file_url,
-        "scope_override": scope_override,
-        "reused": False,
-    }
 
 
 def _start_companion_daemon(
@@ -1598,16 +1682,18 @@ def _start_companion_daemon(
     explicit_port: bool,
     scope_override: str | None = None,
     timeout_s: float = 3.5,
+    custom_cache_dir: str | None = None,
 ) -> dict[str, Any]:
-    """Start, reuse, or zero-loss port-switch a loopback companion daemon under `companion_lifecycle_lock`.
+    """Start or reuse a loopback companion daemon under `companion_lifecycle_lock`.
 
     Structural invariants:
       - 4-state discovery (`ABSENT` / `DEAD_STALE` / `ALIVE` / `UNKNOWN_BUSY`):
         * `UNKNOWN_BUSY`: NEVER spawn a new instance, NEVER fall back to random port, NEVER overwrite/delete registry.
         * `ALIVE` (same port or implicit): reuse via `/api/relaunch`; if relaunch fails, abort WITHOUT spawning a 2nd instance.
-        * `ALIVE` (explicit different port): start NEW daemon with `defer_registry=True` FIRST -> verify `/api/ping` ->
-          gracefully stop OLD daemon -> if stop fails, terminate NEW daemon and preserve OLD registry -> commit NEW registry!
-        * `ABSENT` or `DEAD_STALE` (after safe stale cleanup): spawn new staged daemon -> commit registry.
+        * `ALIVE` (explicit different port): fail-closed with `CompanionPortConflictError` pointing to `stop_command`,
+          leaving the existing instance and registry 100% untouched.
+        * `ABSENT` or `DEAD_STALE` (after safe stale cleanup): spawn child daemon (which writes its own registry)
+          and verify `/api/ping` before releasing `companion_lifecycle_lock`.
     """
     if explicit_port:
         _validate_explicit_port(port)
@@ -1649,42 +1735,20 @@ def _start_companion_daemon(
                     )
                 return {**reinfo, "reused": True, "legacy": bool(insp.get("legacy"))}
 
-            # Explicit port switch: NEVER stop old server before verifying the new server is bound & ready!
-            if insp.get("legacy"):
-                raise RuntimeError(
-                    f"旧版暗房监视器（127.0.0.1:{insp['port']}，PID {insp['pid']}）不支持自动停机，"
-                    "已保留原服务并中止端口切换；请手动结束旧进程后重试"
-                )
-
-            spawned = _spawn_staged_companion(
-                cdir_abs, bind_port=port, scope_override=scope_override, timeout_s=timeout_s
+            # Fail-closed when user explicitly requests a different port while an instance is already ALIVE.
+            stop_cmd = _format_cli_cmd(
+                cdir_abs,
+                custom_cache_dir,
+                "web",
+                demo=(scope_override == "demo"),
+                extra_args=("--stop",),
             )
-            if spawned is None:
-                raise RuntimeError(
-                    f"目标端口 127.0.0.1:{port} 启动新暗房监视器失败（端口可能被占用），"
-                    f"已保留原暗房监视器（127.0.0.1:{insp['port']}，PID {insp['pid']}）"
-                )
-            new_proc, staged_doc = spawned
-            try:
-                stop_res = companion.stop_companion_record(cdir_abs, old_reg, scope_override=scope_override)
-                if _should_rollback_new_after_stop(stop_res, old_reg, scope_override=scope_override):
-                    err_code = stop_res.get("error") or "stop_failed"
-                    raise RuntimeError(
-                        f"无法停止原暗房监视器（127.0.0.1:{insp['port']}，PID {insp['pid']}，原因：{err_code}），"
-                        "已终止新实例回滚并保留原注册表"
-                    )
-
-                if not _verify_staged_alive_for_commit(new_proc, staged_doc, scope_override=scope_override):
-                    raise RuntimeError(f"新暗房监视器（127.0.0.1:{port}）在切换确认前异常退出")
-
-                companion._write_companion_registry(cdir_abs, staged_doc, scope_override=scope_override)
-                return _finalize_staged_info(cdir_abs, staged_doc, scope_override=scope_override)
-            except BaseException:
-                _terminate_staged_process(new_proc, staged_doc, scope_override=scope_override)
-                companion._cleanup_companion_registry_if_owner(
-                    cdir_abs, str(staged_doc.get("control_secret") or ""), scope_override=scope_override
-                )
-                raise
+            raise CompanionPortConflictError(
+                running_port=int(insp["port"]),
+                requested_port=int(port),
+                running_pid=int(insp["pid"]),
+                stop_command=stop_cmd,
+            )
 
         if state == companion.STATE_DEAD_STALE:
             old_reg = insp.get("registry") or {}
@@ -1693,25 +1757,16 @@ def _start_companion_daemon(
                 companion._cleanup_companion_registry_if_owner(cdir_abs, old_sec, scope_override=scope_override)
 
         # Only ABSENT or confirmed-dead DEAD_STALE may spawn a fresh instance or fall back to random port
-        spawned = _spawn_staged_companion(
+        info = _spawn_companion_process(
             cdir_abs, bind_port=port, scope_override=scope_override, timeout_s=timeout_s
         )
-        if spawned is None and not explicit_port and port != 0:
-            spawned = _spawn_staged_companion(
+        if info is None and not explicit_port and port != 0:
+            info = _spawn_companion_process(
                 cdir_abs, bind_port=0, scope_override=scope_override, timeout_s=timeout_s
             )
-        if spawned is None:
+        if info is None:
             raise RuntimeError(f"暗房网页监视器未能在 127.0.0.1:{port} 启动（端口可能被占用）")
-        new_proc, staged_doc = spawned
-        try:
-            companion._write_companion_registry(cdir_abs, staged_doc, scope_override=scope_override)
-            return _finalize_staged_info(cdir_abs, staged_doc, scope_override=scope_override)
-        except BaseException:
-            _terminate_staged_process(new_proc, staged_doc, scope_override=scope_override)
-            companion._cleanup_companion_registry_if_owner(
-                cdir_abs, str(staged_doc.get("control_secret") or ""), scope_override=scope_override
-            )
-            raise
+        return info
 
 
 def _run_foreground_desktop(
@@ -1763,49 +1818,21 @@ def _run_foreground_desktop(
                         return 1
                     reuse_uri = str(reinfo["file_url"])
             else:
-                if insp.get("legacy"):
-                    print(
-                        f"[vagaa-hud] 旧版暗房监视器（127.0.0.1:{insp['port']}，PID {insp['pid']}）不支持自动停机，"
-                        "已保留原服务并中止端口切换",
-                        file=sys.stderr,
-                    )
-                    return 1
-                try:
-                    srv, serve_thread, record, file_url = companion.start_bound_server_ready(
-                        cache_dir=cdir_abs, port=port, scope_override=scope_override
-                    )
-                except (OSError, RuntimeError) as exc:
-                    print(
-                        f"[vagaa-hud] 目标端口 127.0.0.1:{port} 启动失败（{exc}），"
-                        f"已保留原暗房监视器（127.0.0.1:{insp['port']}，PID {insp['pid']}）",
-                        file=sys.stderr,
-                    )
-                    return 1
-                try:
-                    stop_res = companion.stop_companion_record(cdir_abs, old_reg, scope_override=scope_override)
-                    if _should_rollback_new_after_stop(stop_res, old_reg, scope_override=scope_override):
-                        companion.shutdown_bound_server(srv, serve_thread)
-                        err_code = stop_res.get("error") or "stop_failed"
-                        print(
-                            f"[vagaa-hud] 无法停止原暗房监视器（127.0.0.1:{insp['port']}，PID {insp['pid']}，原因：{err_code}），"
-                            "已回滚并保留原注册表",
-                            file=sys.stderr,
-                        )
-                        return 1
-                    companion._write_companion_registry(cdir_abs, record, scope_override=scope_override)
-                except (OSError, RuntimeError, ValueError) as exc:
-                    companion.shutdown_bound_server(srv, serve_thread)
-                    companion._cleanup_companion_registry_if_owner(
-                        cdir_abs, str(record.get("control_secret") or ""), scope_override=scope_override
-                    )
-                    print(f"[vagaa-hud] 写入暗房监视器注册表失败（{exc}），已关闭新实例", file=sys.stderr)
-                    return 1
-                except BaseException:
-                    companion.shutdown_bound_server(srv, serve_thread)
-                    companion._cleanup_companion_registry_if_owner(
-                        cdir_abs, str(record.get("control_secret") or ""), scope_override=scope_override
-                    )
-                    raise
+                stop_cmd = _format_cli_cmd(
+                    cdir_abs,
+                    custom_cache_dir,
+                    "web",
+                    demo=(scope_override == "demo" or bool(demo_flag.strip())),
+                    extra_args=("--stop",),
+                )
+                err = CompanionPortConflictError(
+                    running_port=int(insp["port"]),
+                    requested_port=int(port),
+                    running_pid=int(insp["pid"]),
+                    stop_command=stop_cmd,
+                )
+                print(f"[vagaa-hud] {err}", file=sys.stderr)
+                return 1
         else:
             if state == companion.STATE_DEAD_STALE:
                 old_sec = str((insp.get("registry") or {}).get("control_secret") or "")
@@ -2322,7 +2349,14 @@ def main(argv: list[str] | None = None) -> int:
                     port=eff_port,
                     explicit_port=(args.port is not None),
                     scope_override=scope_ovr,
+                    custom_cache_dir=args.cache_dir,
                 )
+            except CompanionPortConflictError as exc:
+                if args.json:
+                    print(json.dumps(exc.to_json_payload(), ensure_ascii=False, indent=2))
+                else:
+                    print(f"[vagaa-hud] {exc}", file=sys.stderr)
+                return 1
             except (RuntimeError, OSError, ValueError) as exc:
                 if args.json:
                     print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
