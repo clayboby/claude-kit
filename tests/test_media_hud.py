@@ -2831,6 +2831,191 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_hud_ui_overhaul_web_daemon_trampolines_render_and_commands(self):
+        """Verify /vagaa-media:hud commands, progressive idle bar, CLI/PATH trampolines, and non-blocking web daemon."""
+        # 1. Slash command & plugin.json invariants
+        hud_cmd_md = (PLUGIN_ROOT / "commands" / "hud.md").read_text(encoding="utf-8")
+        self.assertIn("name: hud", hud_cmd_md)
+        self.assertIn("fenced code block", hud_cmd_md)
+        self.assertIn("web --open", hud_cmd_md)
+        self.assertIn("vagaa-hud show", hud_cmd_md)
+        media_hud_md = (PLUGIN_ROOT / "commands" / "media-hud.md").read_text(encoding="utf-8")
+        self.assertIn("/vagaa-media:hud", media_hud_md)
+        self.assertIn("fenced code block", media_hud_md)
+        self.assertIn("web --open", media_hud_md)
+        pj = json.loads((PLUGIN_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        self.assertIs(pj["userConfig"]["media_mcp_token"].get("sensitive"), True)
+        self.assertIs(pj["userConfig"]["media_mcp_token"].get("required"), True)
+
+        # 2. Progressive idle statusline & terminal drawer footer
+        wide_idle = render.render_idle_statusline(None, max_cols=72, color=False)
+        self.assertEqual(wide_idle, "○ media 就绪 · /vagaa-media:hud")
+        narrow_idle = render.render_idle_statusline(None, max_cols=24, color=False)
+        self.assertEqual(narrow_idle, "○ media 就绪")
+        self.assertNotIn("/vagaa", narrow_idle)
+
+        done_snap = model.build_snapshot(
+            [model.project_job_row({"job_id": "img-old-1", "service": "image", "status": "completed", "progress": 1.0, "updated_at": 100})],
+            scope="demo",
+            now=2000,
+        )
+        wide_done = render.render_statusline(done_snap, mode="ribbon", auto_reveal=False, max_cols=72, color=False, now=2000)
+        self.assertEqual(wide_done, "○ media 就绪 · 1完成 · /vagaa-media:hud")
+        narrow_done = render.render_statusline(done_snap, mode="ribbon", auto_reveal=False, max_cols=16, color=False, now=2000)
+        self.assertEqual(narrow_done, "○ media 就绪")
+
+        for snap_arg in (None, model.demo_snapshot()):
+            drawer_txt = render.render_terminal_drawer(snap_arg, mode_cfg={"mode": "ribbon", "auto_reveal": False}, color=False)
+            self.assertIn("/vagaa-media:hud web（开网页）· /vagaa-media:hud off|mini|ribbon", drawer_txt)
+
+        # 3. Companion HTML layout & UX invariants
+        self.assertIn("white-space: nowrap; flex-shrink: 0;", companion.COMPANION_HTML)
+        self.assertIn("brand-info", companion.COMPANION_HTML)
+        self.assertIn("终端底栏档位", companion.COMPANION_HTML)
+        self.assertIn("打开媒体库后台", companion.COMPANION_HTML)
+        self.assertIn('document.getElementById("viewRibbon").addEventListener("click"', companion.COMPANION_HTML)
+        self.assertIn("let webExpanded = true;", companion.COMPANION_HTML)
+
+        # 4. CLI trampoline (`<cache>/bin/vagaa-hud`) + safe `~/.local/bin/vagaa-hud` installation
+        syn_cli = subprocess.run(["/bin/sh", "-n"], input=cli._HUD_CLI_TRAMPOLINE_SCRIPT, text=True, capture_output=True, timeout=5)
+        self.assertEqual(syn_cli.returncode, 0, syn_cli.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "cache"
+            lbin = base / "local-bin"
+            lbin.mkdir(mode=0o755)
+
+            cli.ensure_trampoline(cdir, install_local_bin=True, local_bin_dir=lbin)
+            cli_tramp = cli.cli_trampoline_path(cdir)
+            lbin_hud = lbin / "vagaa-hud"
+            self.assertTrue(cli_tramp.is_file() and os.access(cli_tramp, os.X_OK))
+            self.assertTrue(lbin_hud.is_file() and os.access(lbin_hud, os.X_OK))
+            # Parent dir permissions preserved (not forced to 0700)
+            self.assertEqual(stat.S_IMODE(os.lstat(lbin).st_mode), 0o755)
+
+            # Running the local-bin trampoline works with isolated HOME/VAGAA_HUD_CACHE_DIR
+            env_tramp = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": tmp, "VAGAA_HUD_CACHE_DIR": str(cdir)}
+            r_tr = subprocess.run([str(lbin_hud), "status"], capture_output=True, text=True, env=env_tramp, timeout=10)
+            self.assertEqual(r_tr.returncode, 0, r_tr.stderr)
+            self.assertIn('"mode_cfg"', r_tr.stdout)
+
+            # Foreign file in ~/.local/bin/vagaa-hud MUST NEVER be overwritten
+            lbin_foreign = base / "local-bin-foreign"
+            lbin_foreign.mkdir(mode=0o755)
+            foreign_cmd = lbin_foreign / "vagaa-hud"
+            foreign_cmd.write_text("#!/bin/sh\necho foreign-user-tool\n", encoding="utf-8")
+            foreign_cmd.chmod(0o755)
+            res_for = cli.install_local_bin_trampoline(lbin_foreign)
+            self.assertFalse(res_for["installed"])
+            self.assertEqual(res_for["reason"], "occupied_foreign_command")
+            self.assertIn("foreign-user-tool", foreign_cmd.read_text(encoding="utf-8"))
+
+            # Symlink in ~/.local/bin/vagaa-hud MUST NEVER be overwritten
+            lbin_sym = base / "local-bin-sym"
+            lbin_sym.mkdir(mode=0o755)
+            (lbin_sym / "vagaa-hud").symlink_to(foreign_cmd)
+            res_sym = cli.install_local_bin_trampoline(lbin_sym)
+            self.assertFalse(res_sym["installed"])
+            self.assertEqual(res_sym["reason"], "occupied_foreign_or_symlink")
+
+            # 5. Non-blocking `vagaa-hud web --demo` daemon lifecycle (<1.5s), auth checks, reuse & `--stop`
+            import socket
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                free_port = s.getsockname()[1]
+
+            hud_bin = str(PLUGIN_ROOT / "scripts" / "vagaa-hud")
+            env_web = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": tmp,
+                "VAGAA_HUD_CACHE_DIR": str(cdir),
+                "VAGAA_HUD_NO_OPEN": "1",
+            }
+            try:
+                t0 = time.monotonic()
+                r_start = subprocess.run(
+                    [hud_bin, "--cache-dir", str(cdir), "web", "--demo", "--port", str(free_port), "--json"],
+                    capture_output=True,
+                    text=True,
+                    env=env_web,
+                    timeout=10,
+                )
+                dt = time.monotonic() - t0
+                self.assertEqual(r_start.returncode, 0, r_start.stderr)
+                self.assertLess(dt, 2.5, f"web daemon start unexpectedly slow: {dt:.2f}s")
+                start_info = json.loads(r_start.stdout)
+                self.assertEqual(start_info["port"], free_port)
+                self.assertFalse(start_info["reused"])
+                self.assertTrue(start_info["file_url"].startswith("file://"))
+
+                # Unauthenticated /api/ping and /api/shutdown MUST return 403
+                for ep in ("/api/ping", "/api/shutdown"):
+                    req_bad = urllib.request.Request(f"http://127.0.0.1:{free_port}{ep}", data=b"{}", method="POST")
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_ep:
+                        urllib.request.urlopen(req_bad, timeout=3)
+                    self.assertEqual(ctx_ep.exception.code, 403, ep)
+                    ctx_ep.exception.close()
+
+                # Reuse running daemon
+                r_reuse = subprocess.run(
+                    [hud_bin, "--cache-dir", str(cdir), "web", "--demo", "--port", str(free_port), "--json"],
+                    capture_output=True,
+                    text=True,
+                    env=env_web,
+                    timeout=10,
+                )
+                self.assertEqual(r_reuse.returncode, 0, r_reuse.stderr)
+                reuse_info = json.loads(r_reuse.stdout)
+                self.assertTrue(reuse_info["reused"])
+                self.assertEqual(reuse_info["pid"], start_info["pid"])
+
+                # Status check reports running
+                r_st = subprocess.run(
+                    [hud_bin, "--cache-dir", str(cdir), "web", "--demo", "--status", "--json"],
+                    capture_output=True,
+                    text=True,
+                    env=env_web,
+                    timeout=10,
+                )
+                self.assertEqual(r_st.returncode, 0, r_st.stderr)
+                st_info = json.loads(r_st.stdout)
+                self.assertTrue(st_info["running"])
+                self.assertEqual(st_info["port"], free_port)
+
+                # Clean stop tears down process, registry, and listening port
+                r_stop = subprocess.run(
+                    [hud_bin, "--cache-dir", str(cdir), "web", "--demo", "--stop", "--json"],
+                    capture_output=True,
+                    text=True,
+                    env=env_web,
+                    timeout=10,
+                )
+                self.assertEqual(r_stop.returncode, 0, r_stop.stderr)
+                stop_info = json.loads(r_stop.stdout)
+                self.assertTrue(stop_info["stopped"])
+                self.assertFalse((cdir / "companion-demo.json").exists())
+
+                r_st2 = subprocess.run(
+                    [hud_bin, "--cache-dir", str(cdir), "web", "--demo", "--status", "--json"],
+                    capture_output=True,
+                    text=True,
+                    env=env_web,
+                    timeout=10,
+                )
+                self.assertFalse(json.loads(r_st2.stdout)["running"])
+                with self.assertRaises(OSError):
+                    with socket.create_connection(("127.0.0.1", free_port), timeout=0.5):
+                        pass
+            finally:
+                subprocess.run(
+                    [hud_bin, "--cache-dir", str(cdir), "web", "--demo", "--stop"],
+                    capture_output=True,
+                    text=True,
+                    env=env_web,
+                    timeout=5,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

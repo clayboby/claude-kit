@@ -212,10 +212,20 @@ def render_idle_statusline(
     """Render persistent non-expiring idle/health capsule (never disappears on 60s silence)."""
     eff_health = health if (health in model.VALID_HEALTH_STATES) else _snapshot_health(snapshot)
     txt, col = _health_label(eff_health)
-    if eff_health == model.HEALTH_READY and isinstance(snapshot, dict):
-        completed = int((snapshot.get("counts") or {}).get("completed", 0))
+    if eff_health == model.HEALTH_READY:
+        completed = int((snapshot.get("counts") or {}).get("completed", 0)) if isinstance(snapshot, dict) else 0
         if completed > 0:
-            txt = f"○ media 就绪 · {completed}完成"
+            wide = f"○ media 就绪 · {completed}完成 · /vagaa-media:hud"
+            mid = f"○ media 就绪 · {completed}完成"
+            if display_width(wide) <= max_cols:
+                txt = wide
+            elif display_width(mid) <= max_cols:
+                txt = mid
+            else:
+                txt = "○ media 就绪"
+        else:
+            wide = "○ media 就绪 · /vagaa-media:hud"
+            txt = wide if display_width(wide) <= max_cols else "○ media 就绪"
     plain = truncate_display(txt, max_cols)
     return f"{col}{plain}{RST}" if color else plain
 
@@ -289,7 +299,8 @@ def render_statusline(
                 if primary_done_fresh and primary and primary.get("asset_id"):
                     plain = f"● {completed} 就绪 · {primary['asset_id']}"
                 else:
-                    plain = f"● {completed} 就绪 · media"
+                    wide_mini = f"● {completed} 就绪 · /vagaa-media:hud"
+                    plain = wide_mini if display_width(wide_mini) <= max_cols else f"● {completed} 就绪 · media"
                 return c(FG_EMERALD, truncate_display(plain, max_cols))
             if primary_done_fresh and primary is not None:
                 lbl = _service_label(primary) or "任务"
@@ -300,8 +311,18 @@ def render_statusline(
                 else:
                     plain = f"● {lbl}完成 {sid} · {completed} 就绪"
                 return c(FG_EMERALD, truncate_display(plain, max_cols))
-            return c(FG_MUTED, truncate_display(f"○ media 就绪 · {completed}完成", max_cols))
-        return c(FG_MUTED, truncate_display("○ media 就绪", max_cols))
+            wide_done = f"○ media 就绪 · {completed}完成 · /vagaa-media:hud"
+            mid_done = f"○ media 就绪 · {completed}完成"
+            if display_width(wide_done) <= max_cols:
+                plain = wide_done
+            elif display_width(mid_done) <= max_cols:
+                plain = mid_done
+            else:
+                plain = truncate_display("○ media 就绪", max_cols)
+            return c(FG_MUTED, plain)
+        wide_idle = "○ media 就绪 · /vagaa-media:hud"
+        plain_idle = wide_idle if display_width(wide_idle) <= max_cols else truncate_display("○ media 就绪", max_cols)
+        return c(FG_MUTED, plain_idle)
 
     if failed > 0 and running == 0 and queued == 0:
         err_tag = ""
@@ -416,7 +437,9 @@ def render_terminal_drawer(snapshot: dict[str, Any] | None, *, mode_cfg: dict[st
     lines.append(c(FG_MUTED, "─" * 64))
 
     if not snapshot:
-        lines.append(c(FG_MUTED, "○ media 就绪 — 尚无本地任务快照（可执行 `vagaa-hud demo` 预览，或等待媒体工具调用自动唤醒）。"))
+        lines.append(c(FG_MUTED, "○ media 就绪 — 尚无本地任务快照（可运行 /vagaa-media:hud web 开网页，或 `vagaa-hud demo` 预览）。"))
+        lines.append(c(FG_MUTED, "─" * 64))
+        lines.append(c(FG_MUTED, "/vagaa-media:hud web（开网页）· /vagaa-media:hud off|mini|ribbon"))
         return "\n".join(lines)
 
     health = _snapshot_health(snapshot)
@@ -501,7 +524,7 @@ def render_terminal_drawer(snapshot: dict[str, Any] | None, *, mode_cfg: dict[st
     if snapshot.get("omitted"):
         lines.append(c(FG_MUTED, f"  … 另有 {snapshot['omitted']} 项未展开"))
     lines.append(c(FG_MUTED, "─" * 64))
-    lines.append(c(FG_MUTED, "快捷控制（零 token）：vagaa-hud off|mini|ribbon|drawer | auto on|off | desktop"))
+    lines.append(c(FG_MUTED, "/vagaa-media:hud web（开网页）· /vagaa-media:hud off|mini|ribbon"))
     return "\n".join(lines)
 
 

@@ -1,20 +1,19 @@
 ---
 name: media-hud
-description: Control the vagaa-media CLI + Desktop status HUD (off|mini|ribbon|drawer|auto|show|desktop|install)
+description: 媒体暗房监视器（推荐改用极短命令 /vagaa-media:hud；空=看面板 | web=一键开网页 | mini/bar/drawer/off）
 disable-model-invocation: true
 ---
 
-# vagaa-media Status HUD
+# vagaa-media Status HUD（兼容入口，推荐使用 `/vagaa-media:hud`）
 
-Use the plugin's local `vagaa-hud` helper (zero-network hot path, no extra polling inside the model loop) to inspect or toggle the real-time media status HUD.
+使用本地 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud"` 零网络热路径控制暗房监视器与终端底栏：
 
-1. Map `$ARGUMENTS` directly to `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud"`:
-   - `off` / `mini` / `ribbon` / `drawer` → switch HUD mode (`off` clears the statusLine to 0 lines).
-   - `auto on` / `auto off` → toggle Auto-Reveal (hide HUD automatically when idle).
-   - `theme dark` / `theme light` → toggle companion darkroom vs. silver-halide light theme.
-   - `show` (or empty `$ARGUMENTS`) → print the Quiet Cinema terminal drawer snapshot.
-   - `desktop` → tell the user how to launch the local `127.0.0.1` floating HUD (`"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud" desktop --open`), or check `status`.
-   - `install` / `uninstall` → run dry-run first and show the proposed `statusLine` diff before applying with `--apply`.
-   - `modui` → dump validated Sema `MOD_UI` 8-element JSON trees (`terminal` / `desktop`).
-2. Keep the reply concise (≤ 6 lines) and never print credentials or raw tokens.
-3. For zero-token instant toggles outside the conversation, remind the user they can also run `vagaa-hud off|mini|ribbon|drawer` directly in any terminal.
+1. 按 `$ARGUMENTS` 直接映射到 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud"`：
+   - **空参数** 或 `show`（可带 `--demo`）→ 执行 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud" show`。**硬性规定**：必须将 `vagaa-hud show` 的完整输出**原样放进 fenced code block 逐字展示**，严禁改写或总结成散文。
+   - `web` / `open` / `panel` / `desktop`（可带 `--demo`、`--stop`、`--status`、`--port`）→ 若含 `--stop`/`--status` 直接执行 `web <参数>`，否则立刻执行 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud" web --open` 并返回认证启动链接与 1 行确认（不再只口头给教程）。
+   - `drawer` → 执行 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud" drawer` 后立刻追加执行 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud" show` 并用 fenced code block 原样展示。
+   - `off` / `mini` / `micro` / `ribbon` / `bar` → 映射 `micro`→`mini`、`bar`→`ribbon`，切换底栏档位并用 1 行确认。
+   - `auto on|off` / `theme dark|light` / `status` / `doctor` / `demo` / `modui` → 原样透传。
+   - `install` / `uninstall` → 默认先 dry-run 展示变更，明确带 `--apply` 才落盘。
+2. 严禁打印任何凭据或原始令牌。
+3. 可顺带提示用户更短命令 `/vagaa-media:hud`（空=终端面板、`web`=开网页），或在任意终端零 token 直跑 `vagaa-hud`。

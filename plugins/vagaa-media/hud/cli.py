@@ -29,7 +29,37 @@ _SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 
 _TRAMPOLINE_MAGIC = "# VAGAA_HUD_TRAMPOLINE_V2"
 _LEGACY_TRAMPOLINE_MAGIC = "# Versionless stable trampoline for vagaa-media HUD"
+_HUD_CLI_TRAMPOLINE_MAGIC = "# VAGAA_HUD_CLI_TRAMPOLINE_V1"
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+_HUD_CLI_TRAMPOLINE_SCRIPT = r"""#!/bin/sh
+# VAGAA_HUD_CLI_TRAMPOLINE_V1
+# Versionless stable CLI trampoline for vagaa-media HUD (auto-updated on install/SessionStart).
+set -eu
+SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
+CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/vagaa-media}"
+ROOT_FILE="$SELF_DIR/current-plugin-root"
+if [ ! -f "$ROOT_FILE" ] || [ -L "$ROOT_FILE" ] || [ ! -O "$ROOT_FILE" ]; then
+  ROOT_FILE="$CACHE_DIR/bin/current-plugin-root"
+fi
+TARGET=""
+if [ -f "$ROOT_FILE" ] && [ ! -L "$ROOT_FILE" ] && [ -O "$ROOT_FILE" ]; then
+  IFS= read -r _pr < "$ROOT_FILE" 2>/dev/null || true
+  case "$_pr" in
+    /*)
+      _cand="$_pr/scripts/vagaa-hud"
+      if [ -f "$_cand" ] && [ ! -L "$_cand" ] && [ -x "$_cand" ] && [ -O "$_cand" ]; then
+        TARGET="$_cand"
+      fi
+      ;;
+  esac
+fi
+if [ -n "$TARGET" ]; then
+  exec "$TARGET" "$@"
+fi
+printf '[vagaa-hud] 未找到有效的 vagaa-media 插件目录，请先在插件目录运行 scripts/vagaa-hud install --apply\n' >&2
+exit 127
+"""
 
 _TRAMPOLINE_SCRIPT = r"""#!/bin/sh
 # VAGAA_HUD_TRAMPOLINE_V2
@@ -298,9 +328,80 @@ def trampoline_path(cache_dir: Path | None = None) -> Path:
     return cdir / "bin" / "vagaa-hud-line"
 
 
+def cli_trampoline_path(cache_dir: Path | None = None) -> Path:
+    cdir = cache_dir or model.default_cache_dir()
+    return cdir / "bin" / "vagaa-hud"
+
+
+def local_bin_hud_path(local_bin_dir: Path | None = None) -> Path:
+    base = local_bin_dir if local_bin_dir is not None else (Path.home() / ".local" / "bin")
+    return base.expanduser() / "vagaa-hud"
+
+
 def current_root_path(cache_dir: Path | None = None) -> Path:
     cdir = cache_dir or model.default_cache_dir()
     return cdir / "bin" / "current-plugin-root"
+
+
+def _atomic_write_in_existing_dir(path: Path, text: str, mode: int = 0o700) -> None:
+    """Atomically write `path` inside an already-validated parent directory without altering parent permissions."""
+    parent = path.parent
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing to overwrite symlink: {path}")
+    except FileNotFoundError:
+        pass
+    tmp = parent / f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def install_local_bin_trampoline(local_bin_dir: Path | None = None) -> dict[str, Any]:
+    """Install versionless `vagaa-hud` into `~/.local/bin/vagaa-hud` ONLY if unoccupied or already ours."""
+    lbin = (local_bin_dir if local_bin_dir is not None else (Path.home() / ".local" / "bin")).expanduser()
+    dst = lbin / "vagaa-hud"
+    try:
+        if lbin.is_symlink():
+            return {"installed": False, "path": str(dst), "reason": "local_bin_is_symlink"}
+        lbin.mkdir(parents=True, exist_ok=True)
+        lst = os.lstat(lbin)
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode) or lst.st_uid != os.getuid():
+            return {"installed": False, "path": str(dst), "reason": "unsafe_local_bin_dir"}
+    except OSError as exc:
+        return {"installed": False, "path": str(dst), "reason": f"mkdir_failed:{exc.errno}"}
+
+    try:
+        st = os.lstat(dst)
+    except FileNotFoundError:
+        st = None
+    except OSError as exc:
+        return {"installed": False, "path": str(dst), "reason": f"stat_failed:{exc.errno}"}
+
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return {"installed": False, "path": str(dst), "reason": "occupied_foreign_or_symlink"}
+        existing = model.read_regular_file(dst, max_bytes=8192)
+        if not existing or _HUD_CLI_TRAMPOLINE_MAGIC not in existing:
+            return {"installed": False, "path": str(dst), "reason": "occupied_foreign_command"}
+
+    try:
+        _atomic_write_in_existing_dir(dst, _HUD_CLI_TRAMPOLINE_SCRIPT, mode=0o700)
+    except (OSError, ValueError) as exc:
+        return {"installed": False, "path": str(dst), "reason": f"write_failed:{exc}"}
+    return {"installed": True, "path": str(dst)}
 
 
 def _read_plugin_version_at(root: Path) -> tuple[int, int, int] | None:
@@ -343,11 +444,14 @@ def ensure_trampoline(
     *,
     plugin_root: Path | None = None,
     allow_downgrade: bool = False,
+    install_local_bin: bool | None = None,
+    local_bin_dir: Path | None = None,
 ) -> Path:
-    """Atomically and serially install/refresh the versionless 0700 trampoline & current-plugin-root.
+    """Atomically and serially install/refresh versionless 0700 trampolines (`vagaa-hud-line` & `vagaa-hud`) & root pointer.
 
     Validates target executability (`-x`) and refuses semver downgrades when an already-valid
     newer plugin root is registered (unless ``allow_downgrade=True``).
+    Also syncs `~/.local/bin/vagaa-hud` (when unoccupied or already ours) for default cache installs.
     """
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
     root = (plugin_root or _plugin_root()).resolve()
@@ -357,6 +461,7 @@ def ensure_trampoline(
     with model.publish_lock(bin_dir):
         root_file = bin_dir / "current-plugin-root"
         tramp = bin_dir / "vagaa-hud-line"
+        cli_tramp = bin_dir / "vagaa-hud"
         should_update = True
         if not allow_downgrade:
             cur_raw = model.read_regular_file(root_file, max_bytes=4096)
@@ -379,6 +484,15 @@ def ensure_trampoline(
         if should_update:
             model.atomic_write_text(root_file, f"{root}\n", mode=0o600)
             model.atomic_write_text(tramp, _TRAMPOLINE_SCRIPT, mode=0o700)
+            model.atomic_write_text(cli_tramp, _HUD_CLI_TRAMPOLINE_SCRIPT, mode=0o700)
+            if install_local_bin is True or (
+                install_local_bin is None
+                and (
+                    local_bin_dir is not None
+                    or cdir.resolve() == model.default_cache_dir().expanduser().resolve()
+                )
+            ):
+                install_local_bin_trampoline(local_bin_dir)
         return tramp
 
 
@@ -846,16 +960,21 @@ def run_doctor(
 
 def _open_browser_app(url: str) -> None:
     """Open companion HUD in minimal browser window on macOS or Linux (best effort)."""
+    if os.environ.get("VAGAA_HUD_NO_OPEN") == "1":
+        return
     if sys.platform == "darwin":
-        chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-        if chrome.exists():
-            subprocess.Popen(
-                [str(chrome), f"--app={url}", "--window-size=440,640"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            return
+        for browser in (
+            Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+        ):
+            if browser.exists():
+                subprocess.Popen(
+                    [str(browser), f"--app={url}", "--window-size=480,760"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return
         subprocess.Popen(["open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         return
     opener = shutil.which("xdg-open")
@@ -863,6 +982,97 @@ def _open_browser_app(url: str) -> None:
         subprocess.Popen([opener, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     else:
         print(f"[vagaa-hud] 未检测到默认浏览器启动器，请手动打开：{url}")
+
+
+def _seed_demo_scope_for_web(cdir: Path) -> None:
+    sdir = model.scope_dir(cdir, "demo", create=True)
+    with model.publish_lock(sdir):
+        cfg = model.load_mode(cdir, scope="demo")
+        if cfg["mode"] == "off":
+            cfg = model.save_mode(mode="drawer", cache_dir=cdir, scope="demo")
+        render.write_rendered_artifacts(model.demo_snapshot(), cache_dir=cdir, scope="demo", mode_cfg=cfg)
+
+
+def _start_companion_daemon(
+    cdir: Path,
+    *,
+    port: int,
+    explicit_port: bool,
+    scope_override: str | None = None,
+    timeout_s: float = 3.5,
+) -> dict[str, Any]:
+    """Start (or reuse) a detached loopback companion daemon via `python3 -I -B`, wait until ready, and return metadata."""
+    existing = companion.try_relaunch_existing_info(cdir, scope_override=scope_override)
+    if existing:
+        if (not explicit_port) or int(existing["port"]) == int(port):
+            return {**existing, "reused": True}
+        companion.stop_companion(cdir, scope_override=scope_override)
+
+    runner = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "from pathlib import Path; "
+        "from hud import companion; "
+        "raise SystemExit(companion.serve_forever("
+        "cache_dir=Path(sys.argv[2]), "
+        "port=int(sys.argv[3]), "
+        "scope_override=(sys.argv[4] or None)))"
+    )
+
+    def _spawn_once(bind_port: int) -> dict[str, Any] | None:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                runner,
+                str(_plugin_root()),
+                str(cdir),
+                str(bind_port),
+                scope_override or "",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        deadline = time.monotonic() + max(1.0, float(timeout_s))
+        while time.monotonic() < deadline:
+            _, reg = companion._read_registry_doc(cdir, scope_override=scope_override)
+            if reg and int(reg.get("pid") or 0) == proc.pid:
+                ping = companion.ping_companion(cdir, scope_override=scope_override)
+                if ping:
+                    raw_lp = Path(str(reg.get("launcher") or ""))
+                    file_url = raw_lp.resolve().as_uri() if raw_lp.is_file() and not raw_lp.is_symlink() else ""
+                    if not file_url:
+                        reinfo = companion.try_relaunch_existing_info(cdir, scope_override=scope_override)
+                        if reinfo:
+                            file_url = str(reinfo["file_url"])
+                            raw_lp = Path(str(reinfo["launcher"]))
+                    return {
+                        "pid": proc.pid,
+                        "port": int(ping["port"]),
+                        "launcher": str(raw_lp),
+                        "file_url": file_url,
+                        "scope_override": scope_override,
+                        "reused": False,
+                    }
+            if proc.poll() is not None:
+                return None
+            time.sleep(0.025)
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        return None
+
+    info = _spawn_once(port)
+    if info is None and not explicit_port and port != 0:
+        info = _spawn_once(0)
+    if info is None:
+        raise RuntimeError(f"暗房网页监视器未能在 127.0.0.1:{port} 启动（端口可能被占用）")
+    return info
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -911,7 +1121,21 @@ def main(argv: list[str] | None = None) -> int:
     p_desk = sub.add_parser("desktop", help="Start local 127.0.0.1 companion floating HUD")
     p_desk.add_argument("--port", type=int, default=None)
     p_desk.add_argument("--open", action="store_true", help="Open browser / app window automatically")
+    p_desk.add_argument("--no-open", action="store_true", help="Do not open browser window")
     p_desk.add_argument("--demo", action="store_true", help="Serve isolated demo scope without touching active-scope or global mode")
+    p_desk.add_argument("--daemon", "--background", dest="daemon", action="store_true", help="Run detached in background and return immediately (<1s)")
+    p_desk.add_argument("--stop", action="store_true", help="Stop background companion server")
+    p_desk.add_argument("--status", action="store_true", help="Check background companion server status")
+    p_desk.add_argument("--json", action="store_true", help="Output structured JSON for daemon/status/stop")
+
+    p_web = sub.add_parser("web", help="One-click non-blocking local 127.0.0.1 darkroom web monitor (daemon + open)")
+    p_web.add_argument("--port", type=int, default=None)
+    p_web.add_argument("--open", action="store_true", help="Open browser window automatically (default for web)")
+    p_web.add_argument("--no-open", action="store_true", help="Start background web server without launching browser")
+    p_web.add_argument("--demo", action="store_true", help="Serve isolated demo scope without touching active-scope or global mode")
+    p_web.add_argument("--stop", action="store_true", help="Stop background web monitor")
+    p_web.add_argument("--status", action="store_true", help="Check background web monitor status")
+    p_web.add_argument("--json", action="store_true", help="Output structured JSON")
 
     p_inst = sub.add_parser("install", help="Configure CC / Sema statusLine (dry-run unless --apply)")
     p_inst.add_argument("--client", default="both", choices=("claude", "sema", "both"))
@@ -1146,28 +1370,72 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
 
-    if args.cmd == "desktop":
-        scope_ovr: str | None = None
+    if args.cmd in ("desktop", "web"):
+        is_web = args.cmd == "web"
+        scope_ovr: str | None = "demo" if args.demo else None
+        demo_flag = " --demo" if args.demo else ""
+
+        if args.stop:
+            res = companion.stop_companion(cdir, scope_override=scope_ovr)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif res.get("stopped"):
+                print(f"[vagaa-hud] 已停止暗房网页监视器（127.0.0.1:{res.get('port')}，PID {res.get('pid')}）")
+            else:
+                print("[vagaa-hud] 当前未检测到运行中的暗房网页监视器")
+            return 0
+
+        if args.status:
+            st = companion.ping_companion(cdir, scope_override=scope_ovr)
+            payload = st if st else {"running": False, "scope_override": scope_ovr}
+            if args.json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            elif st:
+                print(f"[vagaa-hud] 暗房网页监视器运行中：http://127.0.0.1:{st['port']}/（PID {st['pid']}）")
+            else:
+                print(f"[vagaa-hud] 暗房网页监视器未运行（可执行 `vagaa-hud web{demo_flag}` 一键启动）")
+            return 0
+
         eff_port = args.port if args.port is not None else (companion.DEFAULT_DEMO_PORT if args.demo else companion.DEFAULT_PORT)
         if args.demo:
-            scope_ovr = "demo"
-            sdir = model.scope_dir(cdir, "demo", create=True)
-            with model.publish_lock(sdir):
-                cfg = model.load_mode(cdir, scope="demo")
-                if cfg["mode"] == "off":
-                    cfg = model.save_mode(mode="drawer", cache_dir=cdir, scope="demo")
-                render.write_rendered_artifacts(model.demo_snapshot(), cache_dir=cdir, scope="demo", mode_cfg=cfg)
-        # M6: Reuse ONLY an existing companion matching the exact same scope_override!
+            _seed_demo_scope_for_web(cdir)
+
+        use_daemon = is_web or bool(getattr(args, "daemon", False))
+        do_open = (not bool(getattr(args, "no_open", False))) if is_web else (bool(args.open) and not bool(getattr(args, "no_open", False)))
+
+        if use_daemon:
+            try:
+                info = _start_companion_daemon(
+                    cdir,
+                    port=eff_port,
+                    explicit_port=(args.port is not None),
+                    scope_override=scope_ovr,
+                )
+            except RuntimeError as exc:
+                print(f"[vagaa-hud] {exc}", file=sys.stderr)
+                return 1
+            if do_open and info.get("file_url"):
+                _open_browser_app(str(info["file_url"]))
+            if args.json:
+                print(json.dumps(info, ensure_ascii=False, indent=2))
+            else:
+                verb = "复用已运行" if info.get("reused") else "已在后台启动"
+                print(f"[vagaa-hud] 暗房网页监视器{verb}：http://127.0.0.1:{info['port']}/（PID {info['pid']}）")
+                print(f"  一次性认证启动页：{info['file_url']}")
+                print(f"  停止服务：vagaa-hud web{demo_flag} --stop")
+            return 0
+
+        # Foreground desktop mode (100% backwards compatible)
         existing_uri = companion.try_relaunch_existing(cdir, scope_override=scope_ovr)
         if existing_uri:
             print(f"[vagaa-hud] 检测到已在运行的伴生浮窗，已重签一次性启动页：{existing_uri}")
-            if args.open:
+            if do_open:
                 _open_browser_app(existing_uri)
             return 0
         return companion.serve_forever(
             cache_dir=cdir,
             port=eff_port,
-            on_ready=(_open_browser_app if args.open else None),
+            on_ready=(_open_browser_app if do_open else None),
             scope_override=scope_ovr,
         )
 

@@ -32,6 +32,7 @@ include facts from their verified deployment; the token is `sensitive`, so Claud
 | Skill `image-edit-and-reference` | References, identity, edits — and which of those are exposed today |
 | Skill `music-and-sfx` | BGM, SFX, levels |
 | `skills/_shared/cluster-facts.md` | The one facts file the five skills point to (nodes, timings, presets, voices, limits, error codes); each skill carries its sha256 |
+| Command `/vagaa-media:hud` | Real-time darkroom monitor (verbatim terminal panel / one-click `web` browser window / `mini`·`bar`·`off` status bar). User-invoked only |
 | Command `/vagaa-media:media-status` | Recent jobs, what is in flight, what is completed but not fetched. User-invoked only |
 | Hook `SessionStart` | Health probe plus one authenticated `server/discover`, so a bad token, a bad URL and a down service are told apart before you waste a turn |
 | Hook `PostToolUse` | After a media fetch or `tts` call, relays the stable `/assets/<id>` (`asset_url`) into the conversation |
@@ -138,31 +139,31 @@ Then restart sema to apply the updated version.
 - **Safe credential storage & self-wake**: `vagaa-hud auth` saves gateway credentials into an OS Keychain entry isolated per `--config-dir` (macOS `security -i` / Linux `secret-tool`, never passing tokens in argv) or a strict `0600` regular file (`--no-keychain`), binding `endpoint.json` strictly to the chosen backend. When hooks are absent (e.g. Sema), `vagaa-hud-line` performs an atomically locked, throttled background `--self-wake` that only activates when no other account owns `active-scope`.
 - **Bounded daemon lifetime**: the per-scope syncer (`hud/syncd.py`) receives credentials only via stdin pipe into memory and exits cleanly when its verified host process exits, when idle/offline reaches its 30-minute bounded lease, when another account takes foreground focus, or when HUD is turned `off`.
 - **Works across CLI + Desktop**:
-  - **Claude Code CLI & Sema CLI**: native `settings.json -> statusLine` (safely wraps your existing `statusLine` with recursion protection and short timeout).
-  - **Claude Desktop & Sema Desktop**: local `127.0.0.1` floating darkroom companion window (`vagaa-hud desktop --open`; or isolated `vagaa-hud desktop --demo --open`) with real-time SSE updates, 4-shot storyboard rail (`review_overall` + `seam_ssim`), and a live Sema `MOD_UI` 8-element tree inspector ready for native mounting.
+  - **Claude Code CLI & Sema CLI**: native `settings.json -> statusLine` (safely wraps your existing `statusLine` with recursion protection and short timeout), progressive idle self-discovery (`○ media 就绪 · /vagaa-media:hud`), and zero-version PATH trampoline `~/.local/bin/vagaa-hud` installed by `vagaa-hud install --apply`.
+  - **One-Click Darkroom Web Monitor (`/vagaa-media:hud web` / `vagaa-hud web`)**: non-blocking background `127.0.0.1` floating darkroom window (`<1s` return, `vagaa-hud web --stop` to stop cleanly) with real-time SSE updates, full task cards on first open, 4-shot storyboard rail (`review_overall` + `seam_ssim`), media library `/admin` quick link, and a live Sema `MOD_UI` 8-element tree inspector ready for native mounting.
 
 ```bash
-# Preview locally with isolated synthetic demo data (does NOT touch global mode or active-scope)
-./plugins/vagaa-media/scripts/vagaa-hud demo
-./plugins/vagaa-media/scripts/vagaa-hud show --demo
+# In-session slash commands (shortest entry)
+/vagaa-media:hud              # Verbatim terminal darkroom panel
+/vagaa-media:hud web          # One-click non-blocking browser darkroom window
+/vagaa-media:hud mini|bar|off # Switch terminal bottom status bar
 
-# Save credentials safely via stdin pipe or interactive prompt (NEVER --token argv)
-./plugins/vagaa-media/scripts/vagaa-hud auth --url https://media.example.com/mcp
-# Or strict 0600 file backend instead of OS Keychain:
-./plugins/vagaa-media/scripts/vagaa-hud auth --no-keychain --credentials-stdin
-
-# Zero-token mode toggles & diagnostics (or use /vagaa-media:media-hud in-session)
-./plugins/vagaa-media/scripts/vagaa-hud off|mini|ribbon|drawer
-./plugins/vagaa-media/scripts/vagaa-hud auto on|off
-./plugins/vagaa-media/scripts/vagaa-hud doctor
-
-# Wire into Claude Code / Sema statusLine (dry-run by default; add --apply to write with .bak backup)
+# Wire into Claude Code / Sema statusLine + ~/.local/bin/vagaa-hud (dry-run by default)
 ./plugins/vagaa-media/scripts/vagaa-hud install --client both
 ./plugins/vagaa-media/scripts/vagaa-hud install --client both --apply
 
-# Launch the local 127.0.0.1 floating desktop HUD (or isolated demo window with --demo)
-./plugins/vagaa-media/scripts/vagaa-hud desktop --open
-./plugins/vagaa-media/scripts/vagaa-hud desktop --demo --open
+# After install --apply, run `vagaa-hud` directly in any terminal (0 LLM tokens):
+vagaa-hud demo && vagaa-hud show --demo
+vagaa-hud web                 # Non-blocking background web monitor (+ --demo / --status / --stop)
+vagaa-hud web --stop
+vagaa-hud off|mini|ribbon|drawer
+vagaa-hud auto on|off
+vagaa-hud doctor
+
+# Save credentials safely via stdin pipe or interactive prompt (NEVER --token argv)
+vagaa-hud auth --url https://media.example.com/mcp
+# Or strict 0600 file backend instead of OS Keychain:
+vagaa-hud auth --no-keychain --credentials-stdin
 ```
 
 ## Develop

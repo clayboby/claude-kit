@@ -16,13 +16,14 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import socketserver
 import threading
 import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from . import model, render
+from . import creds, model, render
 
 DEFAULT_PORT = 18791
 DEFAULT_DEMO_PORT = 18792
@@ -73,15 +74,17 @@ html, body {
   -webkit-font-smoothing: antialiased;
 }
 .shell {
-  max-width: 440px; margin: 0 auto; padding: 12px;
+  max-width: 560px; margin: 0 auto; padding: 12px;
   display: flex; flex-direction: column; gap: 10px;
 }
 .topbar {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 7px 10px; border-radius: 12px;
+  padding: 8px 10px; border-radius: 12px;
   background: var(--surface); border: 1px solid var(--border);
+  min-width: 0;
 }
-.brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.brand { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; overflow: hidden; }
+.brand-info { min-width: 0; flex: 1 1 auto; overflow: hidden; }
 .pulse-dot {
   width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto;
   background: var(--muted); transition: background 0.2s ease;
@@ -90,20 +93,35 @@ html, body {
 .pulse-dot.done { background: var(--emerald); }
 .pulse-dot.failed { background: var(--coral); box-shadow: 0 0 10px var(--coral); }
 @keyframes breath { 0%,100% { opacity: 0.45; transform: scale(0.92); } 50% { opacity: 1; transform: scale(1.12); } }
-.brand-title { font-weight: 600; letter-spacing: 0.01em; white-space: nowrap; }
+.brand-title { font-weight: 600; font-size: 13px; letter-spacing: 0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .brand-sub { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.controls { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; }
+.controls { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; flex: 0 0 auto; flex-shrink: 0; }
 .btn {
   appearance: none; border: 1px solid var(--border); background: var(--surface-2);
-  color: var(--ink); border-radius: 7px; padding: 4px 8px; font-size: 11px;
+  color: var(--ink); border-radius: 7px; padding: 4px 8px; font-size: 11px; line-height: 1.3;
+  white-space: nowrap; flex-shrink: 0; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
   cursor: pointer; font-family: inherit; transition: border-color 0.15s, background 0.15s;
 }
 .btn:hover { border-color: var(--border-strong); }
 .btn.active { border-color: var(--amber); color: var(--amber); background: rgba(229, 169, 60, 0.10); }
 .btn.icon { padding: 4px 7px; }
-.seg {
-  display: flex; gap: 4px; padding: 4px; border-radius: 10px;
+.btn.link-accent { border-color: rgba(229, 169, 60, 0.35); color: var(--amber); background: rgba(229, 169, 60, 0.08); }
+.btn.link-accent:hover { border-color: var(--amber); background: rgba(229, 169, 60, 0.16); }
+.btn.muted-pill { color: var(--muted); cursor: default; opacity: 0.85; }
+.mode-panel {
+  display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 11px;
   background: var(--surface); border: 1px solid var(--border);
+}
+.mode-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0;
+}
+.mode-label {
+  font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.mode-label b { color: var(--ink); font-weight: 600; }
+.seg {
+  display: flex; gap: 4px; padding: 3px; border-radius: 9px;
+  background: var(--bg); border: 1px solid var(--border);
 }
 .seg .btn { flex: 1; border: 1px solid transparent; background: transparent; text-align: center; }
 .seg .btn.active { background: var(--surface-2); border-color: var(--border-strong); color: var(--ink); }
@@ -130,8 +148,11 @@ html, body {
   padding: 9px 12px; border-radius: 10px;
   background: var(--surface); border: 1px solid var(--border);
   display: flex; flex-direction: column; gap: 6px;
+  cursor: pointer; transition: border-color 0.15s;
 }
+.ribbon:hover { border-color: var(--border-strong); }
 .ribbon-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-family: var(--font-mono); font-size: 12px; }
+.ribbon-foot { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted); }
 .track { height: 3px; width: 100%; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
 .track > i { display: block; height: 100%; border-radius: 999px; background: var(--amber); transition: width 0.35s ease; }
 .track > i.done { background: var(--emerald); }
@@ -171,7 +192,8 @@ html, body {
   padding: 5px 7px; border-radius: 7px; background: var(--surface-2); border: 1px solid var(--border);
   font-family: var(--font-mono); font-size: 11px; display: flex; justify-content: space-between; gap: 6px;
 }
-.card-foot { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 11px; }
+.card-foot { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 11px; flex-wrap: wrap; }
+.card-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .err-line { color: var(--coral); font-family: var(--font-mono); font-size: 11px; }
 .empty {
   padding: 18px 12px; border-radius: 10px; text-align: center;
@@ -200,7 +222,7 @@ html, body {
   <div class="topbar">
     <div class="brand">
       <span id="dot" class="pulse-dot"></span>
-      <div>
+      <div class="brand-info">
         <div class="brand-title">vagaa-media 暗房监视器</div>
         <div id="conn" class="brand-sub">连接本机快照…</div>
       </div>
@@ -212,18 +234,31 @@ html, body {
     </div>
   </div>
 
-  <div class="seg" role="tablist" aria-label="HUD 档位">
-    <button class="btn" data-mode="off">Off</button>
-    <button class="btn" data-mode="mini">Micro</button>
-    <button class="btn" data-mode="ribbon">Ribbon</button>
-    <button class="btn" data-mode="drawer">Drawer</button>
+  <div class="mode-panel">
+    <div class="mode-head">
+      <span class="mode-label"><b>终端底栏档位</b> · 实时同步 CC / Sema</span>
+      <a id="btnAdmin" class="btn link-accent hidden" href="#" target="_blank" rel="noopener noreferrer" title="打开媒体库后台与作品画廊">打开媒体库后台 ↗</a>
+      <span id="btnAdminHint" class="btn muted-pill" title="配置网关后可一键直达媒体库 /admin">媒体库后台</span>
+    </div>
+    <div class="seg" role="tablist" aria-label="终端底栏档位">
+      <button class="btn" data-mode="off">Off</button>
+      <button class="btn" data-mode="mini">Micro</button>
+      <button class="btn" data-mode="ribbon">Ribbon</button>
+      <button class="btn" data-mode="drawer">Drawer</button>
+    </div>
   </div>
 
-  <div id="viewOff" class="empty hidden">HUD 已静默（Off）· CLI 底栏占 0 行 · 按 <kbd>H</kbd> 或点上方档位恢复</div>
+  <div id="viewOff" class="empty hidden">
+    <div>终端底栏已静默（Off）· CLI 底栏占 0 行 · 按 <kbd>H</kbd> 或点上方档位恢复</div>
+    <div style="margin-top:8px;display:flex;justify-content:center;gap:6px;">
+      <button id="btnRestoreRibbon" class="btn">恢复底栏 (Ribbon)</button>
+      <button id="btnRestoreDrawer" class="btn link-accent">展开暗房卡片</button>
+    </div>
+  </div>
 
   <div id="viewAutoHidden" class="empty hidden">当前无在途或异常任务 · 自动显隐已退居幕后（点 <b>Drawer</b> 或关「自动显隐」可常驻查看）</div>
 
-  <div id="viewCapsule" class="capsule-wrap hidden" title="点击展开 Drawer">
+  <div id="viewCapsule" class="capsule-wrap hidden" title="点击展开完整任务卡片">
     <div class="capsule-left">
       <svg id="capRing" class="ring" viewBox="0 0 20 20">
         <circle class="bg" cx="10" cy="10" r="8"></circle>
@@ -234,12 +269,16 @@ html, body {
     <span id="capMeta" class="capsule-meta">点击展开</span>
   </div>
 
-  <div id="viewRibbon" class="ribbon hidden">
+  <div id="viewRibbon" class="ribbon hidden" title="点击展开完整任务卡片">
     <div class="ribbon-head">
       <span id="ribLeft">—</span>
       <span id="ribRight" style="color:var(--muted)">—</span>
     </div>
     <div class="track"><i id="ribBar" style="width:0%"></i></div>
+    <div class="ribbon-foot">
+      <span>单行进度条预览</span>
+      <span>点击展开完整卡片 ▾</span>
+    </div>
   </div>
 
   <div id="viewDrawer" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
@@ -276,7 +315,8 @@ const HUD_TOKEN = (function () {
 const MODES = ["off", "mini", "ribbon", "drawer"];
 const HEALTH_ERRORS = ["no_credentials", "auth_failed", "forbidden", "offline"];
 const STICKY_TTL_S = 300;
-let state = { mode: "ribbon", auto_reveal: false, theme: "dark", snapshot: null, modui: { terminal: [], desktop: [] } };
+let state = { mode: "ribbon", auto_reveal: false, theme: "dark", snapshot: null, modui: { terminal: [], desktop: [] }, gateway_base_url: "", admin_url: "" };
+let webExpanded = true;
 let showModui = false;
 let moduiSurface = "terminal";
 let authError = "";
@@ -325,6 +365,8 @@ function applyPayload(p) {
   }
   if ("snapshot" in p) state.snapshot = p.snapshot;
   if (p.modui) state.modui = p.modui;
+  if (typeof p.gateway_base_url === "string") state.gateway_base_url = p.gateway_base_url;
+  if (typeof p.admin_url === "string") state.admin_url = p.admin_url;
   renderAll();
 }
 
@@ -409,6 +451,19 @@ function renderAll() {
 
   updateClockLabels();
 
+  const adminLink = document.getElementById("btnAdmin");
+  const adminHint = document.getElementById("btnAdminHint");
+  const hasAdmin = typeof state.admin_url === "string" && /^https?:\/\//i.test(state.admin_url);
+  if (hasAdmin) {
+    adminLink.href = state.admin_url;
+    adminLink.classList.remove("hidden");
+    adminHint.classList.add("hidden");
+  } else {
+    adminLink.removeAttribute("href");
+    adminLink.classList.add("hidden");
+    adminHint.classList.remove("hidden");
+  }
+
   const vOff = document.getElementById("viewOff");
   const vAuto = document.getElementById("viewAutoHidden");
   const vCap = document.getElementById("viewCapsule");
@@ -416,7 +471,9 @@ function renderAll() {
   const vDrw = document.getElementById("viewDrawer");
   [vOff, vAuto, vCap, vRib, vDrw].forEach(el => el.classList.add("hidden"));
 
-  const autoHidden = state.auto_reveal && state.mode !== "drawer" && !healthErr && inFlight === 0 && failed === 0;
+  const autoHidden = state.auto_reveal && state.mode !== "drawer" && !webExpanded && !healthErr && inFlight === 0 && failed === 0;
+  const effectiveView = (state.mode === "drawer" || (webExpanded && state.mode !== "off")) ? "drawer" : state.mode;
+  const safeBase = (typeof state.gateway_base_url === "string" && /^https?:\/\//i.test(state.gateway_base_url)) ? state.gateway_base_url.replace(/\/+$/, "") : "";
   if (state.mode === "off") {
     vOff.classList.remove("hidden");
   } else if (autoHidden) {
@@ -424,7 +481,7 @@ function renderAll() {
   } else {
     const primary = pickPrimary(snap);
     const pct = primary && typeof primary.progress === "number" ? primary.progress : null;
-    if (state.mode === "mini") {
+    if (effectiveView === "mini") {
       vCap.classList.remove("hidden");
       const ring = document.getElementById("capRing");
       ring.className = "ring" + (healthErr || (counts.running === 0 && failed > 0) ? " failed" : (inFlight === 0 && counts.completed > 0 ? " done" : ""));
@@ -438,7 +495,7 @@ function renderAll() {
           : (failed > 0 ? ("▲ " + failed + " 异常") : ("● " + counts.completed + " 就绪")));
       document.getElementById("capText").textContent = label + (!healthErr && primary && primary.private ? " 🔒" : "");
       document.getElementById("capMeta").textContent = (!healthErr && primary && inFlight > 0) ? fmtEta(primary.eta_s) : "展开";
-    } else if (state.mode === "ribbon") {
+    } else if (effectiveView === "ribbon") {
       vRib.classList.remove("hidden");
       const left = healthErr
         ? (healthText(snap.health) + (inFlight > 0 ? " · 旧快照" : ""))
@@ -449,7 +506,7 @@ function renderAll() {
       const bar = document.getElementById("ribBar");
       bar.className = (healthErr || (failed > 0 && inFlight === 0)) ? "failed" : (inFlight === 0 && counts.completed > 0 ? "done" : (pct === null && inFlight > 0 ? "indet" : ""));
       bar.style.width = healthErr ? "100%" : (pct !== null ? pct + "%" : (inFlight === 0 && counts.completed > 0 ? "100%" : "32%"));
-    } else if (state.mode === "drawer") {
+    } else if (effectiveView === "drawer") {
       vDrw.classList.remove("hidden");
       document.getElementById("stRun").textContent = counts.running || 0;
       document.getElementById("stQue").textContent = counts.queued || 0;
@@ -458,8 +515,11 @@ function renderAll() {
       const list = document.getElementById("jobList");
       const items = (snap && snap.items) || [];
       const receipt = freshRec ? getReceipt(snap) : null;
+      const recLink = (receipt && receipt.asset_id && safeBase)
+        ? '<a class="btn link-accent" href="' + escapeHtml(safeBase + "/assets/" + encodeURIComponent(receipt.asset_id)) + '" target="_blank" rel="noopener noreferrer">查看作品 ↗</a>'
+        : "";
       const receiptCard = receipt && receipt.asset_id
-        ? '<div class="card"><div class="card-top"><div class="card-id">● 已上传 <span class="badge done">' + escapeHtml(receipt.asset_id) + '</span>' + (receipt.private ? ' <span class="badge priv">🔒 本地私密</span>' : '') + '</div><span style="font-family:var(--font-mono);font-size:11px;">' + escapeHtml((receipt.width && receipt.height) ? (receipt.width + "×" + receipt.height) : (receipt.filename || "")) + '</span></div><div class="card-foot"><span>' + escapeHtml(receipt.filename || "本地直传") + '</span><button class="btn copy-btn" data-copy="' + escapeHtml(receipt.asset_id) + '">复制 ' + escapeHtml(receipt.asset_id) + '</button></div></div>'
+        ? '<div class="card"><div class="card-top"><div class="card-id">● 已上传 <span class="badge done">' + escapeHtml(receipt.asset_id) + '</span>' + (receipt.private ? ' <span class="badge priv">🔒 本地私密</span>' : '') + '</div><span style="font-family:var(--font-mono);font-size:11px;">' + escapeHtml((receipt.width && receipt.height) ? (receipt.width + "×" + receipt.height) : (receipt.filename || "")) + '</span></div><div class="card-foot"><span>' + escapeHtml(receipt.filename || "本地直传") + '</span><div class="card-actions">' + recLink + '<button class="btn copy-btn" data-copy="' + escapeHtml(receipt.asset_id) + '">复制 ' + escapeHtml(receipt.asset_id) + '</button></div></div></div>'
         : "";
       if (!items.length && !receiptCard) {
         list.innerHTML = '<div class="empty">○ media 就绪 · 当前无在途或近期媒体任务</div>';
@@ -476,6 +536,9 @@ function renderAll() {
                 return '<div class="shot"><span>S' + String(sh.idx).padStart(2, "0") + " " + g + '</span><span>' + escapeHtml(rv + ss || sh.status) + '</span></div>';
               }).join("") + '</div>'
             : "";
+          const viewLink = (it.asset_id && safeBase)
+            ? '<a class="btn link-accent" href="' + escapeHtml(safeBase + "/assets/" + encodeURIComponent(it.asset_id)) + '" target="_blank" rel="noopener noreferrer">查看作品 ↗</a>'
+            : "";
           const assetBtn = it.asset_id
             ? '<button class="btn copy-btn" data-copy="' + escapeHtml(it.asset_id) + '">复制 ' + escapeHtml(it.asset_id) + '</button>'
             : "";
@@ -488,7 +551,7 @@ function renderAll() {
             + '<div class="track"><i class="' + barCls + '" style="width:' + barW + '"></i></div>'
             + '<div class="card-sub"><span>' + escapeHtml([it.service, it.preset, it.node].filter(Boolean).join(" · ")) + '</span><span>' + escapeHtml(etaLabel) + '</span></div>'
             + shotsHtml + errHtml
-            + (assetBtn ? '<div class="card-foot"><span>已入资产库</span>' + assetBtn + '</div>' : '')
+            + (assetBtn ? '<div class="card-foot"><span>已入资产库</span><div class="card-actions">' + viewLink + assetBtn + '</div></div>' : '')
             + '</div>';
         }).join("");
         list.querySelectorAll(".copy-btn").forEach(btn => {
@@ -512,8 +575,14 @@ function renderAll() {
   }
 }
 
-document.querySelectorAll(".seg .btn").forEach(b => b.addEventListener("click", () => postControl({ mode: b.dataset.mode })));
-document.getElementById("viewCapsule").addEventListener("click", () => postControl({ mode: "drawer" }));
+document.querySelectorAll(".seg .btn").forEach(b => b.addEventListener("click", () => {
+  webExpanded = (b.dataset.mode === "drawer");
+  postControl({ mode: b.dataset.mode });
+}));
+document.getElementById("viewCapsule").addEventListener("click", () => { webExpanded = true; postControl({ mode: "drawer" }); });
+document.getElementById("viewRibbon").addEventListener("click", () => { webExpanded = true; postControl({ mode: "drawer" }); });
+document.getElementById("btnRestoreRibbon").addEventListener("click", () => { webExpanded = true; postControl({ mode: "ribbon" }); });
+document.getElementById("btnRestoreDrawer").addEventListener("click", () => { webExpanded = true; postControl({ mode: "drawer" }); });
 document.getElementById("btnAuto").addEventListener("click", () => postControl({ auto_reveal: !state.auto_reveal }));
 document.getElementById("btnTheme").addEventListener("click", () => postControl({ theme: state.theme === "dark" ? "light" : "dark" }));
 document.getElementById("btnModui").addEventListener("click", () => { showModui = !showModui; renderAll(); });
@@ -524,24 +593,28 @@ document.addEventListener("keydown", (e) => {
   if (e.isComposing || ["INPUT", "TEXTAREA", "SELECT"].includes((e.target && e.target.tagName) || "")) return;
   if (e.key === "h" || e.key === "H") {
     const next = MODES[(MODES.indexOf(state.mode) + 1) % MODES.length];
+    webExpanded = (next === "drawer");
     postControl({ mode: next });
   } else if (e.key === "Escape") {
+    webExpanded = false;
     postControl({ mode: "mini" });
   } else if (["1", "2", "3", "4"].includes(e.key)) {
-    postControl({ mode: MODES[Number(e.key) - 1] });
+    const next = MODES[Number(e.key) - 1];
+    webExpanded = (next === "drawer");
+    postControl({ mode: next });
   }
 });
 
 async function bootstrap() {
   if (!HUD_TOKEN) {
-    authError = "未认证会话 · 请执行 vagaa-hud desktop --open 启动";
+    authError = "未认证会话 · 请执行 vagaa-hud web 启动";
     updateClockLabels();
     return;
   }
   try {
     const r = await fetch("/api/state", { headers: { "X-HUD-Token": HUD_TOKEN } });
     if (r.status === 401) {
-      authError = "会话已过期 · 请执行 vagaa-hud desktop --open 重开";
+      authError = "会话已过期 · 请执行 vagaa-hud web 重开";
       updateClockLabels();
       return;
     }
@@ -556,7 +629,7 @@ async function bootstrap() {
       try {
         const res = await fetch("/events", { headers: { "X-HUD-Token": HUD_TOKEN, "Accept": "text/event-stream" } });
         if (res.status === 401) {
-          authError = "会话已过期 · 请执行 vagaa-hud desktop --open 重开";
+          authError = "会话已过期 · 请执行 vagaa-hud web 重开";
           updateClockLabels();
           break;
         }
@@ -609,6 +682,20 @@ def _launcher_prefix(scope_override: str | None = None) -> str:
     return "launch-companion-live-"
 
 
+def _safe_gateway_urls(scope_override: str | None = None) -> tuple[str, str]:
+    """Return non-sensitive (gateway_base_url, admin_url) for live mode; empty strings for demo/unconfigured."""
+    if scope_override == "demo":
+        return ("", "")
+    try:
+        raw_url = creds.load_configured_url()
+        if not raw_url:
+            return ("", "")
+        base = creds.normalize_gateway_base_url(raw_url)
+        return (base, base.rstrip("/") + "/admin")
+    except Exception:
+        return ("", "")
+
+
 def build_state_payload(cache_dir: Path, *, scope_override: str | None = None) -> dict[str, Any]:
     mcfg = model.load_mode(cache_dir, scope=scope_override)
     snap = model.load_snapshot(cache_dir, scope=scope_override)
@@ -616,7 +703,14 @@ def build_state_payload(cache_dir: Path, *, scope_override: str | None = None) -
         "terminal": render.render_modui_bundle(snap, surface="terminal", mode=mcfg["mode"], auto_reveal=mcfg["auto_reveal"]),
         "desktop": render.render_modui_bundle(snap, surface="desktop", mode=mcfg["mode"], auto_reveal=mcfg["auto_reveal"]),
     }
-    return {"mode_cfg": mcfg, "snapshot": snap, "modui": modui}
+    gw_base, admin_url = _safe_gateway_urls(scope_override)
+    return {
+        "mode_cfg": mcfg,
+        "snapshot": snap,
+        "modui": modui,
+        "gateway_base_url": gw_base,
+        "admin_url": admin_url,
+    }
 
 
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -825,8 +919,44 @@ def create_server(
                         "launcher": str(launcher),
                         "file_url": launcher.resolve().as_uri(),
                         "scope_override": scope_override,
+                        "port": self._server_port(),
+                        "pid": os.getpid(),
                     },
                 )
+                return
+            # 2b. Local-user-only POST /api/ping & /api/shutdown (authenticated by 0600 control_secret)
+            if path in ("/api/ping", "/api/shutdown"):
+                if not self._has_valid_control_header():
+                    self.send_error(403, "Control secret required")
+                    return
+                req_scope = self.headers.get("X-HUD-Scope")
+                if req_scope is not None:
+                    norm_req = req_scope.strip() or None
+                    if norm_req != scope_override:
+                        self.send_error(409, "Companion scope mismatch")
+                        return
+                if path == "/api/ping":
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "pid": os.getpid(),
+                            "port": self._server_port(),
+                            "scope_override": scope_override,
+                        },
+                    )
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "stopping": True,
+                        "pid": os.getpid(),
+                        "port": self._server_port(),
+                        "scope_override": scope_override,
+                    },
+                )
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
             if not self._valid_origin():
                 self.send_error(403, "Cross-origin refused")
@@ -925,12 +1055,37 @@ def write_launcher_html(
     return launcher
 
 
-def try_relaunch_existing(
+def _read_registry_doc(
     cache_dir: Path | None = None,
     *,
     scope_override: str | None = None,
-) -> str | None:
-    """Relaunch existing loopback companion ONLY if its registered scope_override matches."""
+) -> tuple[Path, dict[str, Any] | None]:
+    cdir = (cache_dir or model.default_cache_dir()).resolve()
+    reg_path = _registry_path(cdir, scope_override)
+    raw = model.read_regular_file(reg_path, max_bytes=4096)
+    if not raw:
+        return (cdir, None)
+    try:
+        doc = json.loads(raw)
+        if not isinstance(doc, dict):
+            return (cdir, None)
+        if doc.get("scope_override") != scope_override:
+            return (cdir, None)
+        int(doc["port"])
+        str(doc["control_secret"])
+        return (cdir, doc)
+    except (ValueError, KeyError, TypeError):
+        return (cdir, None)
+
+
+def _control_post(
+    port: int,
+    secret: str,
+    endpoint: str,
+    *,
+    scope_override: str | None = None,
+    timeout_s: float = 2.0,
+) -> dict[str, Any] | None:
     import urllib.error
     import urllib.request
 
@@ -938,23 +1093,9 @@ def try_relaunch_existing(
         def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
             return None
 
-    cdir = (cache_dir or model.default_cache_dir()).resolve()
-    reg_path = _registry_path(cdir, scope_override)
-    raw = model.read_regular_file(reg_path, max_bytes=4096)
-    if not raw:
-        return None
-    try:
-        doc = json.loads(raw)
-        port = int(doc["port"])
-        secret = str(doc["control_secret"])
-        reg_scope = doc.get("scope_override")
-    except (ValueError, KeyError, TypeError):
-        return None
-    if reg_scope != scope_override:
-        return None
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedir())
     req = urllib.request.Request(
-        f"http://127.0.0.1:{port}/api/relaunch",
+        f"http://127.0.0.1:{port}{endpoint}",
         data=b"{}",
         headers={
             "X-HUD-Control": secret,
@@ -964,21 +1105,108 @@ def try_relaunch_existing(
         method="POST",
     )
     try:
-        with opener.open(req, timeout=2.0) as resp:
+        with opener.open(req, timeout=timeout_s) as resp:
             if resp.status == 200:
                 out = json.loads(resp.read(4096).decode("utf-8"))
-                if out.get("scope_override") != scope_override:
-                    return None
-                raw_lp = Path(str(out.get("launcher") or ""))
-                if raw_lp.is_symlink():
-                    return None
-                lp = raw_lp.resolve()
-                # Ensure returned launcher file truly resides inside our local cache directory and matches this scope prefix!
-                if lp.parent == cdir and lp.name.startswith(_launcher_prefix(scope_override)) and lp.is_file():
-                    return lp.as_uri()
+                if isinstance(out, dict) and out.get("scope_override") == scope_override:
+                    return out
     except (urllib.error.URLError, OSError, ValueError):
         return None
     return None
+
+
+def ping_companion(
+    cache_dir: Path | None = None,
+    *,
+    scope_override: str | None = None,
+) -> dict[str, Any] | None:
+    """Verify whether a companion matching `scope_override` is alive via authenticated POST /api/ping."""
+    _cdir, doc = _read_registry_doc(cache_dir, scope_override=scope_override)
+    if not doc:
+        return None
+    out = _control_post(int(doc["port"]), str(doc["control_secret"]), "/api/ping", scope_override=scope_override)
+    if not out or not out.get("ok"):
+        return None
+    return {
+        "running": True,
+        "pid": int(out.get("pid") or doc.get("pid") or 0),
+        "port": int(out.get("port") or doc["port"]),
+        "launcher": str(doc.get("launcher") or ""),
+        "scope_override": scope_override,
+    }
+
+
+def stop_companion(
+    cache_dir: Path | None = None,
+    *,
+    scope_override: str | None = None,
+    timeout_s: float = 3.5,
+) -> dict[str, Any]:
+    """Cleanly stop the running companion for `scope_override` via authenticated POST /api/shutdown."""
+    cdir, doc = _read_registry_doc(cache_dir, scope_override=scope_override)
+    if not doc:
+        return {"stopped": False, "was_running": False, "scope_override": scope_override}
+    port = int(doc["port"])
+    secret = str(doc["control_secret"])
+    out = _control_post(port, secret, "/api/shutdown", scope_override=scope_override)
+    if out is None:
+        # Stale registry pointing to dead process: clean it up under lock
+        _cleanup_companion_registry_if_owner(cdir, secret, scope_override=scope_override)
+        return {"stopped": False, "was_running": False, "cleaned_stale": True, "port": port, "scope_override": scope_override}
+
+    pid = int(out.get("pid") or doc.get("pid") or 0)
+    reg_path = _registry_path(cdir, scope_override)
+    deadline = time.monotonic() + max(0.5, float(timeout_s))
+    while time.monotonic() < deadline:
+        reg_gone = not reg_path.exists()
+        alive_ping = _control_post(port, secret, "/api/ping", scope_override=scope_override, timeout_s=0.25)
+        if reg_gone and alive_ping is None:
+            return {"stopped": True, "was_running": True, "pid": pid, "port": port, "scope_override": scope_override}
+        time.sleep(0.05)
+    # Final check: if ping is gone, clean stale registry if still matching secret
+    if _control_post(port, secret, "/api/ping", scope_override=scope_override, timeout_s=0.25) is None:
+        _cleanup_companion_registry_if_owner(cdir, secret, scope_override=scope_override)
+        return {"stopped": True, "was_running": True, "pid": pid, "port": port, "scope_override": scope_override}
+    return {"stopped": False, "was_running": True, "pid": pid, "port": port, "scope_override": scope_override}
+
+
+def try_relaunch_existing_info(
+    cache_dir: Path | None = None,
+    *,
+    scope_override: str | None = None,
+) -> dict[str, Any] | None:
+    """Relaunch existing loopback companion ONLY if its registered scope_override matches; return metadata."""
+    cdir, doc = _read_registry_doc(cache_dir, scope_override=scope_override)
+    if not doc:
+        return None
+    port = int(doc["port"])
+    secret = str(doc["control_secret"])
+    out = _control_post(port, secret, "/api/relaunch", scope_override=scope_override)
+    if not out:
+        return None
+    raw_lp = Path(str(out.get("launcher") or ""))
+    if raw_lp.is_symlink():
+        return None
+    lp = raw_lp.resolve()
+    if lp.parent == cdir and lp.name.startswith(_launcher_prefix(scope_override)) and lp.is_file():
+        return {
+            "file_url": lp.as_uri(),
+            "launcher": str(lp),
+            "port": int(out.get("port") or port),
+            "pid": int(out.get("pid") or doc.get("pid") or 0),
+            "scope_override": scope_override,
+        }
+    return None
+
+
+def try_relaunch_existing(
+    cache_dir: Path | None = None,
+    *,
+    scope_override: str | None = None,
+) -> str | None:
+    """Relaunch existing loopback companion ONLY if its registered scope_override matches."""
+    info = try_relaunch_existing_info(cache_dir, scope_override=scope_override)
+    return str(info["file_url"]) if info else None
 
 
 def _registry_lock_dir(cache_dir: Path, scope_override: str | None = None) -> Path:
@@ -1051,13 +1279,23 @@ def serve_forever(
         scope_override=scope_override,
     )
     print(f"vagaa-media 伴生暗房浮窗已就绪：127.0.0.1:{actual_port}（一次性启动页 {launcher}，0600 仅本用户可读）", flush=True)
+    prev_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            threading.Thread(target=srv.shutdown, daemon=True).start()
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
     if callable(on_ready):
         on_ready(file_url)
     try:
-        srv.serve_forever(poll_interval=0.5)
+        srv.serve_forever(poll_interval=0.15)
     except KeyboardInterrupt:
         pass
     finally:
+        if prev_sigterm is not None and threading.current_thread() is threading.main_thread():
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (OSError, ValueError):
+                pass
         srv.server_close()
         # M6: Hold the exact same scope publish_lock across read + identity compare + conditional unlink
         # so an exiting older instance can NEVER delete a newer instance's registration!

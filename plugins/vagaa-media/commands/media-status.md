@@ -25,3 +25,5 @@ Call the media gateway's `jobs_list` tool and report what is in flight.
 
 If the tool is missing from the session, the plugin's `media` server is not connected: tell the user
 to run `/plugin` to check the vagaa-media options, or `/mcp` to reconnect, and stop there.
+
+如需实时进度终端面板或一键浏览器暗房监视窗，可直接运行 `/vagaa-media:hud`（或 `/vagaa-media:hud web`）。
