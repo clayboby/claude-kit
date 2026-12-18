@@ -778,9 +778,9 @@ def _publish_merged(
                 eff_health = str(prev_h)
                 eff_gateway_ok = False
 
-        eff_origin = model.sanitize_gateway_base_url(gateway_origin)
+        eff_origin = model.validate_gateway_origin(gateway_origin)
         if not eff_origin and isinstance(prev, dict) and prev.get("scope") == sc:
-            eff_origin = model.sanitize_gateway_base_url(prev.get("gateway_origin"))
+            eff_origin = model.validate_gateway_origin(prev.get("gateway_origin"))
         if not eff_origin:
             eff_origin = model.load_scope_gateway_origin(cache_dir, sc)
         if eff_origin:
@@ -1090,7 +1090,7 @@ def poll_once(
         cache_dir=cache_dir,
         source="poll",
         scope=scope,
-        gateway_origin=getattr(client, "_url", ""),
+        gateway_origin=model.normalize_mcp_endpoint_to_gateway_origin(getattr(client, "_url", "")),
         replace_scope_list=True,
         preserve_active_ids=preserve_active_ids,
         drop_tracked_ids=drop_tracked_ids,
@@ -1130,7 +1130,9 @@ def run_syncd(
     if not claimed:
         return 0
     sdir = model.scope_dir(cdir, scope, create=True)
-    gw_origin = model.save_scope_gateway_origin(cdir, scope, url)
+    gw_origin = model.save_scope_gateway_origin(
+        cdir, scope, model.normalize_mcp_endpoint_to_gateway_origin(url)
+    )
 
     lock_fd = model.open_lock_fd(sdir / "syncd.lock")
     try:

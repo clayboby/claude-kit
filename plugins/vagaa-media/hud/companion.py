@@ -738,7 +738,7 @@ def _safe_gateway_urls(
         snap_sc = model.validate_scope_id(snap.get("scope"))
         if snap_sc and snap_sc != active_sc:
             return ("", "")
-        base = model.sanitize_gateway_base_url(snap.get("gateway_origin"))
+        base = model.validate_gateway_origin(snap.get("gateway_origin"))
     if not base:
         base = model.load_scope_gateway_origin(cache_dir, active_sc)
     if not base:
@@ -1105,39 +1105,95 @@ def write_launcher_html(
     return launcher
 
 
+STATE_ABSENT = "ABSENT"
+STATE_DEAD_STALE = "DEAD_STALE"
+STATE_ALIVE = "ALIVE"
+STATE_UNKNOWN_BUSY = "UNKNOWN_BUSY"
+
+
+def _read_registry_state(
+    cache_dir: Path | None = None,
+    *,
+    scope_override: str | None = None,
+) -> tuple[str, Path, dict[str, Any] | None]:
+    """Classify scope registry file as `('absent'|'invalid'|'valid', resolved_cdir, doc_or_None)`."""
+    cdir = (cache_dir or model.default_cache_dir()).expanduser().resolve()
+    reg_path = _registry_path(cdir, scope_override)
+    try:
+        os.lstat(reg_path)
+    except FileNotFoundError:
+        return ("absent", cdir, None)
+    except OSError:
+        return ("invalid", cdir, None)
+    raw = model.read_regular_file(reg_path, max_bytes=4096)
+    if not raw:
+        return ("invalid", cdir, None)
+    try:
+        doc = json.loads(raw)
+        if not isinstance(doc, dict):
+            return ("invalid", cdir, None)
+        if doc.get("scope_override") != scope_override:
+            return ("invalid", cdir, None)
+        port = int(doc["port"])
+        secret = str(doc["control_secret"])
+        if port <= 0 or port > 65535 or not secret:
+            return ("invalid", cdir, None)
+        return ("valid", cdir, doc)
+    except (ValueError, KeyError, TypeError):
+        return ("invalid", cdir, None)
+
+
 def _read_registry_doc(
     cache_dir: Path | None = None,
     *,
     scope_override: str | None = None,
 ) -> tuple[Path, dict[str, Any] | None]:
-    cdir = (cache_dir or model.default_cache_dir()).resolve()
-    reg_path = _registry_path(cdir, scope_override)
-    raw = model.read_regular_file(reg_path, max_bytes=4096)
-    if not raw:
-        return (cdir, None)
+    state, cdir, doc = _read_registry_state(cache_dir, scope_override=scope_override)
+    return (cdir, doc if state == "valid" else None)
+
+
+def _validate_launcher_path(
+    cdir: Path,
+    raw_launcher: Any,
+    *,
+    scope_override: str | None = None,
+) -> Path | None:
+    if not isinstance(raw_launcher, str) or not raw_launcher:
+        return None
+    raw_lp = Path(raw_launcher)
+    if raw_lp.is_symlink():
+        return None
     try:
-        doc = json.loads(raw)
-        if not isinstance(doc, dict):
-            return (cdir, None)
-        if doc.get("scope_override") != scope_override:
-            return (cdir, None)
-        int(doc["port"])
-        str(doc["control_secret"])
-        return (cdir, doc)
-    except (ValueError, KeyError, TypeError):
-        return (cdir, None)
+        lp = raw_lp.resolve()
+    except OSError:
+        return None
+    if lp.parent == cdir and lp.name.startswith(_launcher_prefix(scope_override)) and lp.is_file():
+        return lp
+    return None
 
 
 def _is_pid_alive(pid: int) -> bool:
-    """Check whether a local PID is still alive without sending signals."""
+    """Check whether a local PID is still alive (excluding exited Z/X zombies) without sending signals."""
     if not isinstance(pid, int) or pid <= 1:
         return False
     proc_root = Path("/proc")
     if proc_root.is_dir():
-        return (proc_root / str(pid)).exists()
+        pdir = proc_root / str(pid)
+        if not pdir.exists():
+            return False
+        try:
+            stat_txt = (pdir / "stat").read_text(encoding="utf-8", errors="replace")
+            rparen = stat_txt.rfind(")")
+            if rparen != -1:
+                fields = stat_txt[rparen + 1 :].split()
+                if fields and fields[0] in ("Z", "X", "x"):
+                    return False
+        except OSError:
+            return pdir.exists()
+        return True
     try:
         res = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "pid="],
+            ["ps", "-p", str(pid), "-o", "pid=,stat="],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -1147,7 +1203,18 @@ def _is_pid_alive(pid: int) -> bool:
         return True
     if res.returncode != 0:
         return False
-    return str(pid) in res.stdout.split()
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if parts and parts[0] == str(pid):
+            st = parts[1] if len(parts) >= 2 else ""
+            if st and st[0] in ("Z", "X"):
+                return False
+            return True
+    return False
+
+
+def _record_pid_alive(reg_pid: int) -> bool:
+    return reg_pid > 1 and reg_pid != os.getpid() and _is_pid_alive(reg_pid)
 
 
 def _control_post(
@@ -1163,7 +1230,7 @@ def _control_post(
     `error_kind` distinguishes:
       - `""`: HTTP 200 with valid JSON matching `scope_override`
       - `"404_legacy"`: HTTP 404 (older companion missing `/api/shutdown` or `/api/ping`)
-      - `"http_error"`: other non-200 HTTP response
+      - `"http_error"`: other non-200 HTTP response (including 0b05f6f's 403 on unknown POST paths)
       - `"connection_refused"`: loopback port is not accepting connections
       - `"timeout"`: request timed out
       - `"scope_mismatch"` / `"invalid_response"` / `"network_error"`: other failures
@@ -1223,24 +1290,332 @@ def _control_post(
         return (None, None, "invalid_response")
 
 
+def relaunch_companion_record(
+    cache_dir: Path,
+    doc: dict[str, Any],
+    *,
+    scope_override: str | None = None,
+    timeout_s: float = 2.0,
+) -> tuple[dict[str, Any] | None, int | None, str]:
+    """Mint a fresh one-time launcher via authenticated POST /api/relaunch against a specific registry record."""
+    cdir = cache_dir.expanduser().resolve()
+    port = int(doc["port"])
+    secret = str(doc["control_secret"])
+    out, status_code, err_kind = _control_post(
+        port, secret, "/api/relaunch", scope_override=scope_override, timeout_s=timeout_s
+    )
+    if not out:
+        return (None, status_code, err_kind or "relaunch_failed")
+    lp = _validate_launcher_path(cdir, out.get("launcher"), scope_override=scope_override)
+    if lp is None:
+        return (None, status_code, "invalid_launcher")
+    return (
+        {
+            "file_url": lp.as_uri(),
+            "launcher": str(lp),
+            "port": int(out.get("port") or port),
+            "pid": int(out.get("pid") or doc.get("pid") or 0),
+            "scope_override": scope_override,
+        },
+        status_code,
+        "",
+    )
+
+
+def inspect_existing_companion(
+    cache_dir: Path | None = None,
+    *,
+    scope_override: str | None = None,
+    demo: bool = False,
+    timeout_s: float = 2.0,
+) -> dict[str, Any]:
+    """Explicit 4-state discovery state machine: ABSENT / DEAD_STALE / ALIVE / UNKNOWN_BUSY.
+
+    - `ABSENT`: no registry file exists for this scope.
+    - `DEAD_STALE`: registry exists, `/api/ping` returns `connection_refused` AND registered PID is confirmed dead.
+    - `ALIVE`: `/api/ping` returns 200 OK, OR legacy server (e.g. 0b05f6f returning 403/404 on `/api/ping`)
+      succeeds authenticated `/api/relaunch` (`legacy=True`).
+    - `UNKNOWN_BUSY`: registry exists and original instance CANNOT be proven exited (live PID, timeout,
+      auth failure, scope mismatch, invalid/corrupt registry, etc.). Callers MUST NOT spawn a new instance
+      or overwrite/delete the registry when `state == STATE_UNKNOWN_BUSY`.
+    """
+    eff_scope = "demo" if (demo and scope_override is None) else scope_override
+    reg_state, cdir, doc = _read_registry_state(cache_dir, scope_override=eff_scope)
+    if reg_state == "absent":
+        return {
+            "state": STATE_ABSENT,
+            "running": False,
+            "legacy": False,
+            "scope_override": eff_scope,
+            "reason": "absent",
+        }
+    if reg_state != "valid" or doc is None:
+        return {
+            "state": STATE_UNKNOWN_BUSY,
+            "running": False,
+            "legacy": False,
+            "scope_override": eff_scope,
+            "reason": "invalid_registry",
+        }
+
+    port = int(doc["port"])
+    secret = str(doc["control_secret"])
+    reg_pid = int(doc.get("pid") or 0)
+    out, status_code, err_kind = _control_post(
+        port, secret, "/api/ping", scope_override=eff_scope, timeout_s=timeout_s
+    )
+    if out is not None and out.get("ok"):
+        return {
+            "state": STATE_ALIVE,
+            "running": True,
+            "legacy": False,
+            "pid": int(out.get("pid") or reg_pid),
+            "port": int(out.get("port") or port),
+            "launcher": str(doc.get("launcher") or ""),
+            "scope_override": eff_scope,
+            "registry": doc,
+            "reason": "ping_ok",
+        }
+
+    if err_kind == "connection_refused":
+        if not _record_pid_alive(reg_pid):
+            return {
+                "state": STATE_DEAD_STALE,
+                "running": False,
+                "legacy": False,
+                "pid": reg_pid,
+                "port": port,
+                "scope_override": eff_scope,
+                "registry": doc,
+                "reason": "connection_refused_dead_pid",
+            }
+        return {
+            "state": STATE_UNKNOWN_BUSY,
+            "running": False,
+            "legacy": False,
+            "pid": reg_pid,
+            "port": port,
+            "scope_override": eff_scope,
+            "registry": doc,
+            "reason": "process_alive_connection_refused",
+        }
+
+    # Baseline 0b05f6f POST handler checks X-HUD-Token before unknown-path 404, so /api/ping returns 403
+    # (while other older builds may return 404). Probe authenticated /api/relaunch to distinguish legacy alive
+    # from true auth failure or unknown busy state!
+    if status_code in (403, 404):
+        re_info, re_status, re_err = relaunch_companion_record(
+            cdir, doc, scope_override=eff_scope, timeout_s=timeout_s
+        )
+        if re_info is not None:
+            return {
+                "state": STATE_ALIVE,
+                "running": True,
+                "legacy": True,
+                "pid": int(re_info["pid"]),
+                "port": int(re_info["port"]),
+                "launcher": str(re_info["launcher"]),
+                "file_url": str(re_info["file_url"]),
+                "scope_override": eff_scope,
+                "registry": doc,
+                "reason": f"legacy_relaunch_ok_http_{status_code}",
+                "status_code": status_code,
+            }
+        if re_err == "connection_refused":
+            if not _record_pid_alive(reg_pid):
+                return {
+                    "state": STATE_DEAD_STALE,
+                    "running": False,
+                    "legacy": False,
+                    "pid": reg_pid,
+                    "port": port,
+                    "scope_override": eff_scope,
+                    "registry": doc,
+                    "reason": "connection_refused_dead_pid",
+                }
+            return {
+                "state": STATE_UNKNOWN_BUSY,
+                "running": False,
+                "legacy": False,
+                "pid": reg_pid,
+                "port": port,
+                "scope_override": eff_scope,
+                "registry": doc,
+                "reason": "process_alive_connection_refused",
+            }
+        if re_status == 403:
+            return {
+                "state": STATE_UNKNOWN_BUSY,
+                "running": False,
+                "legacy": False,
+                "pid": reg_pid,
+                "port": port,
+                "scope_override": eff_scope,
+                "registry": doc,
+                "reason": "auth_failed",
+                "status_code": 403,
+            }
+        return {
+            "state": STATE_UNKNOWN_BUSY,
+            "running": False,
+            "legacy": False,
+            "pid": reg_pid,
+            "port": port,
+            "scope_override": eff_scope,
+            "registry": doc,
+            "reason": re_err or f"http_{status_code}",
+            "status_code": re_status if re_status is not None else status_code,
+        }
+
+    return {
+        "state": STATE_UNKNOWN_BUSY,
+        "running": False,
+        "legacy": False,
+        "pid": reg_pid,
+        "port": port,
+        "scope_override": eff_scope,
+        "registry": doc,
+        "reason": err_kind or "unknown_error",
+        "status_code": status_code,
+    }
+
+
 def ping_companion(
     cache_dir: Path | None = None,
     *,
     scope_override: str | None = None,
 ) -> dict[str, Any] | None:
-    """Verify whether a companion matching `scope_override` is alive via authenticated POST /api/ping."""
-    _cdir, doc = _read_registry_doc(cache_dir, scope_override=scope_override)
-    if not doc:
-        return None
-    out, _status, _err = _control_post(int(doc["port"]), str(doc["control_secret"]), "/api/ping", scope_override=scope_override)
-    if not out or not out.get("ok"):
+    """Verify whether a companion matching `scope_override` is alive (supports both current & legacy 0b05f6f servers)."""
+    insp = inspect_existing_companion(cache_dir, scope_override=scope_override)
+    if insp.get("state") != STATE_ALIVE:
         return None
     return {
         "running": True,
-        "pid": int(out.get("pid") or doc.get("pid") or 0),
-        "port": int(out.get("port") or doc["port"]),
-        "launcher": str(doc.get("launcher") or ""),
+        "pid": int(insp.get("pid") or 0),
+        "port": int(insp.get("port") or 0),
+        "launcher": str(insp.get("launcher") or ""),
         "scope_override": scope_override,
+        "legacy": bool(insp.get("legacy")),
+    }
+
+
+def stop_companion_record(
+    cache_dir: Path,
+    doc: dict[str, Any],
+    *,
+    scope_override: str | None = None,
+    timeout_s: float = 3.5,
+) -> dict[str, Any]:
+    """Gracefully stop a specific registered companion record (caller must hold `companion_lifecycle_lock`)."""
+    cdir = cache_dir.expanduser().resolve()
+    port = int(doc["port"])
+    secret = str(doc["control_secret"])
+    reg_pid = int(doc.get("pid") or 0)
+    out, status_code, err_kind = _control_post(port, secret, "/api/shutdown", scope_override=scope_override)
+    if out is None:
+        if err_kind == "connection_refused":
+            if not _record_pid_alive(reg_pid):
+                _cleanup_companion_registry_if_owner(cdir, secret, scope_override=scope_override)
+                return {
+                    "stopped": False,
+                    "was_running": False,
+                    "cleaned_stale": True,
+                    "pid": reg_pid,
+                    "port": port,
+                    "scope_override": scope_override,
+                }
+            return {
+                "stopped": False,
+                "was_running": True,
+                "pid": reg_pid,
+                "port": port,
+                "scope_override": scope_override,
+                "error": "process_alive_connection_refused",
+            }
+        # Baseline 0b05f6f returns 403 on /api/shutdown (session header checked before path match);
+        # other older builds return 404. Probe authenticated /api/relaunch to classify accurately!
+        if status_code in (403, 404):
+            re_info, re_status, re_err = relaunch_companion_record(cdir, doc, scope_override=scope_override)
+            if re_info is not None:
+                return {
+                    "stopped": False,
+                    "was_running": True,
+                    "legacy": True,
+                    "pid": int(re_info["pid"]),
+                    "port": int(re_info["port"]),
+                    "scope_override": scope_override,
+                    "error": "legacy_unsupported_shutdown",
+                    "status_code": status_code,
+                }
+            if re_err == "connection_refused" and not _record_pid_alive(reg_pid):
+                _cleanup_companion_registry_if_owner(cdir, secret, scope_override=scope_override)
+                return {
+                    "stopped": False,
+                    "was_running": False,
+                    "cleaned_stale": True,
+                    "pid": reg_pid,
+                    "port": port,
+                    "scope_override": scope_override,
+                }
+            if re_status == 403:
+                return {
+                    "stopped": False,
+                    "was_running": True,
+                    "pid": reg_pid,
+                    "port": port,
+                    "scope_override": scope_override,
+                    "error": "auth_failed",
+                    "status_code": 403,
+                }
+            return {
+                "stopped": False,
+                "was_running": True,
+                "pid": reg_pid,
+                "port": port,
+                "scope_override": scope_override,
+                "error": re_err or "http_error",
+                "status_code": re_status if re_status is not None else status_code,
+            }
+        # Preserve registry on timeout, http_error, scope_mismatch, or network_error!
+        return {
+            "stopped": False,
+            "was_running": True,
+            "pid": reg_pid,
+            "port": port,
+            "scope_override": scope_override,
+            "error": err_kind or "shutdown_failed",
+            "status_code": status_code,
+        }
+
+    pid = int(out.get("pid") or reg_pid)
+    reg_path = _registry_path(cdir, scope_override)
+    in_same_process = pid == os.getpid()
+    deadline = time.monotonic() + max(0.5, float(timeout_s))
+    while time.monotonic() < deadline:
+        reg_gone = not reg_path.exists()
+        ping_out, _p_code, ping_err = _control_post(port, secret, "/api/ping", scope_override=scope_override, timeout_s=0.25)
+        pid_exited = (not in_same_process) and (pid <= 1 or not _is_pid_alive(pid))
+        if ping_out is None and ping_err == "connection_refused":
+            if (in_same_process and reg_gone) or pid_exited:
+                if not reg_gone:
+                    _cleanup_companion_registry_if_owner(cdir, secret, scope_override=scope_override)
+                return {"stopped": True, "was_running": True, "pid": pid, "port": port, "scope_override": scope_override}
+        time.sleep(0.05)
+
+    ping_out, _p_code, ping_err = _control_post(port, secret, "/api/ping", scope_override=scope_override, timeout_s=0.25)
+    reg_gone = not reg_path.exists()
+    pid_exited = (not in_same_process) and (pid <= 1 or not _is_pid_alive(pid))
+    if ping_out is None and ping_err == "connection_refused" and ((in_same_process and reg_gone) or pid_exited):
+        if not reg_gone:
+            _cleanup_companion_registry_if_owner(cdir, secret, scope_override=scope_override)
+        return {"stopped": True, "was_running": True, "pid": pid, "port": port, "scope_override": scope_override}
+    return {
+        "stopped": False,
+        "was_running": True,
+        "pid": pid,
+        "port": port,
+        "scope_override": scope_override,
+        "error": "shutdown_timeout",
     }
 
 
@@ -1255,76 +1630,17 @@ def stop_companion(
     cdir_base = (cache_dir or model.default_cache_dir()).expanduser()
 
     def _do_stop() -> dict[str, Any]:
-        cdir, doc = _read_registry_doc(cdir_base, scope_override=scope_override)
-        if not doc:
+        reg_state, cdir, doc = _read_registry_state(cdir_base, scope_override=scope_override)
+        if reg_state == "absent":
             return {"stopped": False, "was_running": False, "scope_override": scope_override}
-        port = int(doc["port"])
-        secret = str(doc["control_secret"])
-        reg_pid = int(doc.get("pid") or 0)
-        out, status_code, err_kind = _control_post(port, secret, "/api/shutdown", scope_override=scope_override)
-        if out is None:
-            if err_kind == "connection_refused":
-                pid_alive = reg_pid > 1 and reg_pid != os.getpid() and _is_pid_alive(reg_pid)
-                if not pid_alive:
-                    _cleanup_companion_registry_if_owner(cdir, secret, scope_override=scope_override)
-                    return {
-                        "stopped": False,
-                        "was_running": False,
-                        "cleaned_stale": True,
-                        "pid": reg_pid,
-                        "port": port,
-                        "scope_override": scope_override,
-                    }
-                return {
-                    "stopped": False,
-                    "was_running": True,
-                    "pid": reg_pid,
-                    "port": port,
-                    "scope_override": scope_override,
-                    "error": "process_alive_connection_refused",
-                }
-            # Preserve registry on 404_legacy, timeout, http_error, scope_mismatch, or network_error!
-            err_label = "legacy_unsupported_shutdown" if err_kind == "404_legacy" else (err_kind or "shutdown_failed")
+        if reg_state != "valid" or doc is None:
             return {
                 "stopped": False,
                 "was_running": True,
-                "pid": reg_pid,
-                "port": port,
                 "scope_override": scope_override,
-                "error": err_label,
-                "status_code": status_code,
+                "error": "invalid_registry",
             }
-
-        pid = int(out.get("pid") or reg_pid)
-        reg_path = _registry_path(cdir, scope_override)
-        in_same_process = pid == os.getpid()
-        deadline = time.monotonic() + max(0.5, float(timeout_s))
-        while time.monotonic() < deadline:
-            reg_gone = not reg_path.exists()
-            ping_out, _p_code, ping_err = _control_post(port, secret, "/api/ping", scope_override=scope_override, timeout_s=0.25)
-            pid_exited = (not in_same_process) and (pid <= 1 or not _is_pid_alive(pid))
-            if ping_out is None and ping_err == "connection_refused":
-                if (in_same_process and reg_gone) or pid_exited:
-                    if not reg_gone:
-                        _cleanup_companion_registry_if_owner(cdir, secret, scope_override=scope_override)
-                    return {"stopped": True, "was_running": True, "pid": pid, "port": port, "scope_override": scope_override}
-            time.sleep(0.05)
-
-        ping_out, _p_code, ping_err = _control_post(port, secret, "/api/ping", scope_override=scope_override, timeout_s=0.25)
-        reg_gone = not reg_path.exists()
-        pid_exited = (not in_same_process) and (pid <= 1 or not _is_pid_alive(pid))
-        if ping_out is None and ping_err == "connection_refused" and ((in_same_process and reg_gone) or pid_exited):
-            if not reg_gone:
-                _cleanup_companion_registry_if_owner(cdir, secret, scope_override=scope_override)
-            return {"stopped": True, "was_running": True, "pid": pid, "port": port, "scope_override": scope_override}
-        return {
-            "stopped": False,
-            "was_running": True,
-            "pid": pid,
-            "port": port,
-            "scope_override": scope_override,
-            "error": "shutdown_timeout",
-        }
+        return stop_companion_record(cdir, doc, scope_override=scope_override, timeout_s=timeout_s)
 
     if _locked:
         return _do_stop()
@@ -1341,24 +1657,8 @@ def try_relaunch_existing_info(
     cdir, doc = _read_registry_doc(cache_dir, scope_override=scope_override)
     if not doc:
         return None
-    port = int(doc["port"])
-    secret = str(doc["control_secret"])
-    out, _status, _err = _control_post(port, secret, "/api/relaunch", scope_override=scope_override)
-    if not out:
-        return None
-    raw_lp = Path(str(out.get("launcher") or ""))
-    if raw_lp.is_symlink():
-        return None
-    lp = raw_lp.resolve()
-    if lp.parent == cdir and lp.name.startswith(_launcher_prefix(scope_override)) and lp.is_file():
-        return {
-            "file_url": lp.as_uri(),
-            "launcher": str(lp),
-            "port": int(out.get("port") or port),
-            "pid": int(out.get("pid") or doc.get("pid") or 0),
-            "scope_override": scope_override,
-        }
-    return None
+    info, _status, _err = relaunch_companion_record(cdir, doc, scope_override=scope_override)
+    return info
 
 
 def try_relaunch_existing(
@@ -1414,53 +1714,90 @@ def _cleanup_companion_registry_if_owner(
     return False
 
 
-def serve_forever(
+def start_bound_server_ready(
     *,
     cache_dir: Path | None = None,
     port: int = DEFAULT_PORT,
-    on_ready: Any = None,
     scope_override: str | None = None,
-) -> int:
+) -> tuple[_ThreadingHTTPServer, threading.Thread, dict[str, Any], str]:
+    """Bind server, mint initial launcher, start serve thread, and verify loopback `/api/ping` is live."""
     srv, launch_token = create_server(cache_dir=cache_dir, port=port, scope_override=scope_override)
-    actual_port = srv.server_address[1]
+    actual_port = int(srv.server_address[1])
     control_secret = str(getattr(srv, "control_secret", ""))
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
     launcher = write_launcher_html(cdir, actual_port, launch_token, scope_override=scope_override)
     with srv.launch_lock:  # type: ignore[attr-defined]
         srv.owned_launchers.add(launcher)  # type: ignore[attr-defined]
     file_url = launcher.resolve().as_uri()
-    _write_companion_registry(
-        cdir,
-        {
-            "pid": os.getpid(),
-            "port": actual_port,
-            "launcher": str(launcher),
-            "control_secret": control_secret,
-            "scope_override": scope_override,
-        },
-        scope_override=scope_override,
+    record: dict[str, Any] = {
+        "pid": os.getpid(),
+        "port": actual_port,
+        "launcher": str(launcher),
+        "control_secret": control_secret,
+        "scope_override": scope_override,
+    }
+    serve_thread = threading.Thread(
+        target=srv.serve_forever,
+        kwargs={"poll_interval": 0.15},
+        daemon=False,
     )
-    print(f"vagaa-media 伴生暗房浮窗已就绪：127.0.0.1:{actual_port}（一次性启动页 {launcher}，0600 仅本用户可读）", flush=True)
+    serve_thread.start()
+    ping_out, _code, _err = _control_post(
+        actual_port, control_secret, "/api/ping", scope_override=scope_override, timeout_s=1.5
+    )
+    if not ping_out or not ping_out.get("ok"):
+        srv.shutdown()
+        serve_thread.join(timeout=2.0)
+        srv.server_close()
+        with srv.launch_lock:  # type: ignore[attr-defined]
+            to_remove = list(srv.owned_launchers)  # type: ignore[attr-defined]
+        for lf in to_remove:
+            try:
+                if lf.exists() and not lf.is_symlink():
+                    lf.unlink()
+            except OSError:
+                pass
+        raise RuntimeError(f"伴生暗房服务未能在 127.0.0.1:{actual_port} 响应就绪探针")
+    return (srv, serve_thread, record, file_url)
+
+
+def wait_and_cleanup_server(
+    srv: _ThreadingHTTPServer,
+    serve_thread: threading.Thread,
+    cache_dir: Path,
+    control_secret: str,
+    *,
+    scope_override: str | None = None,
+    on_ready: Any = None,
+    file_url: str = "",
+) -> int:
+    """Wait for an already-live server thread until SIGINT/SIGTERM/shutdown, then clean up safely."""
+    cdir = model.ensure_secure_dir(cache_dir)
     prev_sigterm = None
     if threading.current_thread() is threading.main_thread():
         def _handle_sigterm(_signum: int, _frame: Any) -> None:
             threading.Thread(target=srv.shutdown, daemon=True).start()
         prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
-    if callable(on_ready):
+    if callable(on_ready) and file_url:
         on_ready(file_url)
     try:
-        srv.serve_forever(poll_interval=0.15)
+        while serve_thread.is_alive():
+            serve_thread.join(timeout=0.2)
     except KeyboardInterrupt:
-        pass
+        srv.shutdown()
+        serve_thread.join(timeout=2.0)
     finally:
         if prev_sigterm is not None and threading.current_thread() is threading.main_thread():
             try:
                 signal.signal(signal.SIGTERM, prev_sigterm)
             except (OSError, ValueError):
                 pass
+        if serve_thread.is_alive():
+            srv.shutdown()
+            serve_thread.join(timeout=2.0)
         srv.server_close()
-        # M6: Hold the exact same scope publish_lock across read + identity compare + conditional unlink
-        # so an exiting older instance can NEVER delete a newer instance's registration!
+        # Hold the exact same scope publish_lock across read + identity compare + conditional unlink
+        # so an exiting older or rolled-back instance can NEVER delete another instance's registration!
         _cleanup_companion_registry_if_owner(cdir, control_secret, scope_override=scope_override)
         with srv.launch_lock:  # type: ignore[attr-defined]
             to_remove = list(srv.owned_launchers)  # type: ignore[attr-defined]
@@ -1471,3 +1808,46 @@ def serve_forever(
             except OSError:
                 pass
     return 0
+
+
+def serve_forever(
+    *,
+    cache_dir: Path | None = None,
+    port: int = DEFAULT_PORT,
+    on_ready: Any = None,
+    scope_override: str | None = None,
+    defer_registry: bool = False,
+    ready_file: Path | None = None,
+) -> int:
+    cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
+    srv, serve_thread, record, file_url = start_bound_server_ready(
+        cache_dir=cdir, port=port, scope_override=scope_override
+    )
+    actual_port = int(record["port"])
+    control_secret = str(record["control_secret"])
+    launcher = Path(str(record["launcher"]))
+    try:
+        if defer_registry:
+            if ready_file is not None:
+                model.atomic_write_text(ready_file, json.dumps(record) + "\n", mode=0o600)
+        else:
+            _write_companion_registry(cdir, record, scope_override=scope_override)
+            print(
+                f"vagaa-media 伴生暗房浮窗已就绪：127.0.0.1:{actual_port}（一次性启动页 {launcher}，0600 仅本用户可读）",
+                flush=True,
+            )
+    except BaseException:
+        srv.shutdown()
+        serve_thread.join(timeout=2.0)
+        srv.server_close()
+        _cleanup_companion_registry_if_owner(cdir, control_secret, scope_override=scope_override)
+        raise
+    return wait_and_cleanup_server(
+        srv,
+        serve_thread,
+        cdir,
+        control_secret,
+        scope_override=scope_override,
+        on_ready=on_ready,
+        file_url=file_url,
+    )

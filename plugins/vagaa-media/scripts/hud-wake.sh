@@ -177,7 +177,7 @@ if [ "$EXPLICIT_EVENT" = "post" ]; then
     VAGAA_HUD_GATEWAY_URL="$URL" python3 -I -B -c '
 import json, os, sys
 sys.path.insert(0, sys.argv[1])
-from hud import syncd
+from hud import model, syncd
 gw_url = os.environ.pop("VAGAA_HUD_GATEWAY_URL", "")
 raw = sys.stdin.buffer.read(2 * 1024 * 1024 + 1)
 if not raw or len(raw) > 2 * 1024 * 1024:
@@ -187,7 +187,7 @@ try:
 except (UnicodeDecodeError, ValueError):
     sys.exit(0)
 if isinstance(doc, dict) and "tool_response" in doc:
-    syncd.ingest_tool_event(doc, scope=sys.argv[2], gateway_origin=gw_url)
+    syncd.ingest_tool_event(doc, scope=sys.argv[2], gateway_origin=model.normalize_mcp_endpoint_to_gateway_origin(gw_url))
 ' "$PLUGIN_ROOT" "$SCOPE_ID" 2>/dev/null || true
   fi
 elif [ "$EXPLICIT_EVENT" = "wake" ]; then
@@ -198,7 +198,7 @@ elif [ ! -t 0 ]; then
     VAGAA_HUD_GATEWAY_URL="$URL" python3 -I -B -c '
 import json, os, sys
 sys.path.insert(0, sys.argv[1])
-from hud import syncd
+from hud import model, syncd
 gw_url = os.environ.pop("VAGAA_HUD_GATEWAY_URL", "")
 raw = sys.stdin.buffer.read(2 * 1024 * 1024 + 1)
 if not raw or len(raw) > 2 * 1024 * 1024:
@@ -210,7 +210,7 @@ except (UnicodeDecodeError, ValueError):
     print("post")
     sys.exit(0)
 if isinstance(doc, dict) and (doc.get("hook_event_name") == "PostToolUse" or "tool_response" in doc):
-    syncd.ingest_tool_event(doc, scope=sys.argv[2], gateway_origin=gw_url)
+    syncd.ingest_tool_event(doc, scope=sys.argv[2], gateway_origin=model.normalize_mcp_endpoint_to_gateway_origin(gw_url))
     print("post")
 elif isinstance(doc, dict) and doc.get("hook_event_name") in ("SessionStart", "PreToolUse"):
     print("foreground")
@@ -289,7 +289,7 @@ scope = model.compute_scope_id(url, tok)
 if not scope:
     sys.exit(0)
 model.set_active_scope(cdir, scope, activate=True)
-model.save_scope_gateway_origin(cdir, scope, url)
+model.save_scope_gateway_origin(cdir, scope, model.normalize_mcp_endpoint_to_gateway_origin(url))
 if syncd.syncd_is_running(cdir, scope):
     syncd.bump_wake_seq(cdir, scope)
     sys.exit(0)

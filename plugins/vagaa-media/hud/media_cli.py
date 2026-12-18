@@ -703,7 +703,7 @@ def upload_file(
                     },
                     cache_dir=cdir,
                     scope=scope,
-                    gateway_origin=mcp_url,
+                    gateway_origin=model.normalize_mcp_endpoint_to_gateway_origin(mcp_url),
                 )
         except Exception:
             pass

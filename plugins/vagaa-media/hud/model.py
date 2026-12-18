@@ -170,11 +170,15 @@ def validate_scope_id(scope: Any) -> str:
     return s if _SAFE_SCOPE_RE.match(s) else ""
 
 
-def sanitize_gateway_base_url(raw_url: Any) -> str:
-    """Validate and normalize a non-secret http(s) gateway base URL (strips trailing /mcp or /mcp-compact)."""
-    if not isinstance(raw_url, str):
+def validate_gateway_origin(raw_origin: Any) -> str:
+    """Validate a normalized non-secret http(s) gateway base URL WITHOUT stripping any path segment.
+
+    Use this on persistence and read paths so legitimate reverse-proxy prefixes ending in `/mcp`
+    (e.g. `https://gw.example/team/mcp` normalized from `.../team/mcp/mcp`) are preserved verbatim.
+    """
+    if not isinstance(raw_origin, str):
         return ""
-    cleaned = raw_url.strip()
+    cleaned = raw_origin.strip()
     if not cleaned or _CTRL_RE.search(cleaned):
         return ""
     if "?" in cleaned or "#" in cleaned:
@@ -202,18 +206,33 @@ def sanitize_gateway_base_url(raw_url: Any) -> str:
     host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
     netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
     path = parts.path.rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
+def normalize_mcp_endpoint_to_gateway_origin(raw_url: Any) -> str:
+    """Convert a raw MCP endpoint URL to its gateway base origin by stripping ONE trailing `/mcp` or `/mcp-compact`."""
+    validated = validate_gateway_origin(raw_url)
+    if not validated:
+        return ""
+    parts = urlsplit(validated)
+    path = parts.path.rstrip("/")
     if path == "/mcp-compact" or path.endswith("/mcp-compact"):
         path = path[: -len("/mcp-compact")]
     elif path == "/mcp" or path.endswith("/mcp"):
         path = path[: -len("/mcp")]
     path = path.rstrip("/")
-    return f"{scheme}://{netloc}{path}"
+    return f"{parts.scheme}://{parts.netloc}{path}"
 
 
-def save_scope_gateway_origin(cache_dir: Path | None, scope: str, raw_url: str) -> str:
-    """Persist non-sensitive normalized gateway_origin bound to `scope` in scopes/<scope>/scope-meta.json."""
+def sanitize_gateway_base_url(raw_url: Any) -> str:
+    """Backwards-compatible alias for `normalize_mcp_endpoint_to_gateway_origin` (raw MCP endpoint -> base origin)."""
+    return normalize_mcp_endpoint_to_gateway_origin(raw_url)
+
+
+def save_scope_gateway_origin(cache_dir: Path | None, scope: str, gateway_origin: str) -> str:
+    """Persist validated non-sensitive `gateway_origin` bound to `scope` (NEVER strips `/mcp` again)."""
     sc = validate_scope_id(scope)
-    origin = sanitize_gateway_base_url(raw_url)
+    origin = validate_gateway_origin(gateway_origin)
     if not sc or sc == "demo" or not origin:
         return ""
     sdir = scope_dir(cache_dir, sc, create=True)
@@ -232,7 +251,7 @@ def save_scope_gateway_origin(cache_dir: Path | None, scope: str, raw_url: str) 
 
 
 def load_scope_gateway_origin(cache_dir: Path | None, scope: str) -> str:
-    """Read validated non-sensitive gateway_origin bound to `scope` (empty string if missing/invalid)."""
+    """Read validated non-sensitive `gateway_origin` bound to `scope` (preserves full proxy prefix)."""
     sc = validate_scope_id(scope)
     if not sc or sc == "demo":
         return ""
@@ -246,7 +265,7 @@ def load_scope_gateway_origin(cache_dir: Path | None, scope: str) -> str:
         return ""
     if not isinstance(doc, dict) or doc.get("scope") != sc:
         return ""
-    return sanitize_gateway_base_url(doc.get("gateway_origin"))
+    return validate_gateway_origin(doc.get("gateway_origin"))
 
 
 def compute_scope_id(url: str, token: str = "") -> str:
@@ -1043,7 +1062,7 @@ def build_snapshot(
     sticky_expire_at = round(event_ts + COMPLETED_STICKY_S, 3)
 
     norm_scope = validate_scope_id(scope)
-    norm_origin = sanitize_gateway_base_url(gateway_origin) if norm_scope != "demo" else ""
+    norm_origin = validate_gateway_origin(gateway_origin) if norm_scope != "demo" else ""
     snap_doc: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "scope": norm_scope,

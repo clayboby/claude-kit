@@ -15,7 +15,7 @@ disable-model-invocation: true
      - 若含 `--stop` 或 `--status`，直接执行 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud" web <剩余参数>`；
      - 若含 `--no-open`，执行 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud" web <剩余参数>`，并展示命令新签发的一次性认证启动页（明确注明「一次性有效、60s 内有效」）与 1 行中文确认；
      - 否则**立刻执行** `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud" web --open`（附带用户给的 `--demo`/`--port` 等参数），不要只口头给手工命令教程！
-     - 若自动打开浏览器成功，向用户返回运行状态（地址与 PID）并提示如需重新打开再执行 `/vagaa-media:hud web` 或 `vagaa-hud web`（**不要**展示已被浏览器消费掉的一次性 `file://` 链接）；仅在自动打开失败时，展示命令返回的一次性认证启动页并注明「一次性有效」。
+     - 若已向系统发起打开浏览器请求，向用户返回运行状态（地址与 PID）并明确提示：已向系统发起打开浏览器请求；如未自动弹出或需手动链接，请运行 `/vagaa-media:hud web --no-open` 或 `vagaa-hud web --no-open` 签发一次性启动页（不要直接展示可能已被浏览器打开的旧 `file://` 链接）；仅在 `--no-open` 或发起打开失败时，展示命令新签发的一次性认证启动页并注明「一次性有效、60s 内有效」。
    - `drawer`：先执行 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud" drawer`，**紧接着立刻执行** `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud" show --no-color`，并同样将 `vagaa-hud show` 的输出**原样放进 fenced code block 逐字展示给用户**（严禁改写总结）。
    - `off` / `mini` / `micro` / `ribbon` / `bar`：将 `micro` 映射为 `mini`、`bar` 映射为 `ribbon`，执行 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud" <mode>` 并用 1 行确认。
    - `auto on` / `auto off` / `theme dark` / `theme light` / `status` / `doctor` / `demo` / `modui`：原样透传给 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud"`。
