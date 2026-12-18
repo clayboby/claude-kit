@@ -170,6 +170,85 @@ def validate_scope_id(scope: Any) -> str:
     return s if _SAFE_SCOPE_RE.match(s) else ""
 
 
+def sanitize_gateway_base_url(raw_url: Any) -> str:
+    """Validate and normalize a non-secret http(s) gateway base URL (strips trailing /mcp or /mcp-compact)."""
+    if not isinstance(raw_url, str):
+        return ""
+    cleaned = raw_url.strip()
+    if not cleaned or _CTRL_RE.search(cleaned):
+        return ""
+    if "?" in cleaned or "#" in cleaned:
+        return ""
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return ""
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        return ""
+    if "@" in parts.netloc or parts.username is not None or parts.password is not None:
+        return ""
+    if parts.query or parts.fragment:
+        return ""
+    host = (parts.hostname or "").strip().lower()
+    if not host:
+        return ""
+    try:
+        port = parts.port
+    except ValueError:
+        return ""
+    if port is not None and (port <= 0 or port > 65535):
+        return ""
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
+    path = parts.path.rstrip("/")
+    if path == "/mcp-compact" or path.endswith("/mcp-compact"):
+        path = path[: -len("/mcp-compact")]
+    elif path == "/mcp" or path.endswith("/mcp"):
+        path = path[: -len("/mcp")]
+    path = path.rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
+def save_scope_gateway_origin(cache_dir: Path | None, scope: str, raw_url: str) -> str:
+    """Persist non-sensitive normalized gateway_origin bound to `scope` in scopes/<scope>/scope-meta.json."""
+    sc = validate_scope_id(scope)
+    origin = sanitize_gateway_base_url(raw_url)
+    if not sc or sc == "demo" or not origin:
+        return ""
+    sdir = scope_dir(cache_dir, sc, create=True)
+    meta_path = sdir / "scope-meta.json"
+    existing_raw = read_regular_file(meta_path, max_bytes=4096)
+    if existing_raw:
+        try:
+            existing_doc = json.loads(existing_raw)
+            if isinstance(existing_doc, dict) and existing_doc.get("scope") == sc and existing_doc.get("gateway_origin") == origin:
+                return origin
+        except ValueError:
+            pass
+    doc = {"schema_version": SCHEMA_VERSION, "scope": sc, "gateway_origin": origin}
+    atomic_write_text(meta_path, json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n", mode=0o600)
+    return origin
+
+
+def load_scope_gateway_origin(cache_dir: Path | None, scope: str) -> str:
+    """Read validated non-sensitive gateway_origin bound to `scope` (empty string if missing/invalid)."""
+    sc = validate_scope_id(scope)
+    if not sc or sc == "demo":
+        return ""
+    sdir = scope_dir(cache_dir, sc, create=False)
+    raw = read_regular_file(sdir / "scope-meta.json", max_bytes=4096)
+    if not raw:
+        return ""
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        return ""
+    if not isinstance(doc, dict) or doc.get("scope") != sc:
+        return ""
+    return sanitize_gateway_base_url(doc.get("gateway_origin"))
+
+
 def compute_scope_id(url: str, token: str = "") -> str:
     """Compute a non-secret 12-hex scope identifier isolating scheme+host+port+path and token."""
     endpoint = ""
@@ -816,6 +895,7 @@ def build_snapshot(
     *,
     source: str = "poll",
     scope: str = "",
+    gateway_origin: str = "",
     generation: int = 1,
     seq: int = 1,
     now: float | None = None,
@@ -962,9 +1042,11 @@ def build_snapshot(
     active_expire_at = round(sync_ts + expire_after_s, 3)
     sticky_expire_at = round(event_ts + COMPLETED_STICKY_S, 3)
 
+    norm_scope = validate_scope_id(scope)
+    norm_origin = sanitize_gateway_base_url(gateway_origin) if norm_scope != "demo" else ""
     snap_doc: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
-        "scope": validate_scope_id(scope),
+        "scope": norm_scope,
         "generation": int(generation),
         "seq": int(seq),
         "source": sanitize_text(source, 24) or "poll",
@@ -982,6 +1064,8 @@ def build_snapshot(
         "omitted": omitted,
         "items": ordered[:MAX_ITEMS],
     }
+    if norm_origin:
+        snap_doc["gateway_origin"] = norm_origin
     if clean_receipt is not None:
         snap_doc["upload_receipt"] = clean_receipt
         snap_doc["receipt"] = clean_receipt

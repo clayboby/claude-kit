@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -343,25 +344,160 @@ def current_root_path(cache_dir: Path | None = None) -> Path:
     return cdir / "bin" / "current-plugin-root"
 
 
-def _atomic_write_in_existing_dir(path: Path, text: str, mode: int = 0o700) -> None:
-    """Atomically write `path` inside an already-validated parent directory without altering parent permissions."""
-    parent = path.parent
+_LOCAL_BIN_CONFLICT_REASONS = frozenset(
+    {
+        "exists_other",
+        "occupied_foreign_command",
+        "occupied_foreign_or_symlink",
+        "local_bin_is_symlink",
+        "unsafe_local_bin_dir",
+    }
+)
+
+
+def _format_local_bin_note(reason: str, dst: Path, fallback: str) -> str:
+    if reason in ("occupied_foreign_command", "occupied_foreign_or_symlink", "exists_other"):
+        return f"保留了已有 {dst} 未覆盖（{reason}）；请使用兜底命令 {fallback}"
+    if reason in ("local_bin_is_symlink", "unsafe_local_bin_dir"):
+        return f"{dst.parent} 目录不安全或为符号链接（{reason}），未写入；请使用兜底命令 {fallback}"
+    if reason.startswith(("mkdir_failed", "stat_failed", "lock_failed", "write_failed")):
+        return f"无法写入 {dst}（{reason}）；请使用兜底命令 {fallback}"
+    return ""
+
+
+def _is_local_bin_conflict(reason: str) -> bool:
+    return (reason in _LOCAL_BIN_CONFLICT_REASONS) or reason.startswith(
+        ("mkdir_failed", "stat_failed", "lock_failed", "write_failed")
+    )
+
+
+def inspect_local_bin_trampoline(
+    local_bin_dir: Path | None = None,
+    *,
+    cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only inspection of `~/.local/bin/vagaa-hud` without creating or mutating files."""
+    lbin = (local_bin_dir if local_bin_dir is not None else (Path.home() / ".local" / "bin")).expanduser()
+    dst = lbin / "vagaa-hud"
+    fallback = str(cli_trampoline_path(cache_dir))
+
+    def _result(installed: bool, reason: str) -> dict[str, Any]:
+        conflict = _is_local_bin_conflict(reason)
+        out: dict[str, Any] = {
+            "installed": installed,
+            "path": str(dst),
+            "reason": reason,
+            "conflict": conflict,
+            "fallback_path": fallback,
+        }
+        note = _format_local_bin_note(reason, dst, fallback)
+        if note:
+            out["note"] = note
+        return out
+
     try:
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode):
-            raise ValueError(f"Refusing to overwrite symlink: {path}")
+        lst = os.lstat(lbin)
     except FileNotFoundError:
-        pass
+        return _result(False, "missing")
+    except OSError as exc:
+        return _result(False, f"stat_failed:{exc.errno}")
+    if stat.S_ISLNK(lst.st_mode):
+        return _result(False, "local_bin_is_symlink")
+    if not stat.S_ISDIR(lst.st_mode) or lst.st_uid != os.getuid():
+        return _result(False, "unsafe_local_bin_dir")
+
+    try:
+        st = os.lstat(dst)
+    except FileNotFoundError:
+        return _result(False, "missing")
+    except OSError as exc:
+        return _result(False, f"stat_failed:{exc.errno}")
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        return _result(False, "occupied_foreign_or_symlink")
+    existing = model.read_regular_file(dst, max_bytes=8192)
+    if not existing or _HUD_CLI_TRAMPOLINE_MAGIC not in existing:
+        return _result(False, "occupied_foreign_command")
+    if not os.access(dst, os.X_OK):
+        return _result(False, "not_executable")
+    return _result(True, "ok")
+
+
+def _atomic_create_exclusive(path: Path, text: str, mode: int = 0o700) -> bool:
+    """Create `path` atomically with O_CREAT|O_EXCL; returns False on FileExistsError without overwriting."""
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _O_NOFOLLOW, mode)
+    except FileExistsError:
+        return False
+    created_dev = -1
+    created_ino = -1
+    try:
+        fst = os.fstat(fd)
+        created_dev = fst.st_dev
+        created_ino = fst.st_ino
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+            os.fchmod(fh.fileno(), mode)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            cur_st = os.lstat(path)
+            if cur_st.st_dev == created_dev and cur_st.st_ino == created_ino:
+                os.unlink(path)
+        except OSError:
+            pass
+        raise
+    return True
+
+
+def _atomic_replace_if_same_inode(
+    path: Path,
+    text: str,
+    *,
+    expected_dev: int,
+    expected_ino: int,
+    mode: int = 0o700,
+) -> bool:
+    """Atomically replace an existing plugin-owned regular file ONLY if `(st_dev, st_ino)` still matches."""
+    parent = path.parent
     tmp = parent / f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, mode)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp, mode)
+            os.fchmod(fh.fileno(), mode)
+        try:
+            cur_st = os.lstat(path)
+        except OSError:
+            os.unlink(tmp)
+            return False
+        if (
+            stat.S_ISLNK(cur_st.st_mode)
+            or not stat.S_ISREG(cur_st.st_mode)
+            or cur_st.st_uid != os.getuid()
+            or cur_st.st_dev != expected_dev
+            or cur_st.st_ino != expected_ino
+        ):
+            os.unlink(tmp)
+            return False
         os.replace(tmp, path)
+        return True
     except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp)
         except OSError:
@@ -369,39 +505,134 @@ def _atomic_write_in_existing_dir(path: Path, text: str, mode: int = 0o700) -> N
         raise
 
 
-def install_local_bin_trampoline(local_bin_dir: Path | None = None) -> dict[str, Any]:
-    """Install versionless `vagaa-hud` into `~/.local/bin/vagaa-hud` ONLY if unoccupied or already ours."""
+@contextmanager
+def _local_bin_lock(lbin: Path) -> Iterator[Path]:
+    """Per-directory flock in `~/.local/bin` serializing trampoline updates without changing dir permissions."""
+    lock_path = lbin / ".vagaa-hud.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | _O_NOFOLLOW, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise ValueError(f"Unsafe local bin lock file: {lock_path}")
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield lock_path
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def install_local_bin_trampoline(
+    local_bin_dir: Path | None = None,
+    *,
+    cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Install/update `~/.local/bin/vagaa-hud` with atomic O_EXCL first-create & protected inode-checked updates."""
     lbin = (local_bin_dir if local_bin_dir is not None else (Path.home() / ".local" / "bin")).expanduser()
     dst = lbin / "vagaa-hud"
+    fallback = str(cli_trampoline_path(cache_dir))
+
+    def _result(installed: bool, reason: str) -> dict[str, Any]:
+        conflict = _is_local_bin_conflict(reason)
+        out: dict[str, Any] = {
+            "installed": installed,
+            "path": str(dst),
+            "reason": reason,
+            "conflict": conflict,
+            "fallback_path": fallback,
+        }
+        note = _format_local_bin_note(reason, dst, fallback)
+        if note:
+            out["note"] = note
+        return out
+
     try:
         if lbin.is_symlink():
-            return {"installed": False, "path": str(dst), "reason": "local_bin_is_symlink"}
+            return _result(False, "local_bin_is_symlink")
         lbin.mkdir(parents=True, exist_ok=True)
         lst = os.lstat(lbin)
         if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode) or lst.st_uid != os.getuid():
-            return {"installed": False, "path": str(dst), "reason": "unsafe_local_bin_dir"}
+            return _result(False, "unsafe_local_bin_dir")
     except OSError as exc:
-        return {"installed": False, "path": str(dst), "reason": f"mkdir_failed:{exc.errno}"}
+        return _result(False, f"mkdir_failed:{exc.errno}")
 
     try:
-        st = os.lstat(dst)
-    except FileNotFoundError:
-        st = None
-    except OSError as exc:
-        return {"installed": False, "path": str(dst), "reason": f"stat_failed:{exc.errno}"}
+        with _local_bin_lock(lbin):
+            try:
+                st = os.lstat(dst)
+            except FileNotFoundError:
+                st = None
+            except OSError as exc:
+                return _result(False, f"stat_failed:{exc.errno}")
 
-    if st is not None:
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
-            return {"installed": False, "path": str(dst), "reason": "occupied_foreign_or_symlink"}
-        existing = model.read_regular_file(dst, max_bytes=8192)
-        if not existing or _HUD_CLI_TRAMPOLINE_MAGIC not in existing:
-            return {"installed": False, "path": str(dst), "reason": "occupied_foreign_command"}
+            # 1. First-time install: strictly atomic O_CREAT | O_EXCL — NEVER overwrites a concurrent external command!
+            if st is None:
+                try:
+                    created = _atomic_create_exclusive(dst, _HUD_CLI_TRAMPOLINE_SCRIPT, mode=0o700)
+                except OSError as exc:
+                    return _result(False, f"write_failed:{exc}")
+                if not created:
+                    return _result(False, "exists_other")
+                return _result(True, "created")
 
-    try:
-        _atomic_write_in_existing_dir(dst, _HUD_CLI_TRAMPOLINE_SCRIPT, mode=0o700)
+            # 2. Existing entry: refuse any symlink, non-regular file, or foreign owner
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                return _result(False, "occupied_foreign_or_symlink")
+
+            # Verify magic marker on the EXACT same inode via O_NOFOLLOW + fstat
+            try:
+                rfd = os.open(dst, os.O_RDONLY | _O_NOFOLLOW)
+            except OSError as exc:
+                return _result(False, f"stat_failed:{exc.errno}")
+            try:
+                fst = os.fstat(rfd)
+                if (
+                    not stat.S_ISREG(fst.st_mode)
+                    or fst.st_uid != os.getuid()
+                    or fst.st_dev != st.st_dev
+                    or fst.st_ino != st.st_ino
+                ):
+                    return _result(False, "exists_other")
+                if fst.st_size > 8192:
+                    return _result(False, "occupied_foreign_command")
+                with os.fdopen(rfd, "r", encoding="utf-8") as fh:
+                    rfd = -1
+                    existing = fh.read(8193)
+            except (OSError, UnicodeDecodeError):
+                return _result(False, "occupied_foreign_command")
+            finally:
+                if rfd >= 0:
+                    try:
+                        os.close(rfd)
+                    except OSError:
+                        pass
+
+            if not existing or _HUD_CLI_TRAMPOLINE_MAGIC not in existing:
+                return _result(False, "occupied_foreign_command")
+
+            # Already identical content: no replacement needed
+            if existing == _HUD_CLI_TRAMPOLINE_SCRIPT and stat.S_IMODE(fst.st_mode) == 0o700:
+                return _result(True, "up_to_date")
+
+            try:
+                replaced = _atomic_replace_if_same_inode(
+                    dst,
+                    _HUD_CLI_TRAMPOLINE_SCRIPT,
+                    expected_dev=fst.st_dev,
+                    expected_ino=fst.st_ino,
+                    mode=0o700,
+                )
+            except (OSError, ValueError) as exc:
+                return _result(False, f"write_failed:{exc}")
+            if not replaced:
+                return _result(False, "exists_other")
+            return _result(True, "updated")
     except (OSError, ValueError) as exc:
-        return {"installed": False, "path": str(dst), "reason": f"write_failed:{exc}"}
-    return {"installed": True, "path": str(dst)}
+        err_no = getattr(exc, "errno", None)
+        return _result(False, f"lock_failed:{err_no if err_no is not None else exc}")
 
 
 def _read_plugin_version_at(root: Path) -> tuple[int, int, int] | None:
@@ -439,20 +670,19 @@ def validate_hud_line_target(plugin_root: Path) -> Path:
     return target_script
 
 
-def ensure_trampoline(
+_LAST_LOCAL_BIN_STATUS: dict[str, Any] | None = None
+
+
+def ensure_trampoline_detailed(
     cache_dir: Path | None = None,
     *,
     plugin_root: Path | None = None,
     allow_downgrade: bool = False,
     install_local_bin: bool | None = None,
     local_bin_dir: Path | None = None,
-) -> Path:
-    """Atomically and serially install/refresh versionless 0700 trampolines (`vagaa-hud-line` & `vagaa-hud`) & root pointer.
-
-    Validates target executability (`-x`) and refuses semver downgrades when an already-valid
-    newer plugin root is registered (unless ``allow_downgrade=True``).
-    Also syncs `~/.local/bin/vagaa-hud` (when unoccupied or already ours) for default cache installs.
-    """
+) -> dict[str, Any]:
+    """Atomically install/refresh versionless 0700 trampolines & return full status including `local_bin_status`."""
+    global _LAST_LOCAL_BIN_STATUS
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
     root = (plugin_root or _plugin_root()).resolve()
     validate_hud_line_target(root)
@@ -481,19 +711,61 @@ def ensure_trampoline(
                     # skip BOTH root pointer and trampoline script update as one atomic decision!
                     if new_ver is None or (cur_ver is not None and new_ver < cur_ver):
                         should_update = False
+        want_local_bin = install_local_bin is True or (
+            install_local_bin is None
+            and (
+                local_bin_dir is not None
+                or cdir.resolve() == model.default_cache_dir().expanduser().resolve()
+            )
+        )
+        local_bin_status: dict[str, Any]
         if should_update:
             model.atomic_write_text(root_file, f"{root}\n", mode=0o600)
             model.atomic_write_text(tramp, _TRAMPOLINE_SCRIPT, mode=0o700)
             model.atomic_write_text(cli_tramp, _HUD_CLI_TRAMPOLINE_SCRIPT, mode=0o700)
-            if install_local_bin is True or (
-                install_local_bin is None
-                and (
-                    local_bin_dir is not None
-                    or cdir.resolve() == model.default_cache_dir().expanduser().resolve()
-                )
-            ):
-                install_local_bin_trampoline(local_bin_dir)
-        return tramp
+            if want_local_bin:
+                local_bin_status = install_local_bin_trampoline(local_bin_dir, cache_dir=cdir)
+            else:
+                local_bin_status = {
+                    "installed": False,
+                    "path": str(local_bin_hud_path(local_bin_dir)),
+                    "reason": "skipped_custom_cache",
+                    "conflict": False,
+                    "fallback_path": str(cli_tramp),
+                }
+        else:
+            local_bin_status = inspect_local_bin_trampoline(local_bin_dir, cache_dir=cdir)
+        _LAST_LOCAL_BIN_STATUS = local_bin_status
+        return {
+            "trampoline": tramp,
+            "cli_trampoline": cli_tramp,
+            "updated": should_update,
+            "local_bin_status": local_bin_status,
+        }
+
+
+def ensure_trampoline(
+    cache_dir: Path | None = None,
+    *,
+    plugin_root: Path | None = None,
+    allow_downgrade: bool = False,
+    install_local_bin: bool | None = None,
+    local_bin_dir: Path | None = None,
+) -> Path:
+    """Atomically and serially install/refresh versionless 0700 trampolines (`vagaa-hud-line` & `vagaa-hud`) & root pointer.
+
+    Validates target executability (`-x`) and refuses semver downgrades when an already-valid
+    newer plugin root is registered (unless ``allow_downgrade=True``).
+    Also syncs `~/.local/bin/vagaa-hud` (when unoccupied or already ours) for default cache installs.
+    """
+    res = ensure_trampoline_detailed(
+        cache_dir,
+        plugin_root=plugin_root,
+        allow_downgrade=allow_downgrade,
+        install_local_bin=install_local_bin,
+        local_bin_dir=local_bin_dir,
+    )
+    return res["trampoline"]
 
 
 def _settings_path(client: str) -> Path:
@@ -682,6 +954,8 @@ def install_statusline(
     apply: bool = False,
     settings_override: dict[str, Path] | None = None,
     cache_dir: Path | None = None,
+    install_local_bin: bool | None = None,
+    local_bin_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Wire versionless statusLine trampoline in CC/Sema settings.json with per-client transaction journal."""
     cdir = cache_dir or model.default_cache_dir()
@@ -691,13 +965,20 @@ def install_statusline(
     report: list[dict[str, Any]] = []
 
     if apply:
-        ensure_trampoline(cdir)
+        tramp_info = ensure_trampoline_detailed(
+            cdir,
+            install_local_bin=install_local_bin,
+            local_bin_dir=local_bin_dir,
+        )
+        local_bin_status = tramp_info["local_bin_status"]
         mode_file = cdir / "hud-mode.env"
         existing_mode_raw = model.read_regular_file(mode_file, max_bytes=1024)
         if not existing_mode_raw or not existing_mode_raw.strip():
             with model.publish_lock(cdir):
                 model.save_mode(mode=model.DEFAULT_MODE, auto_reveal=model.DEFAULT_AUTO_REVEAL, cache_dir=cdir)
         render.write_idle_bootstrap_artifacts(cdir)
+    else:
+        local_bin_status = inspect_local_bin_trampoline(local_bin_dir, cache_dir=cdir)
 
     for cl in clients:
         sp = (settings_override or {}).get(cl) or _settings_path(cl)
@@ -721,6 +1002,7 @@ def install_statusline(
                 "client": cl,
                 "path": str(sp),
                 "trampoline": tramp,
+                "local_bin_status": local_bin_status,
                 "applied": False,
                 "previous": prev_sl,
                 "proposed": new_sl,
@@ -851,11 +1133,13 @@ def run_doctor(
     cache_dir: Path | None = None,
     config_dir: Path | None = None,
     settings_override: dict[str, Path] | None = None,
+    local_bin_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Run read-only self-diagnostics across trampoline, settings.json, hud-mode.env, cache & creds."""
+    """Run read-only self-diagnostics across trampoline, local_bin PATH entry, settings.json, hud-mode.env, cache & creds."""
     cdir = cache_dir or model.default_cache_dir()
     cfg_dir = config_dir or creds.default_config_dir()
     tramp = trampoline_path(cdir)
+    cli_tramp = cli_trampoline_path(cdir)
     root_file = current_root_path(cdir)
     plugin_ver = _plugin_version()
     issues: list[str] = []
@@ -876,6 +1160,13 @@ def run_doctor(
             issues.append("跳板 current-plugin-root 缺失或指向无效目录，请执行 vagaa-hud install --apply 修复")
     else:
         issues.append("无版本跳板未安装，请执行 vagaa-hud install --apply")
+
+    local_bin_status = inspect_local_bin_trampoline(local_bin_dir, cache_dir=cdir)
+    if local_bin_status.get("conflict") and (local_bin_dir is not None or settings_override is None):
+        issues.append(
+            f"PATH 跳板 {local_bin_status['path']} 发生冲突（{local_bin_status['reason']}），已保留已有命令未覆盖；"
+            f"请使用兜底入口 {local_bin_status['fallback_path']}"
+        )
 
     mode_file = cdir / "hud-mode.env"
     mode_exists = mode_file.exists() and not mode_file.is_symlink()
@@ -945,6 +1236,8 @@ def run_doctor(
         "plugin_root": str(_plugin_root()),
         "cache_dir": str(cdir),
         "trampoline": {"path": str(tramp), "ok": tramp_ok, "target_root": tramp_target},
+        "cli_trampoline": {"path": str(cli_tramp), "ok": bool(cli_tramp.exists() and not cli_tramp.is_symlink() and os.access(cli_tramp, os.X_OK))},
+        "local_bin_status": local_bin_status,
         "mode_env": {"exists": mode_exists, **mode_cfg},
         "idle_bootstrap_ready": idle_ready,
         "clients": clients_info,
@@ -958,30 +1251,42 @@ def run_doctor(
     }
 
 
-def _open_browser_app(url: str) -> None:
-    """Open companion HUD in minimal browser window on macOS or Linux (best effort)."""
+def _open_browser_app(url: str) -> tuple[bool, str]:
+    """Open companion HUD in minimal browser window without EVER writing to stdout.
+
+    Returns ``(opened, note)``.
+    """
     if os.environ.get("VAGAA_HUD_NO_OPEN") == "1":
-        return
+        return (False, "disabled_by_env")
     if sys.platform == "darwin":
         for browser in (
             Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
             Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
         ):
             if browser.exists():
-                subprocess.Popen(
-                    [str(browser), f"--app={url}", "--window-size=480,760"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                return
-        subprocess.Popen(["open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        return
+                try:
+                    subprocess.Popen(
+                        [str(browser), f"--app={url}", "--window-size=480,760"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    return (True, "browser_app")
+                except OSError:
+                    continue
+        try:
+            subprocess.Popen(["open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return (True, "macos_open")
+        except OSError as exc:
+            return (False, f"launch_failed:{exc}")
     opener = shutil.which("xdg-open")
     if opener:
-        subprocess.Popen([opener, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    else:
-        print(f"[vagaa-hud] 未检测到默认浏览器启动器，请手动打开：{url}")
+        try:
+            subprocess.Popen([opener, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return (True, "xdg_open")
+        except OSError as exc:
+            return (False, f"launch_failed:{exc}")
+    return (False, "no_browser_launcher")
 
 
 def _seed_demo_scope_for_web(cdir: Path) -> None:
@@ -993,6 +1298,25 @@ def _seed_demo_scope_for_web(cdir: Path) -> None:
         render.write_rendered_artifacts(model.demo_snapshot(), cache_dir=cdir, scope="demo", mode_cfg=cfg)
 
 
+def _validate_explicit_port(port: int) -> int:
+    if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
+        raise RuntimeError(f"端口无效：{port}（有效范围 1..65535）")
+    return port
+
+
+def _probe_loopback_port_free(port: int) -> bool:
+    """Short-lived bind probe on 127.0.0.1:<port> without SO_REUSEPORT to verify port availability."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
 def _start_companion_daemon(
     cdir: Path,
     *,
@@ -1001,12 +1325,9 @@ def _start_companion_daemon(
     scope_override: str | None = None,
     timeout_s: float = 3.5,
 ) -> dict[str, Any]:
-    """Start (or reuse) a detached loopback companion daemon via `python3 -I -B`, wait until ready, and return metadata."""
-    existing = companion.try_relaunch_existing_info(cdir, scope_override=scope_override)
-    if existing:
-        if (not explicit_port) or int(existing["port"]) == int(port):
-            return {**existing, "reused": True}
-        companion.stop_companion(cdir, scope_override=scope_override)
+    """Start (or reuse) a detached loopback companion daemon under per-scope lifecycle flock."""
+    if explicit_port:
+        _validate_explicit_port(port)
 
     runner = (
         "import sys; sys.path.insert(0, sys.argv[1]); "
@@ -1041,38 +1362,75 @@ def _start_companion_daemon(
         while time.monotonic() < deadline:
             _, reg = companion._read_registry_doc(cdir, scope_override=scope_override)
             if reg and int(reg.get("pid") or 0) == proc.pid:
-                ping = companion.ping_companion(cdir, scope_override=scope_override)
-                if ping:
-                    raw_lp = Path(str(reg.get("launcher") or ""))
-                    file_url = raw_lp.resolve().as_uri() if raw_lp.is_file() and not raw_lp.is_symlink() else ""
-                    if not file_url:
-                        reinfo = companion.try_relaunch_existing_info(cdir, scope_override=scope_override)
-                        if reinfo:
-                            file_url = str(reinfo["file_url"])
-                            raw_lp = Path(str(reinfo["launcher"]))
-                    return {
-                        "pid": proc.pid,
-                        "port": int(ping["port"]),
-                        "launcher": str(raw_lp),
-                        "file_url": file_url,
-                        "scope_override": scope_override,
-                        "reused": False,
-                    }
+                reg_port = int(reg.get("port") or 0)
+                if reg_port > 0 and (bind_port == 0 or reg_port == int(bind_port)):
+                    ping = companion.ping_companion(cdir, scope_override=scope_override)
+                    if ping and int(ping.get("pid") or 0) == proc.pid and int(ping.get("port") or 0) == reg_port:
+                        raw_lp = Path(str(reg.get("launcher") or ""))
+                        file_url = raw_lp.resolve().as_uri() if raw_lp.is_file() and not raw_lp.is_symlink() else ""
+                        if not file_url:
+                            reinfo = companion.try_relaunch_existing_info(cdir, scope_override=scope_override)
+                            if (
+                                reinfo
+                                and int(reinfo.get("pid") or 0) == proc.pid
+                                and int(reinfo.get("port") or 0) == reg_port
+                            ):
+                                file_url = str(reinfo["file_url"])
+                                raw_lp = Path(str(reinfo["launcher"]))
+                        return {
+                            "pid": proc.pid,
+                            "port": reg_port,
+                            "launcher": str(raw_lp),
+                            "file_url": file_url,
+                            "scope_override": scope_override,
+                            "reused": False,
+                        }
             if proc.poll() is not None:
                 return None
             time.sleep(0.025)
         try:
             proc.terminate()
+            proc.wait(timeout=0.8)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=0.5)
+            except OSError:
+                pass
         except OSError:
             pass
         return None
 
-    info = _spawn_once(port)
-    if info is None and not explicit_port and port != 0:
-        info = _spawn_once(0)
-    if info is None:
-        raise RuntimeError(f"暗房网页监视器未能在 127.0.0.1:{port} 启动（端口可能被占用）")
-    return info
+    with companion.companion_lifecycle_lock(cdir, scope_override):
+        existing = companion.try_relaunch_existing_info(cdir, scope_override=scope_override)
+        if existing:
+            if (not explicit_port) or int(existing["port"]) == int(port):
+                return {**existing, "reused": True}
+            # Explicit port switch: verify new port is free BEFORE touching the healthy running instance!
+            if not _probe_loopback_port_free(port):
+                raise RuntimeError(
+                    f"目标端口 127.0.0.1:{port} 已被占用，已保留原暗房监视器（127.0.0.1:{existing['port']}，PID {existing['pid']}）"
+                )
+            stop_res = companion.stop_companion(cdir, scope_override=scope_override, _locked=True)
+            if stop_res.get("error") or (stop_res.get("was_running") and not stop_res.get("stopped")):
+                err_code = stop_res.get("error") or "stop_failed"
+                raise RuntimeError(
+                    f"无法停止原暗房监视器（127.0.0.1:{existing['port']}，PID {existing['pid']}，原因：{err_code}），已中止切换端口以免产生双实例"
+                )
+        elif explicit_port:
+            if not _probe_loopback_port_free(port):
+                raise RuntimeError(f"目标端口 127.0.0.1:{port} 已被占用")
+
+        info = _spawn_once(port)
+        if info is None and not explicit_port and port != 0:
+            # Re-check under lock in case another process (e.g. foreground desktop) just registered on this scope
+            existing_after = companion.try_relaunch_existing_info(cdir, scope_override=scope_override)
+            if existing_after:
+                return {**existing_after, "reused": True}
+            info = _spawn_once(0)
+        if info is None:
+            raise RuntimeError(f"暗房网页监视器未能在 127.0.0.1:{port} 启动（端口可能被占用）")
+        return info
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1090,7 +1448,8 @@ def main(argv: list[str] | None = None) -> int:
     p_theme.add_argument("name", choices=("dark", "light"))
 
     p_show = sub.add_parser("show", help="Render Quiet Cinema terminal drawer snapshot")
-    p_show.add_argument("--no-color", action="store_true")
+    p_show.add_argument("--color", action="store_true", help="Force ANSI color output even on non-TTY stdout")
+    p_show.add_argument("--no-color", action="store_true", help="Disable ANSI color sequences")
     p_show.add_argument("--demo", action="store_true", help="Display isolated demo scope snapshot")
 
     sub.add_parser("status", help="Show current HUD mode, cache freshness, and statusLine preview")
@@ -1210,7 +1569,8 @@ def main(argv: list[str] | None = None) -> int:
         use_demo = bool(getattr(args, "demo", False))
         cfg = model.load_mode(cdir, scope="demo") if use_demo else model.load_mode(cdir)
         snap = model.load_snapshot(cdir, scope="demo") if use_demo else model.load_snapshot(cdir)
-        print(render.render_terminal_drawer(snap, mode_cfg=cfg, color=not getattr(args, "no_color", False)))
+        use_color = (not bool(getattr(args, "no_color", False))) and (bool(getattr(args, "color", False)) or sys.stdout.isatty())
+        print(render.render_terminal_drawer(snap, mode_cfg=cfg, color=use_color))
         return 0
 
     if args.cmd == "status":
@@ -1232,6 +1592,11 @@ def main(argv: list[str] | None = None) -> int:
             status_word = "正常" if diag["ok"] else f"发现 {len(diag['issues'])} 项问题"
             print(f"[vagaa-hud doctor] 状态：{status_word}（插件版本 {diag['plugin_version']}）")
             print(f"  跳板入口   : {diag['trampoline']['path']} ({'就绪' if diag['trampoline']['ok'] else '未就绪'})")
+            lbs = diag.get("local_bin_status") or {}
+            lbs_label = "就绪" if lbs.get("installed") else f"未安装 ({lbs.get('reason', 'unknown')})"
+            print(f"  PATH 跳板  : {lbs.get('path', '')} ({lbs_label})")
+            if lbs.get("conflict"):
+                print(f"    兜底路径 : {lbs.get('fallback_path', '')}（已保留原命令未覆盖）")
             print(f"  模式配置   : mode={diag['mode_env']['mode']} auto_reveal={'1' if diag['mode_env']['auto_reveal'] else '0'} ({'已落盘' if diag['mode_env']['exists'] else '未初始化'})")
             print(f"  首帧空闲栏 : {'已生成' if diag['idle_bootstrap_ready'] else '未生成'}")
             for cl, info in diag["clients"].items():
@@ -1311,6 +1676,7 @@ def main(argv: list[str] | None = None) -> int:
         _eff_active, claimed = model.set_active_scope(cdir, scope, activate=activate_flag)
         if not claimed:
             return 0
+        model.save_scope_gateway_origin(cdir, scope, mcp_url)
         if syncd.syncd_is_running(cdir, scope):
             syncd.bump_wake_seq(cdir, scope)
             return 0
@@ -1377,13 +1743,28 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.stop:
             res = companion.stop_companion(cdir, scope_override=scope_ovr)
+            stop_failed = bool(res.get("error")) or (bool(res.get("was_running")) and not bool(res.get("stopped")))
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif stop_failed:
+                err_code = res.get("error") or "stop_failed"
+                if err_code == "legacy_unsupported_shutdown":
+                    print(
+                        f"[vagaa-hud] 旧版暗房监视器（127.0.0.1:{res.get('port')}，PID {res.get('pid')}）不支持 /api/shutdown，"
+                        "已保留注册表，请手动结束该旧进程后重试。",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        f"[vagaa-hud] 停止暗房监视器失败（127.0.0.1:{res.get('port')}，PID {res.get('pid')}，原因：{err_code}），"
+                        "已保留注册表。",
+                        file=sys.stderr,
+                    )
             elif res.get("stopped"):
                 print(f"[vagaa-hud] 已停止暗房网页监视器（127.0.0.1:{res.get('port')}，PID {res.get('pid')}）")
             else:
                 print("[vagaa-hud] 当前未检测到运行中的暗房网页监视器")
-            return 0
+            return 1 if stop_failed else 0
 
         if args.status:
             st = companion.ping_companion(cdir, scope_override=scope_ovr)
@@ -1395,6 +1776,16 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"[vagaa-hud] 暗房网页监视器未运行（可执行 `vagaa-hud web{demo_flag}` 一键启动）")
             return 0
+
+        if args.port is not None:
+            try:
+                _validate_explicit_port(args.port)
+            except RuntimeError as exc:
+                if args.json:
+                    print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+                else:
+                    print(f"[vagaa-hud] {exc}", file=sys.stderr)
+                return 1
 
         eff_port = args.port if args.port is not None else (companion.DEFAULT_DEMO_PORT if args.demo else companion.DEFAULT_PORT)
         if args.demo:
@@ -1412,25 +1803,47 @@ def main(argv: list[str] | None = None) -> int:
                     scope_override=scope_ovr,
                 )
             except RuntimeError as exc:
-                print(f"[vagaa-hud] {exc}", file=sys.stderr)
+                if args.json:
+                    print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+                else:
+                    print(f"[vagaa-hud] {exc}", file=sys.stderr)
                 return 1
+            opened = False
+            open_note = "no_open"
             if do_open and info.get("file_url"):
-                _open_browser_app(str(info["file_url"]))
+                opened, open_note = _open_browser_app(str(info["file_url"]))
+            info["opened"] = opened
+            info["open_note"] = open_note
+            info["launcher_consumed"] = bool(opened)
+            info["reopen_command"] = f"vagaa-hud web{demo_flag}"
             if args.json:
                 print(json.dumps(info, ensure_ascii=False, indent=2))
             else:
                 verb = "复用已运行" if info.get("reused") else "已在后台启动"
                 print(f"[vagaa-hud] 暗房网页监视器{verb}：http://127.0.0.1:{info['port']}/（PID {info['pid']}）")
-                print(f"  一次性认证启动页：{info['file_url']}")
+                if opened:
+                    print(f"  浏览器已自动打开；如需重新打开，请再次执行：vagaa-hud web{demo_flag}")
+                else:
+                    if do_open:
+                        print(f"[vagaa-hud] 未能自动打开浏览器（{open_note}），请手动打开下方一次性启动页", file=sys.stderr)
+                    print(f"  手动一次性认证启动页（仅一次性有效，60s 内有效）：{info['file_url']}")
+                    print(f"  重新签发启动页：vagaa-hud web{demo_flag}")
                 print(f"  停止服务：vagaa-hud web{demo_flag} --stop")
             return 0
 
         # Foreground desktop mode (100% backwards compatible)
         existing_uri = companion.try_relaunch_existing(cdir, scope_override=scope_ovr)
         if existing_uri:
-            print(f"[vagaa-hud] 检测到已在运行的伴生浮窗，已重签一次性启动页：{existing_uri}")
+            opened = False
+            open_note = "no_open"
             if do_open:
-                _open_browser_app(existing_uri)
+                opened, open_note = _open_browser_app(existing_uri)
+            if opened:
+                print(f"[vagaa-hud] 检测到已在运行的伴生浮窗，已自动在浏览器打开（如需重新打开请再执行 vagaa-hud web{demo_flag}）")
+            else:
+                if do_open:
+                    print(f"[vagaa-hud] 未能自动打开浏览器（{open_note}），请手动打开下方一次性启动页", file=sys.stderr)
+                print(f"[vagaa-hud] 检测到已在运行的伴生浮窗，手动一次性认证启动页（仅一次性有效，60s 内有效）：{existing_uri}")
             return 0
         return companion.serve_forever(
             cache_dir=cdir,
@@ -1442,7 +1855,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "install":
         clients = ["claude", "sema"] if args.client == "both" else [args.client]
         rep = install_statusline(clients=clients, apply=args.apply, cache_dir=cdir)
-        print(json.dumps({"dry_run": not args.apply, "results": rep}, ensure_ascii=False, indent=2))
+        lbs = rep[0].get("local_bin_status") if rep else inspect_local_bin_trampoline(cache_dir=cdir)
+        print(json.dumps({"dry_run": not args.apply, "local_bin_status": lbs, "results": rep}, ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == "uninstall":

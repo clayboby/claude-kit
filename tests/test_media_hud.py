@@ -3016,6 +3016,470 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                     timeout=5,
                 )
 
+    def test_astra_r7_high1_high2_high3_daemon_lifecycle_legacy_stop_and_port_switch(self):
+        """H1+H2+H3: per-scope lifecycle lock dedups concurrent starts; stop preserves live/legacy registries; port switch validates before stopping."""
+        import concurrent.futures
+        import http.server
+        import socket
+
+        hud_bin = str(PLUGIN_ROOT / "scripts" / "vagaa-hud")
+
+        def _free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return int(s.getsockname()[1])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "cache"
+            env_web = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": tmp,
+                "VAGAA_HUD_CACHE_DIR": str(cdir),
+                "VAGAA_HUD_NO_OPEN": "1",
+            }
+
+            # H1: 3 concurrent `web --demo --port <p>` invocations MUST converge on ONE daemon PID/port
+            p1 = _free_port()
+            try:
+                def _call_start() -> subprocess.CompletedProcess[str]:
+                    return subprocess.run(
+                        [hud_bin, "--cache-dir", str(cdir), "web", "--demo", "--port", str(p1), "--json"],
+                        capture_output=True,
+                        text=True,
+                        env=env_web,
+                        timeout=15,
+                    )
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+                    results = list(ex.map(lambda _: _call_start(), range(3)))
+                docs = []
+                for r in results:
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    docs.append(json.loads(r.stdout))
+                pids = {int(d["pid"]) for d in docs}
+                ports = {int(d["port"]) for d in docs}
+                self.assertEqual(len(pids), 1, f"concurrent web starts spawned multiple daemons: {docs}")
+                self.assertEqual(ports, {p1})
+                self.assertEqual(sum(1 for d in docs if not d.get("reused")), 1)
+                self.assertEqual(sum(1 for d in docs if d.get("reused")), 2)
+                orig_pid = next(iter(pids))
+                lock_file = cdir / "companion-demo.lifecycle.lock"
+                self.assertTrue(lock_file.is_file())
+                self.assertEqual(stat.S_IMODE(os.lstat(lock_file).st_mode), 0o600)
+
+                # H3a: Invalid explicit port (0 / 70000) MUST fail non-zero and keep original daemon untouched
+                for bad_p in (0, 70000):
+                    r_bad = subprocess.run(
+                        [hud_bin, "--cache-dir", str(cdir), "web", "--demo", "--port", str(bad_p), "--json"],
+                        capture_output=True,
+                        text=True,
+                        env=env_web,
+                        timeout=10,
+                    )
+                    self.assertEqual(r_bad.returncode, 1)
+                    bad_doc = json.loads(r_bad.stdout)
+                    self.assertFalse(bad_doc.get("ok"))
+                    st_after = companion.ping_companion(cdir, scope_override="demo")
+                    self.assertIsNotNone(st_after)
+                    self.assertEqual(st_after["pid"], orig_pid)
+                    self.assertEqual(st_after["port"], p1)
+
+                # H3b: Switching to an already-occupied port MUST keep original daemon alive & untouched
+                occ_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                occ_sock.bind(("127.0.0.1", 0))
+                occ_sock.listen(1)
+                occ_port = occ_sock.getsockname()[1]
+                try:
+                    r_occ = subprocess.run(
+                        [hud_bin, "--cache-dir", str(cdir), "web", "--demo", "--port", str(occ_port), "--json"],
+                        capture_output=True,
+                        text=True,
+                        env=env_web,
+                        timeout=10,
+                    )
+                    self.assertEqual(r_occ.returncode, 1)
+                    occ_doc = json.loads(r_occ.stdout)
+                    self.assertFalse(occ_doc.get("ok"))
+                    st_still = companion.ping_companion(cdir, scope_override="demo")
+                    self.assertIsNotNone(st_still)
+                    self.assertEqual(st_still["pid"], orig_pid)
+                    self.assertEqual(st_still["port"], p1)
+                finally:
+                    occ_sock.close()
+
+                # H3c: Valid free target port cleanly stops old daemon and switches to new port
+                p2 = _free_port()
+                r_sw = subprocess.run(
+                    [hud_bin, "--cache-dir", str(cdir), "web", "--demo", "--port", str(p2), "--json"],
+                    capture_output=True,
+                    text=True,
+                    env=env_web,
+                    timeout=10,
+                )
+                self.assertEqual(r_sw.returncode, 0, r_sw.stderr)
+                sw_doc = json.loads(r_sw.stdout)
+                self.assertEqual(sw_doc["port"], p2)
+                self.assertNotEqual(sw_doc["pid"], orig_pid)
+                with self.assertRaises(OSError):
+                    with socket.create_connection(("127.0.0.1", p1), timeout=0.5):
+                        pass
+            finally:
+                subprocess.run(
+                    [hud_bin, "--cache-dir", str(cdir), "web", "--demo", "--stop"],
+                    capture_output=True,
+                    text=True,
+                    env=env_web,
+                    timeout=5,
+                )
+
+            # H2a + H3d: Legacy server supporting /api/relaunch (200) but returning 404 on /api/shutdown
+            cdir_leg = base / "cache-legacy"
+            model.ensure_secure_dir(cdir_leg)
+            leg_secret = "legacy-ctrl-secret-01"
+            launcher_leg = companion.write_launcher_html(cdir_leg, 18799, "tok-leg", scope_override="demo")
+
+            class _LegacyHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    return
+
+                def do_POST(self):
+                    if self.path == "/api/relaunch":
+                        body = json.dumps(
+                            {
+                                "launcher": str(launcher_leg),
+                                "file_url": launcher_leg.resolve().as_uri(),
+                                "scope_override": "demo",
+                                "port": self.server.server_address[1],
+                                "pid": os.getpid(),
+                            }
+                        ).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    self.send_error(404, "Not Found")
+
+            leg_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LegacyHandler)
+            leg_port = leg_srv.server_address[1]
+            leg_thr = threading.Thread(target=leg_srv.serve_forever, daemon=True)
+            leg_thr.start()
+            try:
+                reg_leg = companion._write_companion_registry(
+                    cdir_leg,
+                    {
+                        "pid": os.getpid(),
+                        "port": leg_port,
+                        "launcher": str(launcher_leg),
+                        "control_secret": leg_secret,
+                        "scope_override": "demo",
+                    },
+                    scope_override="demo",
+                )
+                r_leg_stop = subprocess.run(
+                    [hud_bin, "--cache-dir", str(cdir_leg), "web", "--demo", "--stop", "--json"],
+                    capture_output=True,
+                    text=True,
+                    env=env_web,
+                    timeout=10,
+                )
+                self.assertEqual(r_leg_stop.returncode, 1)
+                leg_stop_doc = json.loads(r_leg_stop.stdout)
+                self.assertFalse(leg_stop_doc["stopped"])
+                self.assertTrue(leg_stop_doc["was_running"])
+                self.assertEqual(leg_stop_doc["error"], "legacy_unsupported_shutdown")
+                self.assertEqual(leg_stop_doc["status_code"], 404)
+                # Registry MUST remain intact!
+                self.assertTrue(reg_leg.exists(), "Legacy live companion registry was wrongly deleted!")
+
+                # H3d: Explicit port switch against unstoppable legacy companion MUST abort without spawning a 2nd daemon
+                p_new = _free_port()
+                r_leg_sw = subprocess.run(
+                    [hud_bin, "--cache-dir", str(cdir_leg), "web", "--demo", "--port", str(p_new), "--json"],
+                    capture_output=True,
+                    text=True,
+                    env=env_web,
+                    timeout=10,
+                )
+                self.assertEqual(r_leg_sw.returncode, 1)
+                self.assertFalse(json.loads(r_leg_sw.stdout).get("ok"))
+                self.assertTrue(reg_leg.exists())
+                with self.assertRaises(OSError):
+                    with socket.create_connection(("127.0.0.1", p_new), timeout=0.4):
+                        pass
+            finally:
+                leg_srv.shutdown()
+                leg_srv.server_close()
+
+            # H2b: Dead process + connection_refused cleans stale registry; live process + connection_refused preserves it
+            cdir_stale = base / "cache-stale"
+            model.ensure_secure_dir(cdir_stale)
+            dead_port = _free_port()
+            reg_dead = companion._write_companion_registry(
+                cdir_stale,
+                {
+                    "pid": 999999,
+                    "port": dead_port,
+                    "launcher": "",
+                    "control_secret": "dead-sec",
+                    "scope_override": "demo",
+                },
+                scope_override="demo",
+            )
+            res_dead = companion.stop_companion(cdir_stale, scope_override="demo")
+            self.assertFalse(res_dead["was_running"])
+            self.assertTrue(res_dead.get("cleaned_stale"))
+            self.assertFalse(reg_dead.exists())
+
+            sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
+            try:
+                reg_alive = companion._write_companion_registry(
+                    cdir_stale,
+                    {
+                        "pid": sleeper.pid,
+                        "port": dead_port,
+                        "launcher": "",
+                        "control_secret": "alive-sec",
+                        "scope_override": "demo",
+                    },
+                    scope_override="demo",
+                )
+                res_alive = companion.stop_companion(cdir_stale, scope_override="demo")
+                self.assertFalse(res_alive["stopped"])
+                self.assertTrue(res_alive["was_running"])
+                self.assertEqual(res_alive["error"], "process_alive_connection_refused")
+                self.assertTrue(reg_alive.exists(), "Live process registry deleted on connection_refused!")
+
+                # H2c: /api/shutdown timeout preserves registry and returns structured error
+                from unittest import mock as _mock
+                with _mock.patch.object(companion, "_control_post", return_value=(None, None, "timeout")):
+                    res_to = companion.stop_companion(cdir_stale, scope_override="demo")
+                self.assertFalse(res_to["stopped"])
+                self.assertTrue(res_to["was_running"])
+                self.assertEqual(res_to["error"], "timeout")
+                self.assertTrue(reg_alive.exists(), "Registry deleted on shutdown timeout!")
+            finally:
+                sleeper.terminate()
+                sleeper.wait(timeout=5)
+
+    def test_astra_r7_high4_and_m1_to_m6_comprehensive_regressions(self):
+        """H4+M1+M2+M3+M4+M5+M6: atomic O_EXCL trampoline, surfaced status, same-origin links, clean JSON, non-TTY show, long asset layout."""
+        import io
+        from unittest import mock
+
+        hud_bin = str(PLUGIN_ROOT / "scripts" / "vagaa-hud")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "cache"
+            lbin = base / "local-bin"
+            lbin.mkdir(mode=0o755)
+            cc_cfg = base / "claude-settings.json"
+            cc_cfg.write_text("{}", encoding="utf-8")
+
+            # H4a: _atomic_create_exclusive refuses to overwrite an already-created external file
+            dst = lbin / "vagaa-hud"
+            dst.write_text("#!/bin/sh\necho external-winner\n", encoding="utf-8")
+            dst.chmod(0o755)
+            self.assertFalse(cli._atomic_create_exclusive(dst, cli._HUD_CLI_TRAMPOLINE_SCRIPT, mode=0o700))
+            self.assertIn("external-winner", dst.read_text(encoding="utf-8"))
+
+            # H4b: Simulated race where lstat sees FileNotFoundError then concurrent external file appears before O_CREAT|O_EXCL
+            real_lstat = os.lstat
+            race_dst = base / "local-bin-race" / "vagaa-hud"
+            race_dst.parent.mkdir(mode=0o755)
+            seen_first = {"done": False}
+
+            def _racing_lstat(path, *a, **kw):
+                if Path(path) == race_dst and not seen_first["done"]:
+                    seen_first["done"] = True
+                    race_dst.write_text("#!/bin/sh\necho concurrent-foreign\n", encoding="utf-8")
+                    race_dst.chmod(0o755)
+                    raise FileNotFoundError(str(path))
+                return real_lstat(path, *a, **kw)
+
+            with mock.patch("os.lstat", side_effect=_racing_lstat):
+                res_race = cli.install_local_bin_trampoline(race_dst.parent, cache_dir=cdir)
+            self.assertFalse(res_race["installed"])
+            self.assertEqual(res_race["reason"], "exists_other")
+            self.assertTrue(res_race["conflict"])
+            self.assertIn("concurrent-foreign", race_dst.read_text(encoding="utf-8"))
+
+            # H4c: Updating existing plugin trampoline fails safely if inode was replaced mid-flight
+            upd_dir = base / "local-bin-upd"
+            upd_dir.mkdir(mode=0o755)
+            upd_dst = upd_dir / "vagaa-hud"
+            upd_dst.write_text("#!/bin/sh\n" + cli._HUD_CLI_TRAMPOLINE_MAGIC + "\n# old\n", encoding="utf-8")
+            upd_dst.chmod(0o700)
+            old_st = os.lstat(upd_dst)
+            self.assertFalse(
+                cli._atomic_replace_if_same_inode(
+                    upd_dst,
+                    cli._HUD_CLI_TRAMPOLINE_SCRIPT,
+                    expected_dev=old_st.st_dev,
+                    expected_ino=old_st.st_ino + 99999,
+                    mode=0o700,
+                )
+            )
+            self.assertIn("# old", upd_dst.read_text(encoding="utf-8"))
+            # Legitimate update succeeds
+            res_upd = cli.install_local_bin_trampoline(upd_dir, cache_dir=cdir)
+            self.assertTrue(res_upd["installed"])
+            self.assertEqual(res_upd["reason"], "updated")
+            res_same = cli.install_local_bin_trampoline(upd_dir, cache_dir=cdir)
+            self.assertTrue(res_same["installed"])
+            self.assertEqual(res_same["reason"], "up_to_date")
+
+            # M1: install (dry-run + apply) and doctor surface local_bin_status and fallback path on conflict
+            rep_dry = cli.install_statusline(
+                clients=["claude"],
+                apply=False,
+                settings_override={"claude": cc_cfg},
+                cache_dir=cdir,
+                local_bin_dir=lbin,
+            )
+            lbs_dry = rep_dry[0]["local_bin_status"]
+            self.assertFalse(lbs_dry["installed"])
+            self.assertTrue(lbs_dry["conflict"])
+            self.assertEqual(lbs_dry["reason"], "occupied_foreign_command")
+            self.assertIn(str(cli.cli_trampoline_path(cdir)), lbs_dry["fallback_path"])
+
+            rep_app = cli.install_statusline(
+                clients=["claude"],
+                apply=True,
+                settings_override={"claude": cc_cfg},
+                cache_dir=cdir,
+                install_local_bin=True,
+                local_bin_dir=lbin,
+            )
+            lbs_app = rep_app[0]["local_bin_status"]
+            self.assertFalse(lbs_app["installed"])
+            self.assertTrue(lbs_app["conflict"])
+            self.assertIn("external-winner", dst.read_text(encoding="utf-8"))
+
+            diag_conflict = cli.run_doctor(
+                cache_dir=cdir,
+                settings_override={"claude": cc_cfg, "sema": cc_cfg},
+                local_bin_dir=lbin,
+            )
+            self.assertFalse(diag_conflict["ok"])
+            self.assertTrue(diag_conflict["local_bin_status"]["conflict"])
+            self.assertTrue(any(str(cli.cli_trampoline_path(cdir)) in iss for iss in diag_conflict["issues"]))
+
+            # M2: Gateway links strictly follow active scope's bound gateway_origin (never leak default gateway A!)
+            cdir_gw = base / "cache-gw"
+            cfg_a = base / "cfg-a"
+            creds.save_credentials_to_keychain("https://gw-a.example.com/mcp", "tok-a-secret", config_dir=cfg_a, use_keychain=False)
+            scope_b = model.compute_scope_id("https://gw-b.example.com/mcp", "tok-b-secret")
+            model.set_active_scope_id(scope_b, cache_dir=cdir_gw)
+            snap_b = model.build_snapshot(
+                [model.project_job_row({"job_id": "img-b-1", "service": "image", "status": "completed", "asset_id": "as-b1", "updated_at": time.time()})],
+                scope=scope_b,
+                gateway_origin="https://gw-b.example.com/mcp",
+            )
+            render.write_rendered_artifacts(snap_b, cache_dir=cdir_gw, scope=scope_b)
+            with mock.patch.dict(os.environ, {"VAGAA_MEDIA_CONFIG_DIR": str(cfg_a), "VAGAA_MEDIA_DISABLE_HOST_SETTINGS": "1"}):
+                pl_b = companion.build_state_payload(cdir_gw)
+            self.assertEqual(pl_b["gateway_base_url"], "https://gw-b.example.com")
+            self.assertEqual(pl_b["admin_url"], "https://gw-b.example.com/admin")
+
+            # Scope C without gateway_origin or scope-meta MUST hide links even though cfg_a has gw-a!
+            scope_c = model.compute_scope_id("https://gw-c.example.com/mcp", "tok-c-secret")
+            model.set_active_scope_id(scope_c, cache_dir=cdir_gw)
+            snap_c = model.build_snapshot(
+                [model.project_job_row({"job_id": "img-c-1", "service": "image", "status": "completed", "asset_id": "as-c1", "updated_at": time.time()})],
+                scope=scope_c,
+            )
+            render.write_rendered_artifacts(snap_c, cache_dir=cdir_gw, scope=scope_c)
+            with mock.patch.dict(os.environ, {"VAGAA_MEDIA_CONFIG_DIR": str(cfg_a), "VAGAA_MEDIA_DISABLE_HOST_SETTINGS": "1"}):
+                pl_c = companion.build_state_payload(cdir_gw)
+            self.assertEqual(pl_c["gateway_base_url"], "")
+            self.assertEqual(pl_c["admin_url"], "")
+
+            # Malicious / non-http gateway_origin rejected
+            self.assertEqual(model.sanitize_gateway_base_url("javascript:alert(1)"), "")
+            self.assertEqual(model.sanitize_gateway_base_url("https://u:p@gw.example.com/mcp"), "")
+            self.assertEqual(model.sanitize_gateway_base_url("https://gw.example.com/mcp?tok=1"), "")
+            self.assertEqual(model.sanitize_gateway_base_url("https://gw.example.com/sub/mcp"), "https://gw.example.com/sub")
+
+            # M3 + M4: web --open separates auto-open vs manual link; missing xdg-open keeps web --json valid JSON
+            import socket
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                wport = s.getsockname()[1]
+            cdir_web = base / "cache-web-m34"
+            try:
+                # M4: Linux without xdg-open -> --json stdout MUST be strictly valid single JSON (zero stray text!)
+                buf_out = io.StringIO()
+                buf_err = io.StringIO()
+                clean_env = {k: v for k, v in os.environ.items() if k != "VAGAA_HUD_NO_OPEN"}
+                with (
+                    mock.patch.dict(os.environ, clean_env, clear=True),
+                    mock.patch.object(cli.sys, "platform", "linux"),
+                    mock.patch.object(cli.shutil, "which", return_value=None),
+                    mock.patch("sys.stdout", buf_out),
+                    mock.patch("sys.stderr", buf_err),
+                ):
+                    rc_m4 = cli.main(["--cache-dir", str(cdir_web), "web", "--demo", "--port", str(wport), "--json"])
+                self.assertEqual(rc_m4, 0, buf_err.getvalue())
+                m4_doc = json.loads(buf_out.getvalue())
+                self.assertFalse(m4_doc["opened"])
+                self.assertEqual(m4_doc["open_note"], "no_browser_launcher")
+                self.assertFalse(m4_doc["launcher_consumed"])
+                self.assertTrue(m4_doc["file_url"].startswith("file://"))
+
+                # M3a: Auto-open succeeds -> text output omits consumed file:// link and shows reopen command
+                buf_open_out = io.StringIO()
+                with (
+                    mock.patch.object(cli, "_open_browser_app", return_value=(True, "browser_app")),
+                    mock.patch("sys.stdout", buf_open_out),
+                ):
+                    rc_m3a = cli.main(["--cache-dir", str(cdir_web), "web", "--demo", "--port", str(wport), "--open"])
+                self.assertEqual(rc_m3a, 0)
+                txt_open = buf_open_out.getvalue()
+                self.assertNotIn("file://", txt_open)
+                self.assertIn("vagaa-hud web --demo", txt_open)
+
+                # M3b: --no-open prints fresh one-time file:// link marked as one-time
+                buf_noopen = io.StringIO()
+                with mock.patch("sys.stdout", buf_noopen):
+                    rc_m3b = cli.main(["--cache-dir", str(cdir_web), "web", "--demo", "--port", str(wport), "--no-open"])
+                self.assertEqual(rc_m3b, 0)
+                txt_noopen = buf_noopen.getvalue()
+                self.assertIn("file://", txt_noopen)
+                self.assertIn("一次性有效", txt_noopen)
+            finally:
+                companion.stop_companion(cdir_web, scope_override="demo")
+
+            # M5: Non-TTY `vagaa-hud show` emits zero ANSI escapes; --color forces ANSI; commands use show --no-color
+            env_show = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": tmp, "VAGAA_HUD_CACHE_DIR": str(cdir)}
+            subprocess.run([hud_bin, "--cache-dir", str(cdir), "demo"], capture_output=True, text=True, env=env_show, timeout=10)
+            r_pipe = subprocess.run([hud_bin, "--cache-dir", str(cdir), "show", "--demo"], capture_output=True, text=True, env=env_show, timeout=10)
+            self.assertEqual(r_pipe.returncode, 0)
+            self.assertNotIn("\x1b", r_pipe.stdout, "Non-TTY show leaked ANSI escape codes!")
+            r_force = subprocess.run([hud_bin, "--cache-dir", str(cdir), "show", "--demo", "--color"], capture_output=True, text=True, env=env_show, timeout=10)
+            self.assertEqual(r_force.returncode, 0)
+            self.assertIn("\x1b[", r_force.stdout)
+            r_nocol = subprocess.run([hud_bin, "--cache-dir", str(cdir), "show", "--demo", "--no-color"], capture_output=True, text=True, env=env_show, timeout=10)
+            self.assertEqual(r_nocol.returncode, 0)
+            self.assertNotIn("\x1b", r_nocol.stdout)
+
+            for md_name in ("hud.md", "media-hud.md"):
+                md_txt = (PLUGIN_ROOT / "commands" / md_name).read_text(encoding="utf-8")
+                self.assertIn("show --no-color", md_txt, md_name)
+                self.assertIn("一次性有效", md_txt, md_name)
+
+            # M6: Long 80-char asset ID wrapping & truncation invariants in COMPANION_HTML
+            self.assertIn("flex-wrap: wrap; min-width: 0; max-width: 100%;", companion.COMPANION_HTML)
+            self.assertIn("function shortAssetLabel(id)", companion.COMPANION_HTML)
+            self.assertIn("shortAssetLabel(it.asset_id)", companion.COMPANION_HTML)
+            self.assertIn("shortAssetLabel(receipt.asset_id)", companion.COMPANION_HTML)
+            long_id = "as-" + ("a1b2c3d4" * 9) + "12345"
+            self.assertEqual(len(long_id), 80)
+            self.assertEqual(model.sanitize_id(long_id), long_id)
+
 
 if __name__ == "__main__":
     unittest.main()

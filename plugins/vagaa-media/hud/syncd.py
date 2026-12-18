@@ -627,6 +627,7 @@ def _publish_merged(
     cache_dir: Path,
     source: str,
     scope: str,
+    gateway_origin: str = "",
     replace_scope_list: bool = False,
     preserve_active_ids: set[str] | None = None,
     drop_tracked_ids: set[str] | None = None,
@@ -777,6 +778,14 @@ def _publish_merged(
                 eff_health = str(prev_h)
                 eff_gateway_ok = False
 
+        eff_origin = model.sanitize_gateway_base_url(gateway_origin)
+        if not eff_origin and isinstance(prev, dict) and prev.get("scope") == sc:
+            eff_origin = model.sanitize_gateway_base_url(prev.get("gateway_origin"))
+        if not eff_origin:
+            eff_origin = model.load_scope_gateway_origin(cache_dir, sc)
+        if eff_origin:
+            model.save_scope_gateway_origin(cache_dir, sc, eff_origin)
+
         snap_rows = [
             {k: v for k, v in r.items() if k not in ("last_probed_at", "missing_polls")}
             for r in enforced_rows
@@ -785,6 +794,7 @@ def _publish_merged(
             snap_rows,
             source=source,
             scope=sc,
+            gateway_origin=eff_origin,
             generation=1,
             seq=seq,
             now=pub_now,
@@ -805,6 +815,7 @@ def publish_health_state(
     scope: str,
     health: str,
     source: str = "health",
+    gateway_origin: str = "",
 ) -> dict[str, Any] | None:
     """Publish an explicit non-silent health enum (auth_failed / forbidden / offline / no_credentials)."""
     sc = model.validate_scope_id(scope)
@@ -817,6 +828,7 @@ def publish_health_state(
         cache_dir=cache_dir,
         source=source,
         scope=sc,
+        gateway_origin=gateway_origin,
         replace_scope_list=False,
         gateway_ok=gw_ok,
         health=health,
@@ -829,6 +841,7 @@ def record_upload_receipt(
     *,
     cache_dir: Path | None = None,
     scope: str = "",
+    gateway_origin: str = "",
 ) -> dict[str, Any] | None:
     """Write a sanitized short-lived `asset_upload` receipt ONLY into the explicitly given scope (never hijacks active-scope)."""
     cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
@@ -843,6 +856,7 @@ def record_upload_receipt(
         cache_dir=cdir,
         source="cli:upload",
         scope=sc,
+        gateway_origin=gateway_origin,
         replace_scope_list=False,
         gateway_ok=True,
         health=model.HEALTH_READY,
@@ -873,6 +887,7 @@ def ingest_tool_event(
     *,
     cache_dir: Path | None = None,
     scope: str = "",
+    gateway_origin: str = "",
 ) -> dict[str, Any] | None:
     """Merge a PostToolUse event ONLY into its own scope directory (never switches active-scope, rejects empty scope)."""
     sc = model.validate_scope_id(scope)
@@ -910,6 +925,7 @@ def ingest_tool_event(
         cache_dir=cdir,
         source=f"event:{short[:18]}",
         scope=sc,
+        gateway_origin=gateway_origin,
         replace_scope_list=False,
         receipt=receipt,
         preserve_last_sync_at=receipt_only,
@@ -1074,6 +1090,7 @@ def poll_once(
         cache_dir=cache_dir,
         source="poll",
         scope=scope,
+        gateway_origin=getattr(client, "_url", ""),
         replace_scope_list=True,
         preserve_active_ids=preserve_active_ids,
         drop_tracked_ids=drop_tracked_ids,
@@ -1113,6 +1130,7 @@ def run_syncd(
     if not claimed:
         return 0
     sdir = model.scope_dir(cdir, scope, create=True)
+    gw_origin = model.save_scope_gateway_origin(cdir, scope, url)
 
     lock_fd = model.open_lock_fd(sdir / "syncd.lock")
     try:
@@ -1177,12 +1195,12 @@ def run_syncd(
                 )
             except PermanentAuthError as exc:
                 err_health = model.HEALTH_AUTH_FAILED if exc.is_token_invalid else model.HEALTH_FORBIDDEN
-                publish_health_state(cache_dir=cdir, scope=scope, health=err_health, source="auth")
+                publish_health_state(cache_dir=cdir, scope=scope, health=err_health, source="auth", gateway_origin=gw_origin)
                 return 1
 
             if once:
                 if not ok:
-                    publish_health_state(cache_dir=cdir, scope=scope, health=model.HEALTH_OFFLINE, source="poll")
+                    publish_health_state(cache_dir=cdir, scope=scope, health=model.HEALTH_OFFLINE, source="poll", gateway_origin=gw_origin)
                 return 0 if ok else 1
 
             now_after = time.monotonic()
@@ -1207,7 +1225,7 @@ def run_syncd(
             else:
                 consec_failures += 1
                 if consec_failures >= 2:
-                    publish_health_state(cache_dir=cdir, scope=scope, health=model.HEALTH_OFFLINE, source="poll")
+                    publish_health_state(cache_dir=cdir, scope=scope, health=model.HEALTH_OFFLINE, source="poll", gateway_origin=gw_origin)
                 # M3: Also enforce idle_exit_s and bounded lease in continuous-offline branch!
                 if (now_after - last_active) >= idle_exit_s:
                     break

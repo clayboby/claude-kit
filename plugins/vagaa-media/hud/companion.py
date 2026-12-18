@@ -10,6 +10,9 @@ Serves a real-time Quiet Cinema Telemetry x Swiss Precision floating HUD over SS
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import errno
+import fcntl
 import hmac
 import http.server
 import json
@@ -17,13 +20,15 @@ import os
 from pathlib import Path
 import secrets
 import signal
+import socket
 import socketserver
+import subprocess
 import threading
 import time
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import parse_qs, urlparse
 
-from . import creds, model, render
+from . import model, render
 
 DEFAULT_PORT = 18791
 DEFAULT_DEMO_PORT = 18792
@@ -174,26 +179,30 @@ html, body {
 .list { display: flex; flex-direction: column; gap: 8px; }
 .card {
   padding: 10px 11px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border);
-  display: flex; flex-direction: column; gap: 6px;
+  display: flex; flex-direction: column; gap: 6px; min-width: 0; overflow: hidden;
 }
-.card-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.card-id { font-family: var(--font-mono); font-weight: 600; display: flex; align-items: center; gap: 6px; }
+.card-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.card-id { font-family: var(--font-mono); font-weight: 600; display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; max-width: 100%; overflow-wrap: anywhere; }
 .badge {
   font-size: 10px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border);
   color: var(--muted); font-family: var(--font-mono);
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .badge.priv { color: var(--champagne); border-color: rgba(203, 179, 137, 0.38); }
 .badge.running { color: var(--amber); border-color: rgba(229, 169, 60, 0.38); }
 .badge.done { color: var(--emerald); border-color: rgba(61, 190, 139, 0.38); }
 .badge.failed { color: var(--coral); border-color: rgba(226, 92, 82, 0.38); }
-.card-sub { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); font-family: var(--font-mono); }
+.card-sub { display: flex; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--muted); font-family: var(--font-mono); min-width: 0; }
+.card-sub > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .shots { display: grid; grid-template-columns: repeat(2, 1fr); gap: 5px; margin-top: 2px; }
 .shot {
   padding: 5px 7px; border-radius: 7px; background: var(--surface-2); border: 1px solid var(--border);
-  font-family: var(--font-mono); font-size: 11px; display: flex; justify-content: space-between; gap: 6px;
+  font-family: var(--font-mono); font-size: 11px; display: flex; justify-content: space-between; gap: 6px; min-width: 0;
 }
-.card-foot { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 11px; flex-wrap: wrap; }
-.card-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.card-foot { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 11px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.card-foot > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.copy-btn { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .err-line { color: var(--coral); font-family: var(--font-mono); font-size: 11px; }
 .empty {
   padding: 18px 12px; border-radius: 10px; text-align: center;
@@ -331,6 +340,11 @@ function fmtEta(s) {
 
 function escapeHtml(str) {
   return String(str || "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+}
+
+function shortAssetLabel(id) {
+  const s = String(id || "");
+  return s.length > 24 ? (s.slice(0, 24) + "…") : s;
 }
 
 async function postControl(patch) {
@@ -519,7 +533,7 @@ function renderAll() {
         ? '<a class="btn link-accent" href="' + escapeHtml(safeBase + "/assets/" + encodeURIComponent(receipt.asset_id)) + '" target="_blank" rel="noopener noreferrer">查看作品 ↗</a>'
         : "";
       const receiptCard = receipt && receipt.asset_id
-        ? '<div class="card"><div class="card-top"><div class="card-id">● 已上传 <span class="badge done">' + escapeHtml(receipt.asset_id) + '</span>' + (receipt.private ? ' <span class="badge priv">🔒 本地私密</span>' : '') + '</div><span style="font-family:var(--font-mono);font-size:11px;">' + escapeHtml((receipt.width && receipt.height) ? (receipt.width + "×" + receipt.height) : (receipt.filename || "")) + '</span></div><div class="card-foot"><span>' + escapeHtml(receipt.filename || "本地直传") + '</span><div class="card-actions">' + recLink + '<button class="btn copy-btn" data-copy="' + escapeHtml(receipt.asset_id) + '">复制 ' + escapeHtml(receipt.asset_id) + '</button></div></div></div>'
+        ? '<div class="card"><div class="card-top"><div class="card-id">● 已上传 <span class="badge done" title="' + escapeHtml(receipt.asset_id) + '">' + escapeHtml(shortAssetLabel(receipt.asset_id)) + '</span>' + (receipt.private ? ' <span class="badge priv">🔒 本地私密</span>' : '') + '</div><span style="font-family:var(--font-mono);font-size:11px;">' + escapeHtml((receipt.width && receipt.height) ? (receipt.width + "×" + receipt.height) : (receipt.filename || "")) + '</span></div><div class="card-foot"><span>' + escapeHtml(receipt.filename || "本地直传") + '</span><div class="card-actions">' + recLink + '<button class="btn copy-btn" data-copy="' + escapeHtml(receipt.asset_id) + '" title="' + escapeHtml(receipt.asset_id) + '">复制 ' + escapeHtml(shortAssetLabel(receipt.asset_id)) + '</button></div></div></div>'
         : "";
       if (!items.length && !receiptCard) {
         list.innerHTML = '<div class="empty">○ media 就绪 · 当前无在途或近期媒体任务</div>';
@@ -540,7 +554,7 @@ function renderAll() {
             ? '<a class="btn link-accent" href="' + escapeHtml(safeBase + "/assets/" + encodeURIComponent(it.asset_id)) + '" target="_blank" rel="noopener noreferrer">查看作品 ↗</a>'
             : "";
           const assetBtn = it.asset_id
-            ? '<button class="btn copy-btn" data-copy="' + escapeHtml(it.asset_id) + '">复制 ' + escapeHtml(it.asset_id) + '</button>'
+            ? '<button class="btn copy-btn" data-copy="' + escapeHtml(it.asset_id) + '" title="' + escapeHtml(it.asset_id) + '">复制 ' + escapeHtml(shortAssetLabel(it.asset_id)) + '</button>'
             : "";
           const errHtml = it.error_short ? '<div class="err-line">▲ ' + escapeHtml(it.error_short) + '</div>' : "";
           const barW = pVal !== null ? pVal + "%" : (it.status === "completed" ? "100%" : "28%");
@@ -682,18 +696,54 @@ def _launcher_prefix(scope_override: str | None = None) -> str:
     return "launch-companion-live-"
 
 
-def _safe_gateway_urls(scope_override: str | None = None) -> tuple[str, str]:
-    """Return non-sensitive (gateway_base_url, admin_url) for live mode; empty strings for demo/unconfigured."""
-    if scope_override == "demo":
-        return ("", "")
+def _lifecycle_lock_path(cache_dir: Path, scope_override: str | None = None) -> Path:
+    if scope_override:
+        sc = model.validate_scope_id(scope_override)
+        if not sc:
+            raise ValueError(f"Invalid scope_override: {scope_override!r}")
+        return cache_dir / f"companion-{sc}.lifecycle.lock"
+    return cache_dir / "companion-live.lifecycle.lock"
+
+
+@contextmanager
+def companion_lifecycle_lock(cache_dir: Path | None = None, scope_override: str | None = None) -> Iterator[Path]:
+    """Per-scope exclusive flock serializing discover -> start -> wait_ready -> stop transitions."""
+    cdir = model.ensure_secure_dir(cache_dir or model.default_cache_dir())
+    lock_path = _lifecycle_lock_path(cdir, scope_override)
+    fd = model.open_lock_fd(lock_path)
     try:
-        raw_url = creds.load_configured_url()
-        if not raw_url:
-            return ("", "")
-        base = creds.normalize_gateway_base_url(raw_url)
-        return (base, base.rstrip("/") + "/admin")
-    except Exception:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield lock_path
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def _safe_gateway_urls(
+    cache_dir: Path | None = None,
+    snap: dict[str, Any] | None = None,
+    scope_override: str | None = None,
+) -> tuple[str, str]:
+    """Return strictly scope-bound non-sensitive (gateway_base_url, admin_url); empty when demo or unverified."""
+    if scope_override == "demo" or cache_dir is None:
         return ("", "")
+    active_sc = model.validate_scope_id(scope_override) if scope_override else model.load_active_scope_id(cache_dir)
+    if not active_sc or active_sc == "demo":
+        return ("", "")
+    base = ""
+    if isinstance(snap, dict):
+        snap_sc = model.validate_scope_id(snap.get("scope"))
+        if snap_sc and snap_sc != active_sc:
+            return ("", "")
+        base = model.sanitize_gateway_base_url(snap.get("gateway_origin"))
+    if not base:
+        base = model.load_scope_gateway_origin(cache_dir, active_sc)
+    if not base:
+        return ("", "")
+    return (base, base.rstrip("/") + "/admin")
 
 
 def build_state_payload(cache_dir: Path, *, scope_override: str | None = None) -> dict[str, Any]:
@@ -703,7 +753,7 @@ def build_state_payload(cache_dir: Path, *, scope_override: str | None = None) -
         "terminal": render.render_modui_bundle(snap, surface="terminal", mode=mcfg["mode"], auto_reveal=mcfg["auto_reveal"]),
         "desktop": render.render_modui_bundle(snap, surface="desktop", mode=mcfg["mode"], auto_reveal=mcfg["auto_reveal"]),
     }
-    gw_base, admin_url = _safe_gateway_urls(scope_override)
+    gw_base, admin_url = _safe_gateway_urls(cache_dir, snap, scope_override=scope_override)
     return {
         "mode_cfg": mcfg,
         "snapshot": snap,
@@ -1078,6 +1128,28 @@ def _read_registry_doc(
         return (cdir, None)
 
 
+def _is_pid_alive(pid: int) -> bool:
+    """Check whether a local PID is still alive without sending signals."""
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        return (proc_root / str(pid)).exists()
+    try:
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "pid="],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if res.returncode != 0:
+        return False
+    return str(pid) in res.stdout.split()
+
+
 def _control_post(
     port: int,
     secret: str,
@@ -1085,7 +1157,17 @@ def _control_post(
     *,
     scope_override: str | None = None,
     timeout_s: float = 2.0,
-) -> dict[str, Any] | None:
+) -> tuple[dict[str, Any] | None, int | None, str]:
+    """POST a loopback control endpoint and return structured `(doc, status_code, error_kind)`.
+
+    `error_kind` distinguishes:
+      - `""`: HTTP 200 with valid JSON matching `scope_override`
+      - `"404_legacy"`: HTTP 404 (older companion missing `/api/shutdown` or `/api/ping`)
+      - `"http_error"`: other non-200 HTTP response
+      - `"connection_refused"`: loopback port is not accepting connections
+      - `"timeout"`: request timed out
+      - `"scope_mismatch"` / `"invalid_response"` / `"network_error"`: other failures
+    """
     import urllib.error
     import urllib.request
 
@@ -1106,13 +1188,39 @@ def _control_post(
     )
     try:
         with opener.open(req, timeout=timeout_s) as resp:
-            if resp.status == 200:
-                out = json.loads(resp.read(4096).decode("utf-8"))
-                if isinstance(out, dict) and out.get("scope_override") == scope_override:
-                    return out
-    except (urllib.error.URLError, OSError, ValueError):
-        return None
-    return None
+            code = getattr(resp, "status", 200)
+            if code != 200:
+                return (None, int(code), "404_legacy" if int(code) == 404 else "http_error")
+            out = json.loads(resp.read(4096).decode("utf-8"))
+            if not isinstance(out, dict):
+                return (None, 200, "invalid_response")
+            if out.get("scope_override") != scope_override:
+                return (None, 200, "scope_mismatch")
+            return (out, 200, "")
+    except urllib.error.HTTPError as exc:
+        code = int(exc.code)
+        try:
+            exc.close()
+        except Exception:
+            pass
+        return (None, code, "404_legacy" if code == 404 else "http_error")
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        if isinstance(reason, ConnectionRefusedError) or getattr(reason, "errno", None) == errno.ECONNREFUSED:
+            return (None, None, "connection_refused")
+        if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(reason).lower():
+            return (None, None, "timeout")
+        return (None, None, "network_error")
+    except ConnectionRefusedError:
+        return (None, None, "connection_refused")
+    except (TimeoutError, socket.timeout):
+        return (None, None, "timeout")
+    except OSError as exc:
+        if exc.errno == errno.ECONNREFUSED:
+            return (None, None, "connection_refused")
+        return (None, None, "network_error")
+    except ValueError:
+        return (None, None, "invalid_response")
 
 
 def ping_companion(
@@ -1124,7 +1232,7 @@ def ping_companion(
     _cdir, doc = _read_registry_doc(cache_dir, scope_override=scope_override)
     if not doc:
         return None
-    out = _control_post(int(doc["port"]), str(doc["control_secret"]), "/api/ping", scope_override=scope_override)
+    out, _status, _err = _control_post(int(doc["port"]), str(doc["control_secret"]), "/api/ping", scope_override=scope_override)
     if not out or not out.get("ok"):
         return None
     return {
@@ -1141,33 +1249,87 @@ def stop_companion(
     *,
     scope_override: str | None = None,
     timeout_s: float = 3.5,
+    _locked: bool = False,
 ) -> dict[str, Any]:
-    """Cleanly stop the running companion for `scope_override` via authenticated POST /api/shutdown."""
-    cdir, doc = _read_registry_doc(cache_dir, scope_override=scope_override)
-    if not doc:
-        return {"stopped": False, "was_running": False, "scope_override": scope_override}
-    port = int(doc["port"])
-    secret = str(doc["control_secret"])
-    out = _control_post(port, secret, "/api/shutdown", scope_override=scope_override)
-    if out is None:
-        # Stale registry pointing to dead process: clean it up under lock
-        _cleanup_companion_registry_if_owner(cdir, secret, scope_override=scope_override)
-        return {"stopped": False, "was_running": False, "cleaned_stale": True, "port": port, "scope_override": scope_override}
+    """Cleanly stop the running companion for `scope_override` without deleting live-process registries."""
+    cdir_base = (cache_dir or model.default_cache_dir()).expanduser()
 
-    pid = int(out.get("pid") or doc.get("pid") or 0)
-    reg_path = _registry_path(cdir, scope_override)
-    deadline = time.monotonic() + max(0.5, float(timeout_s))
-    while time.monotonic() < deadline:
+    def _do_stop() -> dict[str, Any]:
+        cdir, doc = _read_registry_doc(cdir_base, scope_override=scope_override)
+        if not doc:
+            return {"stopped": False, "was_running": False, "scope_override": scope_override}
+        port = int(doc["port"])
+        secret = str(doc["control_secret"])
+        reg_pid = int(doc.get("pid") or 0)
+        out, status_code, err_kind = _control_post(port, secret, "/api/shutdown", scope_override=scope_override)
+        if out is None:
+            if err_kind == "connection_refused":
+                pid_alive = reg_pid > 1 and reg_pid != os.getpid() and _is_pid_alive(reg_pid)
+                if not pid_alive:
+                    _cleanup_companion_registry_if_owner(cdir, secret, scope_override=scope_override)
+                    return {
+                        "stopped": False,
+                        "was_running": False,
+                        "cleaned_stale": True,
+                        "pid": reg_pid,
+                        "port": port,
+                        "scope_override": scope_override,
+                    }
+                return {
+                    "stopped": False,
+                    "was_running": True,
+                    "pid": reg_pid,
+                    "port": port,
+                    "scope_override": scope_override,
+                    "error": "process_alive_connection_refused",
+                }
+            # Preserve registry on 404_legacy, timeout, http_error, scope_mismatch, or network_error!
+            err_label = "legacy_unsupported_shutdown" if err_kind == "404_legacy" else (err_kind or "shutdown_failed")
+            return {
+                "stopped": False,
+                "was_running": True,
+                "pid": reg_pid,
+                "port": port,
+                "scope_override": scope_override,
+                "error": err_label,
+                "status_code": status_code,
+            }
+
+        pid = int(out.get("pid") or reg_pid)
+        reg_path = _registry_path(cdir, scope_override)
+        in_same_process = pid == os.getpid()
+        deadline = time.monotonic() + max(0.5, float(timeout_s))
+        while time.monotonic() < deadline:
+            reg_gone = not reg_path.exists()
+            ping_out, _p_code, ping_err = _control_post(port, secret, "/api/ping", scope_override=scope_override, timeout_s=0.25)
+            pid_exited = (not in_same_process) and (pid <= 1 or not _is_pid_alive(pid))
+            if ping_out is None and ping_err == "connection_refused":
+                if (in_same_process and reg_gone) or pid_exited:
+                    if not reg_gone:
+                        _cleanup_companion_registry_if_owner(cdir, secret, scope_override=scope_override)
+                    return {"stopped": True, "was_running": True, "pid": pid, "port": port, "scope_override": scope_override}
+            time.sleep(0.05)
+
+        ping_out, _p_code, ping_err = _control_post(port, secret, "/api/ping", scope_override=scope_override, timeout_s=0.25)
         reg_gone = not reg_path.exists()
-        alive_ping = _control_post(port, secret, "/api/ping", scope_override=scope_override, timeout_s=0.25)
-        if reg_gone and alive_ping is None:
+        pid_exited = (not in_same_process) and (pid <= 1 or not _is_pid_alive(pid))
+        if ping_out is None and ping_err == "connection_refused" and ((in_same_process and reg_gone) or pid_exited):
+            if not reg_gone:
+                _cleanup_companion_registry_if_owner(cdir, secret, scope_override=scope_override)
             return {"stopped": True, "was_running": True, "pid": pid, "port": port, "scope_override": scope_override}
-        time.sleep(0.05)
-    # Final check: if ping is gone, clean stale registry if still matching secret
-    if _control_post(port, secret, "/api/ping", scope_override=scope_override, timeout_s=0.25) is None:
-        _cleanup_companion_registry_if_owner(cdir, secret, scope_override=scope_override)
-        return {"stopped": True, "was_running": True, "pid": pid, "port": port, "scope_override": scope_override}
-    return {"stopped": False, "was_running": True, "pid": pid, "port": port, "scope_override": scope_override}
+        return {
+            "stopped": False,
+            "was_running": True,
+            "pid": pid,
+            "port": port,
+            "scope_override": scope_override,
+            "error": "shutdown_timeout",
+        }
+
+    if _locked:
+        return _do_stop()
+    with companion_lifecycle_lock(cdir_base, scope_override):
+        return _do_stop()
 
 
 def try_relaunch_existing_info(
@@ -1181,7 +1343,7 @@ def try_relaunch_existing_info(
         return None
     port = int(doc["port"])
     secret = str(doc["control_secret"])
-    out = _control_post(port, secret, "/api/relaunch", scope_override=scope_override)
+    out, _status, _err = _control_post(port, secret, "/api/relaunch", scope_override=scope_override)
     if not out:
         return None
     raw_lp = Path(str(out.get("launcher") or ""))

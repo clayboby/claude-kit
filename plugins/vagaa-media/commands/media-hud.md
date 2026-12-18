@@ -9,9 +9,9 @@ disable-model-invocation: true
 使用本地 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud"` 零网络热路径控制暗房监视器与终端底栏：
 
 1. 按 `$ARGUMENTS` 直接映射到 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud"`：
-   - **空参数** 或 `show`（可带 `--demo`）→ 执行 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud" show`。**硬性规定**：必须将 `vagaa-hud show` 的完整输出**原样放进 fenced code block 逐字展示**，严禁改写或总结成散文。
-   - `web` / `open` / `panel` / `desktop`（可带 `--demo`、`--stop`、`--status`、`--port`）→ 若含 `--stop`/`--status` 直接执行 `web <参数>`，否则立刻执行 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud" web --open` 并返回认证启动链接与 1 行确认（不再只口头给教程）。
-   - `drawer` → 执行 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud" drawer` 后立刻追加执行 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud" show` 并用 fenced code block 原样展示。
+   - **空参数** 或 `show`（可带 `--demo`）→ 执行 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud" show --no-color`。**硬性规定**：必须将 `vagaa-hud show` 的完整输出**原样放进 fenced code block 逐字展示**，严禁改写或总结成散文。
+   - `web` / `open` / `panel` / `desktop`（可带 `--demo`、`--stop`、`--status`、`--port`、`--no-open`）→ 若含 `--stop`/`--status`/`--no-open` 直接执行 `web <参数>`，否则立刻执行 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud" web --open`（不再只口头给教程）。自动打开浏览器成功时仅报告运行状态与重开命令 `vagaa-hud web`（不展示已消费的一次性 `file://` 链接）；仅在 `--no-open` 或自动打开失败时展示一次性认证启动页并注明「一次性有效」。
+   - `drawer` → 执行 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud" drawer` 后立刻追加执行 `"${CLAUDE_PLUGIN_ROOT}/scripts/vagaa-hud" show --no-color` 并用 fenced code block 原样展示。
    - `off` / `mini` / `micro` / `ribbon` / `bar` → 映射 `micro`→`mini`、`bar`→`ribbon`，切换底栏档位并用 1 行确认。
    - `auto on|off` / `theme dark|light` / `status` / `doctor` / `demo` / `modui` → 原样透传。
    - `install` / `uninstall` → 默认先 dry-run 展示变更，明确带 `--apply` 才落盘。
