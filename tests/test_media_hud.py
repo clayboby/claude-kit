@@ -4797,8 +4797,9 @@ class HudSyncAndCompanionTests(unittest.TestCase):
         baseline_0b_tramp = cli._TRAMPOLINE_SCRIPT.replace(
             '# Versionless stable trampoline for vagaa-media HUD (immutable O_EXCL; reads ../.vagaa-hud-meta/current-plugin-root).\n'
             'set -eu\n'
-            'SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"\n'
-            'SELF_CACHE="$(CDPATH= cd -- "$SELF_DIR/.." && pwd -P)"\n'
+            'case "$0" in */*) _sd="${0%/*}" ;; *) _sd="." ;; esac\n'
+            'SELF_CACHE="$(CDPATH= cd -- "$_sd/.." && pwd -P)"\n'
+            'case "$SELF_CACHE" in */.vagaa-hud-meta) SELF_CACHE="${SELF_CACHE%/.vagaa-hud-meta}"; [ -n "$SELF_CACHE" ] || SELF_CACHE="/" ;; esac\n'
             'CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-$SELF_CACHE}"\n'
             'ROOT_FILE="$SELF_CACHE/.vagaa-hud-meta/current-plugin-root"',
             '# Versionless stable trampoline for vagaa-media HUD (auto-updated on SessionStart).\n'
@@ -4845,8 +4846,9 @@ class HudSyncAndCompanionTests(unittest.TestCase):
 
             # ------------------------------------------------------------------
             # 1a. [High 1] Baseline 0b05f6f upgrade when old plugin dir STILL exists:
-            #     bin/vagaa-hud-line MUST upgrade to V2 reading .vagaa-hud-meta/current-plugin-root,
-            #     so statusLine executes the NEW plugin (not OLD_0B05F6F_PLUGIN_EXECUTED)!
+            #     managed `.vagaa-hud-meta/bin/vagaa-hud-line` is published via os.link while
+            #     legacy `bin/vagaa-hud-line` is NEVER overwritten (ZERO os.replace);
+            #     new managed trampoline executes the NEW plugin (not OLD_0B05F6F_PLUGIN_EXECUTED)!
             # ------------------------------------------------------------------
             old_plug_intact = _make_fake_old_plugin(base / "old-plugin-intact", version="0.5.5")
             cdir_1a = base / "cache-0b-intact"
@@ -4854,6 +4856,7 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             env_1a = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(fake_home)}
 
             # Sanity: before upgrade, 0b05f6f trampoline executes old plugin
+            legacy_st_1a = os.lstat(cdir_1a / "bin" / "vagaa-hud-line")
             r_pre = subprocess.run([str(cdir_1a / "bin" / "vagaa-hud-line")], input="{}", capture_output=True, text=True, env=env_1a, timeout=10)
             self.assertIn("OLD_0B05F6F_PLUGIN_EXECUTED", r_pre.stdout)
 
@@ -4862,22 +4865,35 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                 capture_output=True, text=True, env=env_1a, timeout=10,
             )
             self.assertEqual(r_upg_1a.returncode, 0, r_upg_1a.stdout + r_upg_1a.stderr)
+            # Legacy bin/vagaa-hud-line MUST remain 100% untouched (ZERO in-place os.replace)
+            legacy_st_1a_after = os.lstat(cdir_1a / "bin" / "vagaa-hud-line")
+            self.assertEqual(
+                (legacy_st_1a.st_dev, legacy_st_1a.st_ino, legacy_st_1a.st_mtime_ns),
+                (legacy_st_1a_after.st_dev, legacy_st_1a_after.st_ino, legacy_st_1a_after.st_mtime_ns),
+            )
             self.assertEqual(
                 hashlib.sha256((cdir_1a / "bin" / "vagaa-hud-line").read_bytes()).hexdigest(),
+                "370399ca4bb6eb97725f30bebcb23f6657ab45ce2fe573a06c763c9c4fa51ad7",
+            )
+            # New managed entry under .vagaa-hud-meta/bin/vagaa-hud-line executes NEW plugin
+            new_tramp_1a = cli.trampoline_path(cdir_1a)
+            self.assertEqual(new_tramp_1a, cdir_1a / ".vagaa-hud-meta" / "bin" / "vagaa-hud-line")
+            self.assertEqual(
+                hashlib.sha256(new_tramp_1a.read_bytes()).hexdigest(),
                 cli._sha256_text(cli._TRAMPOLINE_SCRIPT),
             )
             self.assertEqual(
                 Path(cli.current_root_path(cdir_1a).read_text(encoding="utf-8").strip()).resolve(),
                 PLUGIN_ROOT.resolve(),
             )
-            r_post = subprocess.run([str(cdir_1a / "bin" / "vagaa-hud-line")], input="{}", capture_output=True, text=True, env=env_1a, timeout=10)
+            r_post = subprocess.run([str(new_tramp_1a)], input="{}", capture_output=True, text=True, env=env_1a, timeout=10)
             self.assertEqual(r_post.returncode, 0, r_post.stderr)
             self.assertNotIn("OLD_0B05F6F_PLUGIN_EXECUTED", r_post.stdout)
 
             # ------------------------------------------------------------------
             # 1b. [High 1] Baseline 0b05f6f upgrade when old plugin dir WAS DELETED:
             #     Neither `web --stop` nor `install --apply` may be blocked by the stale
-            #     legacy `bin/current-plugin-root`; trampoline upgrades cleanly to V2!
+            #     legacy `bin/current-plugin-root`; managed entry publishes cleanly via os.link!
             # ------------------------------------------------------------------
             old_plug_del = _make_fake_old_plugin(base / "old-plugin-deleted", version="0.5.5")
             cdir_1b = base / "cache-0b-deleted"
@@ -4891,20 +4907,27 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             )
             self.assertEqual(r_stop_1b.returncode, 0, r_stop_1b.stdout + r_stop_1b.stderr)
 
+            legacy_st_1b = os.lstat(cdir_1b / "bin" / "vagaa-hud-line")
             r_upg_1b = subprocess.run(
                 [hud_bin, "--cache-dir", str(cdir_1b), "install", "--apply"],
                 capture_output=True, text=True, env=env_1a, timeout=10,
             )
             self.assertEqual(r_upg_1b.returncode, 0, r_upg_1b.stdout + r_upg_1b.stderr)
+            legacy_st_1b_after = os.lstat(cdir_1b / "bin" / "vagaa-hud-line")
             self.assertEqual(
-                hashlib.sha256((cdir_1b / "bin" / "vagaa-hud-line").read_bytes()).hexdigest(),
+                (legacy_st_1b.st_dev, legacy_st_1b.st_ino, legacy_st_1b.st_mtime_ns),
+                (legacy_st_1b_after.st_dev, legacy_st_1b_after.st_ino, legacy_st_1b_after.st_mtime_ns),
+            )
+            new_tramp_1b = cli.trampoline_path(cdir_1b)
+            self.assertEqual(
+                hashlib.sha256(new_tramp_1b.read_bytes()).hexdigest(),
                 cli._sha256_text(cli._TRAMPOLINE_SCRIPT),
             )
             self.assertEqual(
                 Path(cli.current_root_path(cdir_1b).read_text(encoding="utf-8").strip()).resolve(),
                 PLUGIN_ROOT.resolve(),
             )
-            r_post_1b = subprocess.run([str(cdir_1b / "bin" / "vagaa-hud-line")], input="{}", capture_output=True, text=True, env=env_1a, timeout=10)
+            r_post_1b = subprocess.run([str(new_tramp_1b)], input="{}", capture_output=True, text=True, env=env_1a, timeout=10)
             self.assertEqual(r_post_1b.returncode, 0, r_post_1b.stderr)
 
             # 1c. User-modified 0b05f6f trampoline MUST still be strictly refused (ZERO overwrites)!
@@ -5127,6 +5150,407 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                 self.assertEqual(r_dstop_ok.returncode, 0, r_dstop_ok.stdout + r_dstop_ok.stderr)
             finally:
                 companion.stop_companion(cdir_m1_stop, scope_override="demo")
+
+    def test_astra_r6_all_3_regressions(self):
+        """R6 regressions:
+        1. [High 1] ZERO in-place os.replace on any trampoline (new managed `.vagaa-hud-meta/bin/`,
+           concurrent user edit never overwritten, legacy `~/.local/bin/vagaa-hud` V1 whitelisted & working,
+           new `~/.local/bin/vagaa-hud` prefers `.vagaa-hud-meta/bin/vagaa-hud` with fallback to `bin/vagaa-hud`).
+        2. [Medium 1] Strict publish ordering (write+verify `.vagaa-hud-meta/current-plugin-root` ->
+           publish `.vagaa-hud-meta/bin/vagaa-hud{,-line}` -> switch `settings.json`), safe across crash at every boundary.
+        3. [Medium 2] `web/desktop --status|--stop` unblocked even if `cache_dir/bin` becomes a symlink to `~/.local/bin`,
+           while `install --apply` and root `$HOME`/`~/.local/bin` protection remain hard-blocked.
+        """
+        import hashlib
+        import shlex
+        import shutil
+        import socket
+        from unittest import mock
+
+        hud_bin = str(PLUGIN_ROOT / "scripts" / "vagaa-hud")
+
+        def _free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return int(s.getsockname()[1])
+
+        baseline_0b_tramp = cli._TRAMPOLINE_SCRIPT.replace(
+            '# Versionless stable trampoline for vagaa-media HUD (immutable O_EXCL; reads ../.vagaa-hud-meta/current-plugin-root).\n'
+            'set -eu\n'
+            'case "$0" in */*) _sd="${0%/*}" ;; *) _sd="." ;; esac\n'
+            'SELF_CACHE="$(CDPATH= cd -- "$_sd/.." && pwd -P)"\n'
+            'case "$SELF_CACHE" in */.vagaa-hud-meta) SELF_CACHE="${SELF_CACHE%/.vagaa-hud-meta}"; [ -n "$SELF_CACHE" ] || SELF_CACHE="/" ;; esac\n'
+            'CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-$SELF_CACHE}"\n'
+            'ROOT_FILE="$SELF_CACHE/.vagaa-hud-meta/current-plugin-root"',
+            '# Versionless stable trampoline for vagaa-media HUD (auto-updated on SessionStart).\n'
+            'set -eu\n'
+            'SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"\n'
+            'CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-$(CDPATH= cd -- "$SELF_DIR/.." && pwd -P)}"\n'
+            'ROOT_FILE="$SELF_DIR/current-plugin-root"',
+        )
+        self.assertEqual(
+            hashlib.sha256(baseline_0b_tramp.encode("utf-8")).hexdigest(),
+            "370399ca4bb6eb97725f30bebcb23f6657ab45ce2fe573a06c763c9c4fa51ad7",
+        )
+
+        old_local_bin_v1 = (
+            '#!/bin/sh\n'
+            '# VAGAA_HUD_LOCAL_BIN_TRAMPOLINE_V1\n'
+            '# Immutable permanent PATH trampoline for vagaa-media HUD (created once via O_EXCL, never overwritten).\n'
+            'set -eu\n'
+            'CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/vagaa-media}"\n'
+            'TARGET="$CACHE_DIR/bin/vagaa-hud"\n'
+            'if [ -f "$TARGET" ] && [ ! -L "$TARGET" ] && [ -x "$TARGET" ] && [ -O "$TARGET" ]; then\n'
+            '  exec "$TARGET" "$@"\n'
+            'fi\n'
+            "printf '[vagaa-hud] 未找到有效的 vagaa-media 缓存入口（%s），请先在插件目录运行 scripts/vagaa-hud install --apply\\n' \"$TARGET\" >&2\n"
+            'exit 127\n'
+        )
+        self.assertEqual(
+            hashlib.sha256(old_local_bin_v1.encode("utf-8")).hexdigest(),
+            "0695ad44b3bb78e119834f204cf74605475e923aac2bf665fac903e589779f33",
+        )
+
+        def _make_fake_old_plugin(root: Path, version: str = "0.5.5") -> Path:
+            (root / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+            (root / ".claude-plugin" / "plugin.json").write_text(
+                json.dumps({"name": "vagaa-media", "version": version}) + "\n", encoding="utf-8"
+            )
+            (root / "scripts").mkdir(parents=True, exist_ok=True)
+            hl = root / "scripts" / "vagaa-hud-line"
+            hl.write_text("#!/bin/sh\necho OLD_0B05F6F_PLUGIN_EXECUTED\n", encoding="utf-8")
+            hl.chmod(0o700)
+            return root
+
+        def _seed_0b_install(cdir: Path, old_root: Path, settings_file: Path, *, wrap_cmd: str = "") -> None:
+            bdir = cdir / "bin"
+            bdir.mkdir(parents=True, mode=0o700)
+            os.chmod(cdir, 0o700)
+            os.chmod(bdir, 0o700)
+            t = bdir / "vagaa-hud-line"
+            t.write_text(baseline_0b_tramp, encoding="utf-8")
+            t.chmod(0o700)
+            (bdir / "current-plugin-root").write_text(f"{old_root}\n", encoding="utf-8")
+            (bdir / "current-plugin-root").chmod(0o600)
+            (bdir / "publish.lock").write_text("", encoding="utf-8")
+            (bdir / "publish.lock").chmod(0o600)
+            settings_file.parent.mkdir(parents=True, exist_ok=True)
+            cmd = f"VAGAA_HUD_WRAP_CMD={shlex.quote(wrap_cmd)} {shlex.quote(str(t))}" if wrap_cmd else shlex.quote(str(t))
+            settings_file.write_text(
+                json.dumps({"statusLine": {"type": "command", "command": cmd, "refreshInterval": 2}}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            old_plug = _make_fake_old_plugin(base / "old-plugin-055", version="0.5.5")
+
+            # ------------------------------------------------------------------
+            # 1. [High 1] ZERO os.replace on any trampoline + concurrent edit safe + local_bin compat
+            # ------------------------------------------------------------------
+            cdir_h1 = base / "cache-r6-h1"
+            lbin_h1 = base / "lbin-r6-h1"
+            lbin_h1.mkdir(parents=True, mode=0o755)
+            # Pre-install R5 ~/.local/bin/vagaa-hud (MUST be whitelisted, ZERO conflict, ZERO os.replace!)
+            old_lbin_file = lbin_h1 / "vagaa-hud"
+            old_lbin_file.write_text(old_local_bin_v1, encoding="utf-8")
+            old_lbin_file.chmod(0o700)
+            old_lbin_st = os.lstat(old_lbin_file)
+
+            cc_cfg_h1 = base / "cc-h1" / "settings.json"
+            _seed_0b_install(cdir_h1, old_plug, cc_cfg_h1, wrap_cmd="echo user-wrapped-bar")
+            legacy_line = cdir_h1 / "bin" / "vagaa-hud-line"
+            legacy_line_st = os.lstat(legacy_line)
+
+            replaced_dsts: list[Path] = []
+            real_replace = os.replace
+
+            def _spy_replace(src, dst, *a, **kw):
+                replaced_dsts.append(Path(dst).resolve())
+                return real_replace(src, dst, *a, **kw)
+
+            with mock.patch("os.replace", side_effect=_spy_replace):
+                rep_h1 = cli.install_statusline(
+                    clients=["claude"],
+                    apply=True,
+                    settings_override={"claude": cc_cfg_h1},
+                    cache_dir=cdir_h1,
+                    install_local_bin=True,
+                    local_bin_dir=lbin_h1,
+                )
+
+            # ZERO os.replace on ANY trampoline (legacy or managed or ~/.local/bin)!
+            for forbidden in (
+                legacy_line.resolve(),
+                (cdir_h1 / "bin" / "vagaa-hud").resolve(),
+                cli.trampoline_path(cdir_h1).resolve(),
+                cli.cli_trampoline_path(cdir_h1).resolve(),
+                old_lbin_file.resolve(),
+            ):
+                self.assertNotIn(forbidden, replaced_dsts, f"os.replace MUST NEVER run on trampoline {forbidden}")
+
+            # Legacy bin/vagaa-hud-line is 100% untouched; old ~/.local/bin/vagaa-hud accepted without conflict
+            self.assertEqual(
+                (legacy_line_st.st_dev, legacy_line_st.st_ino, legacy_line_st.st_mtime_ns),
+                (os.lstat(legacy_line).st_dev, os.lstat(legacy_line).st_ino, os.lstat(legacy_line).st_mtime_ns),
+            )
+            self.assertEqual(
+                (old_lbin_st.st_dev, old_lbin_st.st_ino, old_lbin_st.st_mtime_ns),
+                (os.lstat(old_lbin_file).st_dev, os.lstat(old_lbin_file).st_ino, os.lstat(old_lbin_file).st_mtime_ns),
+            )
+            self.assertTrue(rep_h1[0]["local_bin_status"]["installed"])
+            self.assertEqual(rep_h1[0]["local_bin_status"]["reason"], "already_installed")
+
+            # settings.json atomically switched to `.vagaa-hud-meta/bin/vagaa-hud-line` preserving VAGAA_HUD_WRAP_CMD!
+            new_cc_doc = json.loads(cc_cfg_h1.read_text(encoding="utf-8"))
+            new_cmd = new_cc_doc["statusLine"]["command"]
+            self.assertIn(str(cdir_h1 / ".vagaa-hud-meta" / "bin" / "vagaa-hud-line"), new_cmd)
+            self.assertIn("VAGAA_HUD_WRAP_CMD='echo user-wrapped-bar'", new_cmd)
+            self.assertNotIn(str(legacy_line), new_cmd)
+
+            # Old ~/.local/bin/vagaa-hud works via compat `bin/vagaa-hud`!
+            env_h1 = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": tmp, "VAGAA_HUD_CACHE_DIR": str(cdir_h1)}
+            r_old_lbin = subprocess.run([str(old_lbin_file), "status"], capture_output=True, text=True, env=env_h1, timeout=10)
+            self.assertEqual(r_old_lbin.returncode, 0, r_old_lbin.stderr)
+            self.assertIn('"mode_cfg"', r_old_lbin.stdout)
+
+            # New ~/.local/bin/vagaa-hud prefers `.vagaa-hud-meta/bin/vagaa-hud` & falls back to `bin/vagaa-hud`
+            lbin_new = base / "lbin-r6-new"
+            res_lbin_new = cli.install_local_bin_trampoline(lbin_new, cache_dir=cdir_h1)
+            self.assertTrue(res_lbin_new["installed"])
+            new_lbin_file = lbin_new / "vagaa-hud"
+            r_new_lbin = subprocess.run([str(new_lbin_file), "status"], capture_output=True, text=True, env=env_h1, timeout=10)
+            self.assertEqual(r_new_lbin.returncode, 0, r_new_lbin.stderr)
+            self.assertIn('"mode_cfg"', r_new_lbin.stdout)
+            # Fallback check: cache with ONLY `bin/vagaa-hud` (no `.vagaa-hud-meta/bin/vagaa-hud`)
+            cdir_fb = base / "cache-r6-lbin-fallback"
+            cli.ensure_trampoline(cdir_fb, install_local_bin=False)
+            os.unlink(cdir_fb / ".vagaa-hud-meta" / "bin" / "vagaa-hud")
+            env_fb = {**env_h1, "VAGAA_HUD_CACHE_DIR": str(cdir_fb)}
+            r_fb_lbin = subprocess.run([str(new_lbin_file), "status"], capture_output=True, text=True, env=env_fb, timeout=10)
+            self.assertEqual(r_fb_lbin.returncode, 0, r_fb_lbin.stderr)
+            self.assertIn('"mode_cfg"', r_fb_lbin.stdout)
+
+            # Concurrent user edit AFTER pre-validation MUST NEVER be overwritten!
+            cdir_race = base / "cache-r6-concurrent-edit"
+            _seed_0b_install(cdir_race, old_plug, base / "cc-race" / "settings.json")
+            race_legacy = cdir_race / "bin" / "vagaa-hud-line"
+            user_concurrent_body = "#!/bin/sh\necho USER_CONCURRENT_SAVE_PRESERVED\n"
+            real_ensure_imm = cli._ensure_immutable_cache_trampoline
+
+            def _inject_concurrent_save(path: Path, text: str, allowed_digests: frozenset[str], *, mode: int = 0o700) -> bool:
+                if path == race_legacy:
+                    # User editor atomically saves a custom script RIGHT BEFORE we touch legacy_tramp!
+                    model.atomic_write_text(race_legacy, user_concurrent_body, mode=0o700)
+                return real_ensure_imm(path, text, allowed_digests, mode=mode)
+
+            with mock.patch.object(cli, "_ensure_immutable_cache_trampoline", side_effect=_inject_concurrent_save):
+                with self.assertRaises(ValueError):
+                    cli.ensure_trampoline_detailed(cdir_race, install_local_bin=False)
+            self.assertEqual(
+                race_legacy.read_text(encoding="utf-8"),
+                user_concurrent_body,
+                "Concurrently saved user script MUST NEVER be overwritten!",
+            )
+
+            # ------------------------------------------------------------------
+            # 2. [Medium 1] Migration publish order & crash-safety at EVERY step boundary
+            # ------------------------------------------------------------------
+            # 2a. Verify exact order: current-plugin-root write -> readback verify -> meta trampolines -> settings.json
+            cdir_ord = base / "cache-r6-order"
+            cc_ord = base / "cc-order" / "settings.json"
+            _seed_0b_install(cdir_ord, old_plug, cc_ord)
+            events: list[str] = []
+            real_aw = model.atomic_write_text
+            real_read_line = cli._read_single_abs_path_line
+
+            def _trace_aw(path: Path, text: str, mode: int = 0o600):
+                if path == cli.current_root_path(cdir_ord):
+                    events.append("root_write")
+                elif path == cc_ord:
+                    events.append("settings_write")
+                return real_aw(path, text, mode=mode)
+
+            def _trace_read_line(path: Path):
+                res = real_read_line(path)
+                if path == cli.current_root_path(cdir_ord) and "root_write" in events:
+                    events.append("root_verify")
+                return res
+
+            def _trace_imm(path: Path, text: str, allowed_digests: frozenset[str], *, mode: int = 0o700) -> bool:
+                if path == cli.trampoline_path(cdir_ord):
+                    events.append("meta_line_publish")
+                elif path == cli.cli_trampoline_path(cdir_ord):
+                    events.append("meta_cli_publish")
+                return real_ensure_imm(path, text, allowed_digests, mode=mode)
+
+            with (
+                mock.patch.object(model, "atomic_write_text", side_effect=_trace_aw),
+                mock.patch.object(cli, "_read_single_abs_path_line", side_effect=_trace_read_line),
+                mock.patch.object(cli, "_ensure_immutable_cache_trampoline", side_effect=_trace_imm),
+            ):
+                cli.install_statusline(
+                    clients=["claude"], apply=True, settings_override={"claude": cc_ord}, cache_dir=cdir_ord, install_local_bin=False
+                )
+            self.assertEqual(
+                events,
+                ["root_write", "root_verify", "meta_line_publish", "meta_cli_publish", "settings_write"],
+            )
+
+            # 2b. Crash in Step 1 (current-plugin-root write fails) -> original statusLine 100% intact & working
+            cdir_c1 = base / "cache-r6-crash-step1"
+            cc_c1 = base / "cc-c1" / "settings.json"
+            _seed_0b_install(cdir_c1, old_plug, cc_c1)
+            orig_cc_c1 = cc_c1.read_text(encoding="utf-8")
+
+            def _fail_root_write(path: Path, text: str, mode: int = 0o600):
+                if path == cli.current_root_path(cdir_c1):
+                    raise OSError("ENOSPC on current-plugin-root")
+                return real_aw(path, text, mode=mode)
+
+            with mock.patch.object(model, "atomic_write_text", side_effect=_fail_root_write):
+                with self.assertRaises(OSError):
+                    cli.install_statusline(
+                        clients=["claude"], apply=True, settings_override={"claude": cc_c1}, cache_dir=cdir_c1, install_local_bin=False
+                    )
+            self.assertFalse(cli.trampoline_path(cdir_c1).exists())
+            self.assertEqual(cc_c1.read_text(encoding="utf-8"), orig_cc_c1)
+            r_c1_orig = subprocess.run(
+                shlex.split(json.loads(cc_c1.read_text(encoding="utf-8"))["statusLine"]["command"]),
+                input="{}", capture_output=True, text=True, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": tmp}, timeout=10,
+            )
+            self.assertIn("OLD_0B05F6F_PLUGIN_EXECUTED", r_c1_orig.stdout)
+
+            # 2c. Crash in Step 2 (after meta line trampoline published, before meta cli trampoline) ->
+            #     BOTH original statusLine AND newly published meta line trampoline work!
+            cdir_c2 = base / "cache-r6-crash-step2"
+            cc_c2 = base / "cc-c2" / "settings.json"
+            _seed_0b_install(cdir_c2, old_plug, cc_c2)
+            orig_cc_c2 = cc_c2.read_text(encoding="utf-8")
+
+            def _fail_second_tramp(path: Path, text: str, allowed_digests: frozenset[str], *, mode: int = 0o700) -> bool:
+                if path == cli.cli_trampoline_path(cdir_c2):
+                    raise OSError("ENOSPC on second trampoline")
+                return real_ensure_imm(path, text, allowed_digests, mode=mode)
+
+            with mock.patch.object(cli, "_ensure_immutable_cache_trampoline", side_effect=_fail_second_tramp):
+                with self.assertRaises(OSError):
+                    cli.install_statusline(
+                        clients=["claude"], apply=True, settings_override={"claude": cc_c2}, cache_dir=cdir_c2, install_local_bin=False
+                    )
+            self.assertEqual(cc_c2.read_text(encoding="utf-8"), orig_cc_c2)
+            # Original statusLine still works!
+            r_c2_orig = subprocess.run(
+                shlex.split(json.loads(cc_c2.read_text(encoding="utf-8"))["statusLine"]["command"]),
+                input="{}", capture_output=True, text=True, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": tmp}, timeout=10,
+            )
+            self.assertIn("OLD_0B05F6F_PLUGIN_EXECUTED", r_c2_orig.stdout)
+            # Newly created `.vagaa-hud-meta/bin/vagaa-hud-line` ALSO already works because root pointer was written first!
+            r_c2_new = subprocess.run(
+                [str(cli.trampoline_path(cdir_c2))],
+                input="{}", capture_output=True, text=True, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": tmp}, timeout=10,
+            )
+            self.assertEqual(r_c2_new.returncode, 0, r_c2_new.stderr)
+            self.assertNotIn("OLD_0B05F6F_PLUGIN_EXECUTED", r_c2_new.stdout)
+
+            # 2d. Crash in Step 3 (`settings.json` write fails) -> original statusLine still 100% intact & working
+            cdir_c3 = base / "cache-r6-crash-step3"
+            cc_c3 = base / "cc-c3" / "settings.json"
+            _seed_0b_install(cdir_c3, old_plug, cc_c3)
+            orig_cc_c3 = cc_c3.read_text(encoding="utf-8")
+
+            def _fail_settings_write(path: Path, text: str, mode: int = 0o600):
+                if path == cc_c3:
+                    raise OSError("EACCES on settings.json")
+                return real_aw(path, text, mode=mode)
+
+            with mock.patch.object(model, "atomic_write_text", side_effect=_fail_settings_write):
+                with self.assertRaises(OSError):
+                    cli.install_statusline(
+                        clients=["claude"], apply=True, settings_override={"claude": cc_c3}, cache_dir=cdir_c3, install_local_bin=False
+                    )
+            self.assertEqual(cc_c3.read_text(encoding="utf-8"), orig_cc_c3)
+            r_c3_orig = subprocess.run(
+                shlex.split(json.loads(cc_c3.read_text(encoding="utf-8"))["statusLine"]["command"]),
+                input="{}", capture_output=True, text=True, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": tmp}, timeout=10,
+            )
+            self.assertIn("OLD_0B05F6F_PLUGIN_EXECUTED", r_c3_orig.stdout)
+
+            # ------------------------------------------------------------------
+            # 3. [Medium 2] Running companion `--status`/`--stop` works even after
+            #    `cache_dir/bin` is replaced with a symlink to `~/.local/bin`!
+            # ------------------------------------------------------------------
+            fake_home_m2 = base / "home-r6-m2"
+            lbin_m2 = fake_home_m2 / ".local" / "bin"
+            lbin_m2.mkdir(parents=True, mode=0o755)
+            os.chmod(lbin_m2, 0o755)
+            (lbin_m2 / "keep-tool").write_text("#!/bin/sh\necho keep\n", encoding="utf-8")
+            (lbin_m2 / "keep-tool").chmod(0o755)
+            cdir_m2 = base / "cache-r6-m2-symlink-bin"
+            p_m2 = _free_port()
+            env_m2 = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(fake_home_m2),
+                "VAGAA_HUD_NO_OPEN": "1",
+            }
+            try:
+                r_start_m2 = subprocess.run(
+                    [hud_bin, "--cache-dir", str(cdir_m2), "web", "--demo", "--port", str(p_m2), "--no-open", "--json"],
+                    capture_output=True, text=True, env=env_m2, timeout=10,
+                )
+                self.assertEqual(r_start_m2.returncode, 0, r_start_m2.stdout + r_start_m2.stderr)
+
+                # Replace `cdir_m2/bin` with a symlink pointing directly to `~/.local/bin`!
+                if (cdir_m2 / "bin").exists() or (cdir_m2 / "bin").is_symlink():
+                    shutil.rmtree(cdir_m2 / "bin")
+                (cdir_m2 / "bin").symlink_to(lbin_m2)
+
+                # `install --apply` MUST still be hard-blocked (exit 2) without touching `~/.local/bin`!
+                r_inst_m2 = subprocess.run(
+                    [hud_bin, "--cache-dir", str(cdir_m2), "install", "--apply"],
+                    capture_output=True, text=True, env=env_m2, timeout=10,
+                )
+                self.assertEqual(r_inst_m2.returncode, 2, r_inst_m2.stdout + r_inst_m2.stderr)
+                self.assertEqual(json.loads(r_inst_m2.stdout)["error"], "cache_dir_path_overlap")
+                self.assertEqual(stat.S_IMODE(os.lstat(lbin_m2).st_mode), 0o755)
+
+                # `web --status` and `desktop --status` MUST succeed and report running=True!
+                for subcmd in ("web", "desktop"):
+                    r_st_m2 = subprocess.run(
+                        [hud_bin, "--cache-dir", str(cdir_m2), subcmd, "--demo", "--status", "--json"],
+                        capture_output=True, text=True, env=env_m2, timeout=10,
+                    )
+                    self.assertEqual(r_st_m2.returncode, 0, f"{subcmd} --status: {r_st_m2.stdout} {r_st_m2.stderr}")
+                    st_doc = json.loads(r_st_m2.stdout)
+                    self.assertTrue(st_doc["running"])
+                    self.assertEqual(int(st_doc["port"]), p_m2)
+
+                # `web --stop` MUST succeed and cleanly stop the live server!
+                r_stop_m2 = subprocess.run(
+                    [hud_bin, "--cache-dir", str(cdir_m2), "web", "--demo", "--stop", "--json"],
+                    capture_output=True, text=True, env=env_m2, timeout=10,
+                )
+                self.assertEqual(r_stop_m2.returncode, 0, r_stop_m2.stdout + r_stop_m2.stderr)
+                self.assertTrue(json.loads(r_stop_m2.stdout).get("stopped"))
+
+                # `desktop --stop` also unblocked!
+                r_dstop_m2 = subprocess.run(
+                    [hud_bin, "--cache-dir", str(cdir_m2), "desktop", "--demo", "--stop", "--json"],
+                    capture_output=True, text=True, env=env_m2, timeout=10,
+                )
+                self.assertEqual(r_dstop_m2.returncode, 0, r_dstop_m2.stdout + r_dstop_m2.stderr)
+
+                # Root protection (`$HOME` and `~/.local/bin` as cache_dir itself) MUST STILL reject --stop/--status!
+                for bad_root in (fake_home_m2, lbin_m2):
+                    for flag in ("--status", "--stop"):
+                        r_bad = subprocess.run(
+                            [hud_bin, "--cache-dir", str(bad_root), "web", "--demo", flag, "--json"],
+                            capture_output=True, text=True, env=env_m2, timeout=10,
+                        )
+                        self.assertEqual(r_bad.returncode, 2, f"{bad_root} {flag}: {r_bad.stdout}")
+                        self.assertEqual(json.loads(r_bad.stdout)["error"], "cache_dir_path_overlap")
+            finally:
+                companion.stop_companion(cdir_m2, scope_override="demo")
 
 
 if __name__ == "__main__":

@@ -25,7 +25,7 @@ _HISTORICAL_HUD_LINE_RE = re.compile(
     r"^.*/vagaa-media/(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)/scripts/vagaa-hud-line\Z"
 )
 _TRAMPOLINE_HUD_LINE_RE = re.compile(
-    r"^.*/vagaa-media/bin/vagaa-hud-line\Z"
+    r"^.*/vagaa-media/(?:\.vagaa-hud-meta/)?bin/vagaa-hud-line\Z"
 )
 _SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 
@@ -40,11 +40,12 @@ _LOCAL_BIN_TRAMPOLINE_SCRIPT = r"""#!/bin/sh
 # Immutable permanent PATH trampoline for vagaa-media HUD (created once via O_EXCL, never overwritten).
 set -eu
 CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/vagaa-media}"
-TARGET="$CACHE_DIR/bin/vagaa-hud"
-if [ -f "$TARGET" ] && [ ! -L "$TARGET" ] && [ -x "$TARGET" ] && [ -O "$TARGET" ]; then
-  exec "$TARGET" "$@"
-fi
-printf '[vagaa-hud] 未找到有效的 vagaa-media 缓存入口（%s），请先在插件目录运行 scripts/vagaa-hud install --apply\n' "$TARGET" >&2
+for TARGET in "$CACHE_DIR/.vagaa-hud-meta/bin/vagaa-hud" "$CACHE_DIR/bin/vagaa-hud"; do
+  if [ -f "$TARGET" ] && [ ! -L "$TARGET" ] && [ -x "$TARGET" ] && [ -O "$TARGET" ]; then
+    exec "$TARGET" "$@"
+  fi
+done
+printf '[vagaa-hud] 未找到有效的 vagaa-media 缓存入口（%s），请先在插件目录运行 scripts/vagaa-hud install --apply\n' "$CACHE_DIR/.vagaa-hud-meta/bin/vagaa-hud" >&2
 exit 127
 """
 
@@ -52,8 +53,9 @@ _HUD_CLI_TRAMPOLINE_SCRIPT = r"""#!/bin/sh
 # VAGAA_HUD_CLI_TRAMPOLINE_V2
 # Immutable stable CLI trampoline for vagaa-media HUD (created once via O_EXCL; reads ../.vagaa-hud-meta/current-plugin-root).
 set -eu
-SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
-SELF_CACHE="$(CDPATH= cd -- "$SELF_DIR/.." && pwd -P)"
+case "$0" in */*) _sd="${0%/*}" ;; *) _sd="." ;; esac
+SELF_CACHE="$(CDPATH= cd -- "$_sd/.." && pwd -P)"
+case "$SELF_CACHE" in */.vagaa-hud-meta) SELF_CACHE="${SELF_CACHE%/.vagaa-hud-meta}"; [ -n "$SELF_CACHE" ] || SELF_CACHE="/" ;; esac
 ROOT_FILE="$SELF_CACHE/.vagaa-hud-meta/current-plugin-root"
 TARGET=""
 if [ -f "$ROOT_FILE" ] && [ ! -L "$ROOT_FILE" ] && [ -O "$ROOT_FILE" ]; then
@@ -78,8 +80,9 @@ _TRAMPOLINE_SCRIPT = r"""#!/bin/sh
 # VAGAA_HUD_TRAMPOLINE_V2
 # Versionless stable trampoline for vagaa-media HUD (immutable O_EXCL; reads ../.vagaa-hud-meta/current-plugin-root).
 set -eu
-SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
-SELF_CACHE="$(CDPATH= cd -- "$SELF_DIR/.." && pwd -P)"
+case "$0" in */*) _sd="${0%/*}" ;; *) _sd="." ;; esac
+SELF_CACHE="$(CDPATH= cd -- "$_sd/.." && pwd -P)"
+case "$SELF_CACHE" in */.vagaa-hud-meta) SELF_CACHE="${SELF_CACHE%/.vagaa-hud-meta}"; [ -n "$SELF_CACHE" ] || SELF_CACHE="/" ;; esac
 CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-$SELF_CACHE}"
 ROOT_FILE="$SELF_CACHE/.vagaa-hud-meta/current-plugin-root"
 TARGET=""
@@ -326,6 +329,8 @@ _KNOWN_LOCAL_BIN_SHA256 = frozenset(
     {
         _sha256_text(_LOCAL_BIN_TRAMPOLINE_SCRIPT),
         _sha256_text(_HUD_CLI_TRAMPOLINE_SCRIPT),
+        "0695ad44b3bb78e119834f204cf74605475e923aac2bf665fac903e589779f33",
+        "615117a0c76ac221e7906db724afa3589565d6982e02d1c71f08a04915dc5266",
         "6aac802f9b4c73f3900d4ff51a0f3c855d827af7c0d0d33e644c9a18136757d6",
         "74430ad78020b7177bad3eea44a6d04db1d89ede87df814ba3b607d636f9ba43",
     }
@@ -333,6 +338,7 @@ _KNOWN_LOCAL_BIN_SHA256 = frozenset(
 _KNOWN_CACHE_CLI_TRAMPOLINE_SHA256 = frozenset(
     {
         _sha256_text(_HUD_CLI_TRAMPOLINE_SCRIPT),
+        "615117a0c76ac221e7906db724afa3589565d6982e02d1c71f08a04915dc5266",
         "74430ad78020b7177bad3eea44a6d04db1d89ede87df814ba3b607d636f9ba43",
         "6aac802f9b4c73f3900d4ff51a0f3c855d827af7c0d0d33e644c9a18136757d6",
     }
@@ -340,6 +346,7 @@ _KNOWN_CACHE_CLI_TRAMPOLINE_SHA256 = frozenset(
 _KNOWN_LINE_TRAMPOLINE_SHA256 = frozenset(
     {
         _sha256_text(_TRAMPOLINE_SCRIPT),
+        "3c5748a2afb01a574ceb90190e1b5f0ea649a5d52c975f26f3b8c616329d3352",
         "370399ca4bb6eb97725f30bebcb23f6657ab45ce2fe573a06c763c9c4fa51ad7",
         "c34849c5ac8b8d8070a86b2294c9317007b61e3e048c640418eed21ab0d21ec3",
         "9c97f821032ab0e9e42a4e39a18f0bd424dcd83fa3e8395ea836ce23069456f0",
@@ -348,6 +355,8 @@ _KNOWN_LINE_TRAMPOLINE_SHA256 = frozenset(
         "1a8e47bffdbb6c0cecfb9b349e3efaa14811cca024e153649185893550282ef2",
     }
 )
+_META_CLI_TRAMPOLINE_SHA256 = frozenset({_sha256_text(_HUD_CLI_TRAMPOLINE_SCRIPT)})
+_META_LINE_TRAMPOLINE_SHA256 = frozenset({_sha256_text(_TRAMPOLINE_SCRIPT)})
 _META_DIR_NAME = ".vagaa-hud-meta"
 
 
@@ -372,24 +381,26 @@ def _hud_line_script() -> Path:
     return _plugin_root() / "scripts" / "vagaa-hud-line"
 
 
-def trampoline_path(cache_dir: Path | None = None) -> Path:
+def meta_dir_path(cache_dir: Path | None = None) -> Path:
     cdir = cache_dir or model.default_cache_dir()
-    return cdir / "bin" / "vagaa-hud-line"
+    return cdir / _META_DIR_NAME
+
+
+def meta_bin_dir_path(cache_dir: Path | None = None) -> Path:
+    return meta_dir_path(cache_dir) / "bin"
+
+
+def trampoline_path(cache_dir: Path | None = None) -> Path:
+    return meta_bin_dir_path(cache_dir) / "vagaa-hud-line"
 
 
 def cli_trampoline_path(cache_dir: Path | None = None) -> Path:
-    cdir = cache_dir or model.default_cache_dir()
-    return cdir / "bin" / "vagaa-hud"
+    return meta_bin_dir_path(cache_dir) / "vagaa-hud"
 
 
 def local_bin_hud_path(local_bin_dir: Path | None = None) -> Path:
     base = local_bin_dir if local_bin_dir is not None else (Path.home() / ".local" / "bin")
     return base.expanduser() / "vagaa-hud"
-
-
-def meta_dir_path(cache_dir: Path | None = None) -> Path:
-    cdir = cache_dir or model.default_cache_dir()
-    return cdir / _META_DIR_NAME
 
 
 def current_root_path(cache_dir: Path | None = None) -> Path:
@@ -405,19 +416,14 @@ _LOCAL_BIN_CONFLICT_REASONS = frozenset(
 )
 
 
-def _validate_cache_dir_no_path_overlap(
+def _validate_cache_dir_root_safe(
     cache_dir: Path,
     *,
     local_bin_dir: Path | None = None,
 ) -> None:
-    """Hard-block any cache directory whose root or `bin/` overlaps `~/.local/bin` or `local_bin_dir` (or `$HOME`).
-
-    Must execute BEFORE any `ensure_secure_dir`, `mkdir`, `chmod`, or file write so shared user PATH
-    directories and foreign commands can NEVER have their permissions altered or files overwritten.
-    """
+    """Hard-block any cache directory whose root itself is `$HOME` or `~/.local/bin` (or `local_bin_dir`)."""
     raw_cdir = Path(cache_dir).expanduser()
     cdir_resolved = raw_cdir.resolve()
-    cache_bin_resolved = (cdir_resolved / "bin").resolve()
     home_resolved = Path.home().resolve()
 
     if cdir_resolved == home_resolved:
@@ -427,11 +433,37 @@ def _validate_cache_dir_no_path_overlap(
     if local_bin_dir is not None:
         protected_bins.add(Path(local_bin_dir).expanduser().resolve())
 
-    if cache_bin_resolved in protected_bins or cdir_resolved in protected_bins:
+    if cdir_resolved in protected_bins:
         raise ValueError(
-            f"缓存目录 {cache_dir} 与用户 PATH 目录重叠（{cache_bin_resolved}），"
+            f"缓存目录 {cache_dir} 与用户 PATH 目录重叠（{cdir_resolved}），"
             "已拒绝写入以保护已有命令与目录权限"
         )
+
+
+def _validate_cache_dir_no_path_overlap(
+    cache_dir: Path,
+    *,
+    local_bin_dir: Path | None = None,
+) -> None:
+    """Hard-block any cache directory whose root, `bin/`, or `.vagaa-hud-meta/bin/` overlaps `~/.local/bin` (or `$HOME`).
+
+    Must execute BEFORE any `ensure_secure_dir`, `mkdir`, `chmod`, or file write so shared user PATH
+    directories and foreign commands can NEVER have their permissions altered or files overwritten.
+    """
+    _validate_cache_dir_root_safe(cache_dir, local_bin_dir=local_bin_dir)
+    raw_cdir = Path(cache_dir).expanduser()
+    cdir_resolved = raw_cdir.resolve()
+    protected_bins = {(Path.home() / ".local" / "bin").resolve()}
+    if local_bin_dir is not None:
+        protected_bins.add(Path(local_bin_dir).expanduser().resolve())
+
+    for sub in ("bin", f"{_META_DIR_NAME}/bin"):
+        sub_resolved = (cdir_resolved / sub).resolve()
+        if sub_resolved in protected_bins:
+            raise ValueError(
+                f"缓存目录 {cache_dir} 与用户 PATH 目录重叠（{sub_resolved}），"
+                "已拒绝写入以保护已有命令与目录权限"
+            )
 
 
 def _check_existing_trampoline_sha256(
@@ -601,6 +633,42 @@ def _validate_cache_dir_no_foreign_commands(cache_dir: Path) -> None:
                     continue
                 if entry.name == "current-plugin-root" and _read_single_abs_path_line(meta_dir / entry.name) is not None:
                     continue
+                if entry.name == "bin":
+                    meta_bin = meta_dir / "bin"
+                    try:
+                        mbst = os.lstat(meta_bin)
+                    except OSError as exc:
+                        raise ValueError(f"无法检查缓存元数据 bin 目录 {meta_bin}（{exc}），已拒绝接管") from exc
+                    if stat.S_ISLNK(mbst.st_mode) or not stat.S_ISDIR(mbst.st_mode) or mbst.st_uid != os.getuid():
+                        raise ValueError(
+                            f"缓存目录 {cache_dir} 的 {_META_DIR_NAME}/bin 目录不安全（{meta_bin}），已拒绝接管"
+                        )
+                    with os.scandir(meta_bin) as mbit:
+                        for mb_entry in mbit:
+                            if mb_entry.name.startswith("."):
+                                continue
+                            allowed = {
+                                "vagaa-hud": _META_CLI_TRAMPOLINE_SHA256,
+                                "vagaa-hud-line": _META_LINE_TRAMPOLINE_SHA256,
+                            }.get(mb_entry.name)
+                            if allowed is None:
+                                raise ValueError(
+                                    f"缓存目录 {cache_dir} 的 {_META_DIR_NAME}/bin 目录包含非受管文件（{mb_entry.name}），"
+                                    "已拒绝接管以保护已有文件"
+                                )
+                            cand = meta_bin / mb_entry.name
+                            cst2 = os.lstat(cand)
+                            if (
+                                stat.S_ISLNK(cst2.st_mode)
+                                or not stat.S_ISREG(cst2.st_mode)
+                                or cst2.st_uid != os.getuid()
+                                or not _check_existing_trampoline_sha256(cand, allowed, require_exec=True)
+                            ):
+                                raise ValueError(
+                                    f"缓存目录 {cache_dir} 的 {_META_DIR_NAME}/bin/{mb_entry.name} 已存在非 vagaa-media 官方模板命令或已被用户修改（{cand}），"
+                                    "已拒绝接管以保护已有文件"
+                                )
+                    continue
                 raise ValueError(
                     f"缓存目录 {cache_dir} 的 {_META_DIR_NAME} 目录包含非受管文件（{entry.name}），"
                     "已拒绝接管以保护已有文件"
@@ -616,23 +684,17 @@ def _ensure_immutable_cache_trampoline(
     *,
     mode: int = 0o700,
 ) -> bool:
-    """Create cache trampoline atomically via temp+fsync+os.link; upgrade ONLY unmodified legacy official templates.
+    """Create cache trampoline atomically via temp+fsync+os.link; NEVER overwrite or `os.replace` any existing file.
 
     - Absent target: atomic `_atomic_create_exclusive` (ZERO overwrites, ZERO truncated files on crash).
-    - Existing target matching current template SHA-256: ZERO writes / ZERO `os.replace`.
-    - Existing target matching an unmodified historical official template SHA-256 (e.g. 0b05f6f reading
-      `bin/current-plugin-root`): atomically upgrade to current template reading `.vagaa-hud-meta/current-plugin-root`.
+    - Existing target matching an unmodified official template SHA-256 in `allowed_digests`: ZERO writes / ZERO `os.replace`.
     - Any user-modified or foreign file (digest not in `allowed_digests`): raises ValueError without modifying it.
     """
     if _atomic_create_exclusive(path, text, mode=mode):
         return True
-    cur_digest = _sha256_text(text)
-    if _check_existing_trampoline_sha256(path, frozenset({cur_digest}), require_exec=True):
+    if _check_existing_trampoline_sha256(path, allowed_digests, require_exec=True):
         return False
-    if not _check_existing_trampoline_sha256(path, allowed_digests, require_exec=True):
-        raise ValueError(f"拒绝覆盖非 vagaa-media 官方模板命令或已修改脚本：{path}")
-    model.atomic_write_text(path, text, mode=mode)
-    return True
+    raise ValueError(f"拒绝覆盖非 vagaa-media 官方模板命令或已修改脚本：{path}")
 
 
 def _format_cli_cmd(
@@ -879,18 +941,20 @@ def ensure_trampoline_detailed(
     root = (plugin_root or _plugin_root()).resolve()
     validate_hud_line_target(root)
 
-    bin_dir = model.ensure_secure_dir(cdir / "bin")
     meta_dir = model.ensure_secure_dir(cdir / _META_DIR_NAME)
+    legacy_bin_dir = cdir / "bin"
     with model.publish_lock(meta_dir):
         root_file = meta_dir / "current-plugin-root"
-        tramp = bin_dir / "vagaa-hud-line"
-        cli_tramp = bin_dir / "vagaa-hud"
+        tramp = meta_dir / "bin" / "vagaa-hud-line"
+        cli_tramp = meta_dir / "bin" / "vagaa-hud"
+        legacy_tramp = legacy_bin_dir / "vagaa-hud-line"
+        legacy_cli_tramp = legacy_bin_dir / "vagaa-hud"
         should_update = True
         if not allow_downgrade:
             cur_raw = model.read_regular_file(root_file, max_bytes=4096)
             cur_str = (cur_raw or "").strip()
-            if not cur_str and _check_existing_trampoline_sha256(tramp, _KNOWN_LINE_TRAMPOLINE_SHA256, require_exec=True):
-                cur_str = _read_single_abs_path_line(bin_dir / "current-plugin-root") or ""
+            if not cur_str and _check_existing_trampoline_sha256(legacy_tramp, _KNOWN_LINE_TRAMPOLINE_SHA256, require_exec=True):
+                cur_str = _read_single_abs_path_line(legacy_bin_dir / "current-plugin-root") or ""
             if cur_str:
                 cur_root = Path(cur_str)
                 try:
@@ -915,11 +979,23 @@ def ensure_trampoline_detailed(
         )
         local_bin_status: dict[str, Any]
         if should_update:
-            _ensure_immutable_cache_trampoline(tramp, _TRAMPOLINE_SCRIPT, _KNOWN_LINE_TRAMPOLINE_SHA256, mode=0o700)
-            _ensure_immutable_cache_trampoline(
-                cli_tramp, _HUD_CLI_TRAMPOLINE_SCRIPT, _KNOWN_CACHE_CLI_TRAMPOLINE_SHA256, mode=0o700
-            )
+            # Step 1: Atomically publish & read-back verify `.vagaa-hud-meta/current-plugin-root` BEFORE any trampoline!
             model.atomic_write_text(root_file, f"{root}\n", mode=0o600)
+            verified_root = _read_single_abs_path_line(root_file)
+            if verified_root != str(root):
+                raise OSError(f"读回验证 {root_file} 失败（期望 {root}，实际 {verified_root!r}）")
+            # Step 2: Publish immutable managed trampolines via exclusive `os.link` (ZERO `os.replace` on any trampoline).
+            model.ensure_secure_dir(meta_dir / "bin")
+            _ensure_immutable_cache_trampoline(tramp, _TRAMPOLINE_SCRIPT, _META_LINE_TRAMPOLINE_SHA256, mode=0o700)
+            _ensure_immutable_cache_trampoline(cli_tramp, _HUD_CLI_TRAMPOLINE_SCRIPT, _META_CLI_TRAMPOLINE_SHA256, mode=0o700)
+            # Compat create-if-absent in `bin/` (pure `os.link`, ZERO `os.replace` — existing legacy files stay untouched!).
+            model.ensure_secure_dir(legacy_bin_dir)
+            _ensure_immutable_cache_trampoline(
+                legacy_cli_tramp, _HUD_CLI_TRAMPOLINE_SCRIPT, _KNOWN_CACHE_CLI_TRAMPOLINE_SHA256, mode=0o700
+            )
+            _ensure_immutable_cache_trampoline(
+                legacy_tramp, _TRAMPOLINE_SCRIPT, _KNOWN_LINE_TRAMPOLINE_SHA256, mode=0o700
+            )
             if want_local_bin:
                 local_bin_status = install_local_bin_trampoline(local_bin_dir, cache_dir=cdir)
             else:
@@ -2028,8 +2104,14 @@ def main(argv: list[str] | None = None) -> int:
     # so unrelated trampoline issues NEVER block `web/desktop --stop|--status`, `show`, or `doctor`!
     if args.cmd in ("off", "mini", "ribbon", "drawer", "auto", "theme", "demo", "wake", "desktop", "web", "install", "sync"):
         want_json = (args.cmd == "install") or bool(getattr(args, "json", False))
+        is_companion_ctrl = args.cmd in ("desktop", "web") and (
+            bool(getattr(args, "stop", False)) or bool(getattr(args, "status", False))
+        )
         try:
-            _validate_cache_dir_no_path_overlap(cdir)
+            if is_companion_ctrl:
+                _validate_cache_dir_root_safe(cdir)
+            else:
+                _validate_cache_dir_no_path_overlap(cdir)
         except ValueError as exc:
             if want_json:
                 print(json.dumps({"ok": False, "error": "cache_dir_path_overlap", "message": str(exc)}, ensure_ascii=False, indent=2))

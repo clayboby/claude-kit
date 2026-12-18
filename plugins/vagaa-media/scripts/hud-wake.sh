@@ -111,7 +111,7 @@ CACHE_DIR="${VAGAA_HUD_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache
 
 # M8: Decouple trampoline self-heal from HUD_MODE=off so upgrading plugin versions
 # always refreshes current-plugin-root (with semver downgrade guard) even while HUD is muted.
-if [ "$EXPLICIT_EVENT" = "wake" ] && [ -f "$CACHE_DIR/bin/vagaa-hud-line" ] && [ ! -L "$CACHE_DIR/bin/vagaa-hud-line" ]; then
+if [ "$EXPLICIT_EVENT" = "wake" ] && { { [ -f "$CACHE_DIR/.vagaa-hud-meta/bin/vagaa-hud-line" ] && [ ! -L "$CACHE_DIR/.vagaa-hud-meta/bin/vagaa-hud-line" ]; } || { [ -f "$CACHE_DIR/bin/vagaa-hud-line" ] && [ ! -L "$CACHE_DIR/bin/vagaa-hud-line" ]; }; }; then
   python3 -I -B -c '
 import sys
 from pathlib import Path
