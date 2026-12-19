@@ -372,6 +372,12 @@ else
 fi
 unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok _has_claude _has_sema _has_agy _sema_host_hint _active_count
 
+# Trim leading/trailing ASCII spaces/tabs AFTER raw dual-prefix equality passes (matches creds.validate_*)
+while [ "${URL#[ 	]}" != "$URL" ]; do URL="${URL#[ 	]}"; done
+while [ "${URL%[ 	]}" != "$URL" ]; do URL="${URL%[ 	]}"; done
+while [ "${token#[ 	]}" != "$token" ]; do token="${token#[ 	]}"; done
+while [ "${token%[ 	]}" != "$token" ]; do token="${token%[ 	]}"; done
+
 if [ -z "$URL" ]; then
   add_msg "${LABEL}: not configured, so its tools are absent this session — tell the user once: /plugin → Installed → vagaa-media → Configure options, then /reload-plugins."
   finish

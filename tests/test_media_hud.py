@@ -5371,10 +5371,10 @@ class HudSyncAndCompanionTests(unittest.TestCase):
                     events.append("root_write")
                 return real_aw(path, text, mode=mode)
 
-            def _trace_aw_settings(path: Path, text: str | bytes, *, mode: int = 0o600):
+            def _trace_aw_settings(path: Path, text: str | bytes, *, mode: int = 0o600, **kwargs):
                 if cli._canonical_settings_target(path) == cli._canonical_settings_target(cc_ord):
                     events.append("settings_write")
-                return real_aw_settings(path, text, mode=mode)
+                return real_aw_settings(path, text, mode=mode, **kwargs)
 
             def _trace_read_line(path: Path):
                 res = real_read_line(path)
@@ -5465,10 +5465,10 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             _seed_0b_install(cdir_c3, old_plug, cc_c3)
             orig_cc_c3 = cc_c3.read_text(encoding="utf-8")
 
-            def _fail_settings_write(path: Path, text: str | bytes, *, mode: int = 0o600):
+            def _fail_settings_write(path: Path, text: str | bytes, *, mode: int = 0o600, **kwargs):
                 if cli._canonical_settings_target(path) == cli._canonical_settings_target(cc_c3):
                     raise OSError("EACCES on settings.json")
-                return real_aw_settings(path, text, mode=mode)
+                return real_aw_settings(path, text, mode=mode, **kwargs)
 
             with mock.patch.object(cli, "_atomic_write_user_settings", side_effect=_fail_settings_write):
                 with self.assertRaises(OSError):

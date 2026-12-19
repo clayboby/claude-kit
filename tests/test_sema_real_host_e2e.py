@@ -707,10 +707,10 @@ class TestSemaRealHostAndInstallHardening(unittest.TestCase):
                 real_aw_u = cli._atomic_write_user_settings
                 calls_rb = {"n": 0}
 
-                def _fail_second_and_rollback(path: Path, text: str | bytes, *, mode: int = 0o600) -> None:
+                def _fail_second_and_rollback(path: Path, text: str | bytes, *, mode: int = 0o600, **kwargs) -> None:
                     calls_rb["n"] += 1
                     if calls_rb["n"] == 1:
-                        return real_aw_u(path, text, mode=mode)
+                        return real_aw_u(path, text, mode=mode, **kwargs)
                     raise OSError("ENOSPC simulated disk full")
 
                 from unittest import mock as _mock
@@ -750,11 +750,11 @@ class TestSemaRealHostAndInstallHardening(unittest.TestCase):
                 cdir_mi = base / "cache-mi"
                 calls_mi = {"n": 0}
 
-                def _fail_second_install(path: Path, text: str | bytes, *, mode: int = 0o600) -> None:
+                def _fail_second_install(path: Path, text: str | bytes, *, mode: int = 0o600, **kwargs) -> None:
                     calls_mi["n"] += 1
                     if calls_mi["n"] == 2:
                         raise OSError("ENOSPC on 2nd install")
-                    return real_aw_u(path, text, mode=mode)
+                    return real_aw_u(path, text, mode=mode, **kwargs)
 
                 with _mock.patch.object(cli, "_atomic_write_user_settings", side_effect=_fail_second_install):
                     with self.assertRaises(OSError):
@@ -766,6 +766,29 @@ class TestSemaRealHostAndInstallHardening(unittest.TestCase):
                         )
                 self.assertEqual(mi_c1.read_text(encoding="utf-8"), '{"id": "mi1"}\n')
                 self.assertFalse(cli._install_meta_path(cdir_mi, "claude", mi_c1).exists())
+                # Also verify failure during 2nd client's committed journal write rolls back BOTH clients cleanly!
+                real_aw_meta = model.atomic_write_text
+                committed_hits = {"n": 0}
+
+                def _fail_second_committed(p: Path, text: str, mode: int = 0o600):
+                    if p.name.startswith("install-meta-sema-") and '"committed"' in text:
+                        committed_hits["n"] += 1
+                        raise OSError("ENOSPC on 2nd committed journal")
+                    return real_aw_meta(p, text, mode=mode)
+
+                with _mock.patch.object(model, "atomic_write_text", side_effect=_fail_second_committed):
+                    with self.assertRaises(OSError):
+                        cli.install_statusline(
+                            clients=["claude", "sema"],
+                            apply=True,
+                            settings_override={"claude": mi_c1, "sema": mi_c2},
+                            cache_dir=cdir_mi,
+                        )
+                self.assertEqual(committed_hits["n"], 1)
+                self.assertEqual(mi_c1.read_text(encoding="utf-8"), '{"id": "mi1"}\n')
+                self.assertEqual(mi_c2.read_text(encoding="utf-8"), '{"id": "mi2"}\n')
+                self.assertFalse(cli._install_meta_path(cdir_mi, "claude", mi_c1).exists())
+                self.assertFalse(cli._install_meta_path(cdir_mi, "sema", mi_c2).exists())
 
                 # 13. hud-wake.sh normalizes identical trailing-whitespace dual-prefix token across BOTH PostToolUse AND foreground wake!
                 cdir_ws = base / "cache-ws-wake"
@@ -834,9 +857,9 @@ class TestSemaRealHostAndInstallHardening(unittest.TestCase):
                 self.assertEqual(r_nl.returncode, 0)
                 self.assertFalse((cdir_nl / "scopes").exists())
 
-                # Mixed-case scheme + `@` in reverse-proxy path works consistently in BOTH wake AND preflight!
+                # Mixed-case scheme + leading/trailing spaces + `@` in reverse-proxy path works in BOTH wake AND preflight!
                 cdir_mc = base / "cache-mc-wake"
-                mc_url = "HTTP://127.0.0.1:1/team@proxy/mcp"
+                mc_url = "  HTTP://127.0.0.1:1/team@proxy/mcp  "
                 mc_tok = "tok-mc-999"
                 env_mc = _clean_env(
                     {

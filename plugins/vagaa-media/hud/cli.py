@@ -1119,8 +1119,61 @@ def _user_settings_lock_dir() -> Path:
     return model.ensure_secure_dir(cache_parent / "vagaa-hud-locks")
 
 
-def _atomic_write_user_settings(path: Path, text: str | bytes, *, mode: int) -> None:
-    """Atomically write user settings.json preserving existing parent dir permissions and file mode."""
+_UNSET = object()
+
+
+def _read_current_bytes_nofollow(sp: Path, *, max_bytes: int = _MAX_SETTINGS_BYTES) -> bytes | None:
+    """Read raw bytes of regular file `sp` via O_NOFOLLOW without following symlinks.
+
+    Returns `None` ONLY on `FileNotFoundError`. Raises `SettingsWriteError` on symlink,
+    non-regular file, foreign owner, size overflow, or I/O failure so errors are never
+    mistaken for a missing file.
+    """
+    try:
+        fd = os.open(sp, os.O_RDONLY | _O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise SettingsWriteError("read_failed", sp, f"无法读取文件 {sp}（{exc}）") from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != os.getuid():
+            raise SettingsWriteError("unsafe_settings", sp, f"文件 {sp} 不是当前用户拥有的常规文件，已中止事务。")
+        if fst.st_size > max_bytes:
+            raise SettingsWriteError("file_too_large", sp, f"文件 {sp} 超过上限（{fst.st_size} > {max_bytes} bytes），已中止事务。")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(max_bytes + 1)
+    except SettingsWriteError:
+        raise
+    except OSError as exc:
+        raise SettingsWriteError("read_failed", sp, f"读取文件 {sp} 失败（{exc}）") from exc
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(data) > max_bytes:
+        raise SettingsWriteError("file_too_large", sp, f"文件 {sp} 超过上限（{max_bytes} bytes），已中止事务。")
+    return data
+
+
+def _atomic_write_user_settings(
+    path: Path,
+    text: str | bytes,
+    *,
+    mode: int,
+    expected_bytes: Any = _UNSET,
+) -> None:
+    """Atomically write user settings.json preserving existing parent dir permissions and file mode.
+
+    When `expected_bytes` is provided:
+      - `None` (creating a brand-new file): publishes exclusively via `os.link` + `unlink` so a
+        concurrently created file can NEVER be overwritten;
+      - `bytes` (updating an existing file): re-verifies current bytes immediately AFTER temp-file
+        `fsync` + `chmod` and immediately BEFORE `os.replace`, minimizing the compare-before-replace window.
+    """
     raw = text if isinstance(text, (bytes, bytearray)) else text.encode("utf-8")
     if len(raw) > _MAX_SETTINGS_BYTES:
         raise SettingsWriteError(
@@ -1145,7 +1198,28 @@ def _atomic_write_user_settings(path: Path, text: str | bytes, *, mode: int) -> 
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp_path, mode & 0o777)
-        os.replace(tmp_path, path)
+        if expected_bytes is None:
+            try:
+                os.link(tmp_path, path)
+            except FileExistsError as exc:
+                raise SettingsWriteError(
+                    "concurrent_modification",
+                    path,
+                    f"配置文件 {path} 在写入前被外部进程新建，已中止提交以防覆盖。",
+                ) from exc
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        else:
+            if expected_bytes is not _UNSET:
+                if _read_current_bytes_nofollow(path) != expected_bytes:
+                    raise SettingsWriteError(
+                        "concurrent_modification",
+                        path,
+                        f"配置文件 {path} 在写盘提交前被外部进程修改，已中止提交以防覆盖用户更改。",
+                    )
+            os.replace(tmp_path, path)
     except Exception:
         if fd >= 0:
             try:
@@ -1157,31 +1231,6 @@ def _atomic_write_user_settings(path: Path, text: str | bytes, *, mode: int) -> 
         except OSError:
             pass
         raise
-
-
-def _read_current_bytes_nofollow(sp: Path) -> bytes | None:
-    """Read raw bytes of regular file `sp` via O_NOFOLLOW without following symlinks (None if absent)."""
-    try:
-        fd = os.open(sp, os.O_RDONLY | _O_NOFOLLOW)
-    except FileNotFoundError:
-        return None
-    except OSError:
-        return None
-    try:
-        fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != os.getuid() or fst.st_size > _MAX_SETTINGS_BYTES:
-            return None
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            return fh.read(_MAX_SETTINGS_BYTES + 1)
-    except OSError:
-        return None
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
 
 
 def _validate_and_read_settings_raw(sp: Path) -> tuple[bool, dict[str, Any], int, bytes]:
@@ -1708,7 +1757,7 @@ def install_statusline(
                     meta_doc=meta_lk,
                 )
                 meta_p_lk = _install_meta_path(cdir, cl, sp)
-                prev_meta_bytes_lk = _read_current_bytes_nofollow(meta_p_lk)
+                prev_meta_bytes_lk = _read_current_bytes_nofollow(meta_p_lk, max_bytes=_MAX_INSTALL_META_BYTES)
                 entry_lk: dict[str, Any] = {
                     "client": cl,
                     "path": str(sp),
@@ -1727,9 +1776,10 @@ def install_statusline(
                     )
                 )
 
-            # Phase 2: Commit all targets with compare-before-write & reverse rollback on any failure
+            # Phase 2: Commit all targets with staged transaction tracking & full reverse rollback (incl. failing client!)
             tx_id = secrets.token_hex(6)
-            written_inst: list[tuple[str, Path, bool, bytes, int, bytes, Path, bytes | None]] = []
+            # Each entry tracks: [cl, sp, exists_before, orig_bytes, orig_mode, new_bytes, meta_p, prev_meta_bytes, meta_touched, settings_written]
+            tx_records: list[dict[str, Any]] = []
             failed_inst_sp: Path | None = None
             try:
                 for (
@@ -1738,8 +1788,9 @@ def install_statusline(
                     meta_p_lk, _matched_meta_lk, prev_meta_bytes_lk, entry_lk,
                 ) in install_plans:
                     failed_inst_sp = sp
+                    expected_before: bytes | None = orig_bytes_lk if exists_lk else None
                     cur_now = _read_current_bytes_nofollow(sp)
-                    if (exists_lk and cur_now != orig_bytes_lk) or ((not exists_lk) and cur_now is not None):
+                    if cur_now != expected_before:
                         raise SettingsWriteError(
                             "concurrent_modification",
                             sp,
@@ -1756,38 +1807,65 @@ def install_statusline(
                         bak = sp.with_name(f"{sp.name}.vagaa-hud.bak")
                         shutil.copy2(sp, bak)
                         entry_lk["backup"] = str(bak)
-                    model.atomic_write_text(meta_p_lk, pending_lk, mode=0o600)
                     new_bytes_lk = new_text_lk.encode("utf-8")
-                    _atomic_write_user_settings(sp, new_text_lk, mode=orig_mode_lk)
+                    rec: dict[str, Any] = {
+                        "cl": cl,
+                        "sp": sp,
+                        "ex": exists_lk,
+                        "orig_bytes": orig_bytes_lk,
+                        "orig_mode": orig_mode_lk,
+                        "new_bytes": new_bytes_lk,
+                        "meta_p": meta_p_lk,
+                        "prev_meta_bytes": prev_meta_bytes_lk,
+                        "meta_touched": False,
+                        "settings_written": False,
+                    }
+                    tx_records.append(rec)
+                    model.atomic_write_text(meta_p_lk, pending_lk, mode=0o600)
+                    rec["meta_touched"] = True
+                    _atomic_write_user_settings(sp, new_text_lk, mode=orig_mode_lk, expected_bytes=expected_before)
+                    rec["settings_written"] = True
                     model.atomic_write_text(meta_p_lk, committed_lk, mode=0o600)
-                    written_inst.append((cl, sp, exists_lk, orig_bytes_lk, orig_mode_lk, new_bytes_lk, meta_p_lk, prev_meta_bytes_lk))
             except Exception as inst_exc:
                 rb_errors: list[str] = []
-                for cl_rb, sp_rb, ex_rb, orig_rb, mode_rb, wr_rb, mp_rb, prev_mp_rb in reversed(written_inst):
-                    try:
-                        if _read_current_bytes_nofollow(sp_rb) != wr_rb:
-                            raise SettingsWriteError("concurrent_modification", sp_rb, "写入后已被外部进程修改")
-                        if ex_rb:
-                            _atomic_write_user_settings(sp_rb, orig_rb, mode=mode_rb)
-                        else:
-                            os.unlink(sp_rb)
-                        if prev_mp_rb is not None:
-                            model.atomic_write_text(mp_rb, prev_mp_rb.decode("utf-8"), mode=0o600)
-                        else:
-                            try:
-                                os.unlink(mp_rb)
-                            except OSError:
-                                pass
-                    except Exception as rb_exc:
-                        rec_note = ""
-                        if ex_rb:
-                            try:
-                                rp = cdir / f"install-recovery-{cl_rb}-{_settings_path_key(sp_rb)}-{tx_id}.json"
-                                model.atomic_write_text(rp, orig_rb.decode("utf-8"), mode=0o600)
-                                rec_note = f"（安装前原文件快照已保存至 {rp}）"
-                            except Exception:
-                                pass
-                        rb_errors.append(f"{sp_rb}: 回滚失败（{rb_exc}）{rec_note}")
+                for rec in reversed(tx_records):
+                    cl_rb = rec["cl"]
+                    sp_rb = rec["sp"]
+                    ex_rb = rec["ex"]
+                    orig_rb = rec["orig_bytes"]
+                    mode_rb = rec["orig_mode"]
+                    wr_rb = rec["new_bytes"]
+                    mp_rb = rec["meta_p"]
+                    prev_mp_rb = rec["prev_meta_bytes"]
+                    if rec["settings_written"]:
+                        try:
+                            if ex_rb:
+                                _atomic_write_user_settings(sp_rb, orig_rb, mode=mode_rb, expected_bytes=wr_rb)
+                            else:
+                                if _read_current_bytes_nofollow(sp_rb) != wr_rb:
+                                    raise SettingsWriteError("concurrent_modification", sp_rb, "写入后已被外部进程修改")
+                                os.unlink(sp_rb)
+                        except Exception as rb_exc:
+                            rec_note = ""
+                            if ex_rb:
+                                try:
+                                    rp = cdir / f"install-recovery-{cl_rb}-{_settings_path_key(sp_rb)}-{tx_id}.json"
+                                    model.atomic_write_text(rp, orig_rb.decode("utf-8"), mode=0o600)
+                                    rec_note = f"（安装前原文件快照已保存至 {rp}）"
+                                except Exception:
+                                    pass
+                            rb_errors.append(f"{sp_rb}: 配置回滚失败（{rb_exc}）{rec_note}")
+                    if rec["meta_touched"]:
+                        try:
+                            if prev_mp_rb is not None:
+                                model.atomic_write_text(mp_rb, prev_mp_rb.decode("utf-8"), mode=0o600)
+                            else:
+                                try:
+                                    os.unlink(mp_rb)
+                                except FileNotFoundError:
+                                    pass
+                        except Exception as meta_rb_exc:
+                            rb_errors.append(f"{mp_rb}: 日志回滚失败（{meta_rb_exc}）")
                 if rb_errors:
                     raise SettingsWriteError(
                         "rollback_failed",
@@ -1946,14 +2024,8 @@ def uninstall_statusline(
         try:
             for cl, sp, out_text, orig_mode, orig_bytes, _meta_p, _entry in commits:
                 failed_sp = sp
-                if _read_current_bytes_nofollow(sp) != orig_bytes:
-                    raise SettingsWriteError(
-                        "concurrent_modification",
-                        sp,
-                        f"配置文件 {sp} 在卸载规划后被外部进程修改，已中止卸载以防覆盖用户更改。",
-                    )
                 out_bytes = out_text.encode("utf-8")
-                _atomic_write_user_settings(sp, out_text, mode=orig_mode)
+                _atomic_write_user_settings(sp, out_text, mode=orig_mode, expected_bytes=orig_bytes)
                 written.append((cl, sp, orig_bytes, orig_mode, out_bytes))
         except Exception as primary_exc:
             rollback_failures: list[str] = []
@@ -1961,9 +2033,7 @@ def uninstall_statusline(
             for cl_rb, sp_rb, orig_rb, mode_rb, wr_rb in reversed(written):
                 rec_path = pre_snapshots.get(sp_rb)
                 try:
-                    if _read_current_bytes_nofollow(sp_rb) != wr_rb:
-                        raise SettingsWriteError("concurrent_modification", sp_rb, "卸载写入后又被外部进程修改")
-                    _atomic_write_user_settings(sp_rb, orig_rb, mode=mode_rb)
+                    _atomic_write_user_settings(sp_rb, orig_rb, mode=mode_rb, expected_bytes=wr_rb)
                     rb_ok_paths.add(sp_rb)
                 except Exception as rb_exc:
                     recovery_note = f"（卸载前原文件快照已持久保存至 {rec_path}）" if (rec_path and rec_path.exists()) else "（未能保留快照）"
