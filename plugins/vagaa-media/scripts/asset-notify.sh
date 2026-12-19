@@ -35,7 +35,7 @@ set -euo pipefail
 
 # --- 0. Strip inherited export flags & scrub ALL plugin options IMMEDIATELY -
 export -n \
-  _has_claude _has_sema _has_agy _active_count _fn_list _fn _fn_rem _scrub_list _scrub_rem _scrub_n _scrub_sentinel \
+  _has_claude _has_sema _has_agy _sema_host_hint _active_count _fn_list _fn _fn_rem _scrub_list _scrub_rem _scrub_n _scrub_sentinel \
   _c_url _s_url _a_url _scheme_raw _scheme _rest _auth \
   RAW_URL CLEAN_ORIGIN GATEWAY_ORIGIN PLUGIN_HOST token 2>/dev/null || true
 unset -v PLUGIN_HOST 2>/dev/null || true
@@ -108,7 +108,11 @@ has_ctrl() {
 _has_claude=0
 _has_sema=0
 _has_agy=0
+_sema_host_hint=0
 set +u
+if [ -n "${SEMA_PLUGIN_ROOT:-}" ] || [ -n "${SEMA_CONFIG_DIR:-}" ] || [ -n "${SEMA_PID:-}" ]; then
+  _sema_host_hint=1
+fi
 for _n in "${!CLAUDE_PLUGIN_OPTION_@}"; do
   if [ -n "$_n" ] && [ -n "${!_n}" ]; then _has_claude=1; break; fi
 done
@@ -131,11 +135,14 @@ if ! plugin_scrub_all_opts; then
   exit 0
 fi
 
-# Require exactly one active prefix (no PLUGIN_HOST bypass, no cross-host mix).
+# Require unambiguous host prefix (allow sema's standard dual SEMA_* + CLAUDE_* export).
 RAW_URL=""
 _active_count=$((_has_claude + _has_sema + _has_agy))
-if [ "$_active_count" -ne 1 ]; then
-  unset -v _c_url _s_url _a_url _has_claude _has_sema _has_agy _active_count
+if [ "$_has_sema" -eq 1 ] && [ "$_has_claude" -eq 1 ] && [ "$_has_agy" -eq 0 ] \
+   && { [ "$_sema_host_hint" -eq 1 ] || [ "$_s_url" = "$_c_url" ]; }; then
+  RAW_URL="$_s_url"
+elif [ "$_active_count" -ne 1 ]; then
+  unset -v _c_url _s_url _a_url _has_claude _has_sema _has_agy _sema_host_hint _active_count
   exit 0
 elif [ "$_has_sema" -eq 1 ]; then
   RAW_URL="$_s_url"
@@ -144,7 +151,7 @@ elif [ "$_has_agy" -eq 1 ]; then
 else
   RAW_URL="$_c_url"
 fi
-unset -v _c_url _s_url _a_url _has_claude _has_sema _has_agy _active_count
+unset -v _c_url _s_url _a_url _has_claude _has_sema _has_agy _sema_host_hint _active_count
 
 if [ -z "$RAW_URL" ] || has_ctrl "$RAW_URL"; then
   unset -v RAW_URL

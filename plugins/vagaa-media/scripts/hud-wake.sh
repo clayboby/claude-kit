@@ -17,7 +17,7 @@ set -euo pipefail
 
 export -n \
   _fn_list _fn _fn_rem _scrub_list _scrub_rem _scrub_n _scrub_sentinel \
-  _has_claude _has_sema _has_agy _active_count \
+  _has_claude _has_sema _has_agy _sema_host_hint _active_count \
   _c_url _c_tok _s_url _s_tok _a_url _a_tok \
   URL token SCRIPT_DIR PLUGIN_ROOT CACHE_DIR MODE_FILE HUD_MODE SCOPE_ID EVENT_KIND 2>/dev/null || true
 unset -v PLUGIN_HOST 2>/dev/null || true
@@ -63,8 +63,11 @@ plugin_scrub_all_opts() {
   [ "$_left" -eq 0 ]
 }
 
-_has_claude=0; _has_sema=0; _has_agy=0
+_has_claude=0; _has_sema=0; _has_agy=0; _sema_host_hint=0
 set +u
+if [ -n "${SEMA_PLUGIN_ROOT:-}" ] || [ -n "${SEMA_CONFIG_DIR:-}" ] || [ -n "${SEMA_PID:-}" ]; then
+  _sema_host_hint=1
+fi
 for _n in "${!CLAUDE_PLUGIN_OPTION_@}"; do if [ -n "$_n" ] && [ -n "${!_n}" ]; then _has_claude=1; break; fi; done
 for _n in "${!SEMA_PLUGIN_OPTION_@}"; do if [ -n "$_n" ] && [ -n "${!_n}" ]; then _has_sema=1; break; fi; done
 for _n in "${!AGY_PLUGIN_OPTION_@}"; do if [ -n "$_n" ] && [ -n "${!_n}" ]; then _has_agy=1; break; fi; done
@@ -142,13 +145,16 @@ fi
 
 URL=""; token=""
 _active_count=$((_has_claude + _has_sema + _has_agy))
-if [ "$_active_count" -eq 1 ]; then
+if [ "$_has_sema" -eq 1 ] && [ "$_has_claude" -eq 1 ] && [ "$_has_agy" -eq 0 ] \
+   && { [ "$_sema_host_hint" -eq 1 ] || { [ "$_s_url" = "$_c_url" ] && [ "$_s_tok" = "$_c_tok" ]; }; }; then
+  URL="$_s_url"; token="$_s_tok"
+elif [ "$_active_count" -eq 1 ]; then
   if [ "$_has_sema" -eq 1 ]; then URL="$_s_url"; token="$_s_tok"
   elif [ "$_has_agy" -eq 1 ]; then URL="$_a_url"; token="$_a_tok"
   else URL="$_c_url"; token="$_c_tok"
   fi
 fi
-unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok _has_claude _has_sema _has_agy _active_count
+unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok _has_claude _has_sema _has_agy _sema_host_hint _active_count
 
 # Require a valid configured gateway URL to compute a strict non-secret scope id
 SCOPE_ID=""

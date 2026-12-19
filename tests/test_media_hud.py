@@ -1886,9 +1886,10 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             cli.uninstall_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_m7}, cache_dir=cdir_m7)
             after_uninst = json.loads(cc_m7.read_text(encoding="utf-8"))
             self.assertEqual(after_uninst["statusLine"]["command"], "my-user-bar")
-            # Shared settings lock path is identical regardless of cache_dir!
-            with cli._settings_install_lock(cc_m7) as lock_p:
-                self.assertEqual(lock_p.parent, cc_m7.resolve().parent)
+            # Shared settings lock lives under cache `.vagaa-hud-meta/locks/` (never pollutes settings dir, shared across cache_dir)!
+            with cli._settings_install_lock(cc_m7, cache_dir=cdir_m7) as lock_p:
+                self.assertEqual(lock_p.parent, model.default_cache_dir() / ".vagaa-hud-meta" / "locks")
+                self.assertNotEqual(lock_p.parent, cc_m7.resolve().parent)
 
             # M8: Unparseable or older plugin version refuses BOTH root pointer AND trampoline script overwrite!
             cdir_m8 = base / "cache-m8"

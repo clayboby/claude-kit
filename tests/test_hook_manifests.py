@@ -93,8 +93,8 @@ class HookManifestTests(unittest.TestCase):
                                     command, input=json.dumps(payload), text=True, capture_output=True, env=env, timeout=15
                                 )
                                 self.assertEqual(result.returncode, 0, result.stderr)
-                                if "hud-wake.sh" in hook["command"]:
-                                    # Strict zero-byte stdout assertion (not .strip()!)
+                                if "hud-wake.sh" in hook["command"] or "hud-expand.sh" in hook["command"]:
+                                    # Strict zero-byte stdout assertion (not .strip()!) on non-matching events
                                     self.assertEqual(result.stdout, "")
                                 elif event == "SessionStart":
                                     self.assertIn("not configured", result.stdout)

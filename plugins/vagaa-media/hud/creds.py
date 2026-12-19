@@ -193,6 +193,10 @@ def _read_host_env_credentials(*, scrub_env: bool = True) -> tuple[str, str, str
     (or invalid values / multiple competing host prefixes), forbidding any stitching
     with local stored credentials.
     """
+    sema_host_hint = any(
+        bool((os.environ.get(k) or "").strip())
+        for k in ("SEMA_PLUGIN_ROOT", "SEMA_CONFIG_DIR", "SEMA_PID")
+    )
     active_creds: list[tuple[str, str, str]] = []
     for host, prefix in _HOST_PREFIXES:
         url = (
@@ -212,9 +216,18 @@ def _read_host_env_credentials(*, scrub_env: bool = True) -> tuple[str, str, str
     if not active_creds:
         return ("", "", "", False)
     if len(active_creds) > 1:
-        return ("", "", "", True)
-
-    host, raw_url, raw_tok = active_creds[0]
+        by_host = {h: (u, t) for h, u, t in active_creds}
+        if (
+            len(active_creds) == 2
+            and "sema" in by_host
+            and "claude" in by_host
+            and (sema_host_hint or by_host["sema"] == by_host["claude"])
+        ):
+            host, (raw_url, raw_tok) = "sema", by_host["sema"]
+        else:
+            return ("", "", "", True)
+    else:
+        host, raw_url, raw_tok = active_creds[0]
     try:
         clean_url = validate_gateway_url(raw_url) if raw_url else ""
     except CredentialError:
@@ -597,10 +610,11 @@ def load_configured_url(
         return ""
 
     if allow_host_settings and os.environ.get("VAGAA_MEDIA_DISABLE_HOST_SETTINGS") != "1":
-        for sp in (
-            Path.home() / ".claude" / "settings.json",
-            Path.home() / ".sema" / "settings.json",
-        ):
+        cc_dir_env = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+        sm_dir_env = os.environ.get("SEMA_CONFIG_DIR", "").strip()
+        cc_sp = (Path(cc_dir_env).expanduser() if cc_dir_env else (Path.home() / ".claude")) / "settings.json"
+        sm_sp = (Path(sm_dir_env).expanduser() if sm_dir_env else (Path.home() / ".sema")) / "settings.json"
+        for sp in (sm_sp, cc_sp) if sm_dir_env else (cc_sp, sm_sp):
             found = _extract_url_from_settings_file(sp)
             if found:
                 return found

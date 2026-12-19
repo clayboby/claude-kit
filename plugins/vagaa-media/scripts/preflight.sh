@@ -35,7 +35,7 @@ set -euo pipefail
 export -n \
   TIMEOUT_S PLUGIN_NAME LABEL SCRIPT_DIR PLUGIN_ROOT PLUGIN_JSON \
   _script_src _script_dir_raw _fn_list _fn _fn_rem _scrub_list _scrub_rem _scrub_n _scrub_sentinel \
-  _has_claude _has_sema _has_agy _active_count \
+  _has_claude _has_sema _has_agy _sema_host_hint _active_count \
   _c_url _c_tok _s_url _s_tok _a_url _a_tok \
   HOST_PROTOCOL CLIENT URL token esc_url esc_token esc_body probe_body \
   base health HEALTH_404_WARN discover verdict_line verdict \
@@ -107,7 +107,11 @@ plugin_scrub_all_opts() {
 _has_claude=0
 _has_sema=0
 _has_agy=0
+_sema_host_hint=0
 set +u
+if [ -n "${SEMA_PLUGIN_ROOT:-}" ] || [ -n "${SEMA_CONFIG_DIR:-}" ] || [ -n "${SEMA_PID:-}" ]; then
+  _sema_host_hint=1
+fi
 for _n in "${!CLAUDE_PLUGIN_OPTION_@}"; do
   if [ -n "$_n" ] && [ -n "${!_n}" ]; then _has_claude=1; break; fi
 done
@@ -348,7 +352,12 @@ if [ "$HOST_PROTOCOL" = "agy" ]; then
     token="$_a_tok"
   fi
 else
-  if [ "$_active_count" -gt 1 ]; then
+  if [ "$_has_sema" -eq 1 ] && [ "$_has_claude" -eq 1 ] && [ "$_has_agy" -eq 0 ] \
+     && { [ "$_sema_host_hint" -eq 1 ] || { [ "$_s_url" = "$_c_url" ] && [ "$_s_tok" = "$_c_tok" ]; }; }; then
+    # Sema legitimately exports BOTH SEMA_PLUGIN_OPTION_* and CLAUDE_PLUGIN_OPTION_*
+    # compatibility prefixes simultaneously; bind strictly to SEMA_* without mixing.
+    CLIENT="sema"; URL="$_s_url"; token="$_s_tok"
+  elif [ "$_active_count" -gt 1 ]; then
     unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok
     add_msg "检测到多端插件环境变量冲突，跳过自动探针 — 请仅保留当前客户端的插件配置。"
     finish
@@ -360,7 +369,7 @@ else
     CLIENT="claude"; URL="$_c_url"; token="$_c_tok"
   fi
 fi
-unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok _has_claude _has_sema _has_agy _active_count
+unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok _has_claude _has_sema _has_agy _sema_host_hint _active_count
 
 if [ -z "$URL" ]; then
   add_msg "${LABEL}: not configured, so its tools are absent this session — tell the user once: /plugin → Installed → vagaa-media → Configure options, then /reload-plugins."

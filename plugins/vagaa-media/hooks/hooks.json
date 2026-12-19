@@ -1,6 +1,17 @@
 {
   "description": "Checks the media gateway at session start, relays stable asset-library URLs after fetch/tts, and wakes the local status HUD without injecting model context.",
   "hooks": {
+    "UserPromptExpansion": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/hud-expand.sh\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "SessionStart": [
       {
         "hooks": [

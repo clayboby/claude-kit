@@ -633,6 +633,25 @@ def _validate_cache_dir_no_foreign_commands(cache_dir: Path) -> None:
                     continue
                 if entry.name == "current-plugin-root" and _read_single_abs_path_line(meta_dir / entry.name) is not None:
                     continue
+                if entry.name == "locks":
+                    locks_dir = meta_dir / "locks"
+                    try:
+                        lkst = os.lstat(locks_dir)
+                    except OSError as exc:
+                        raise ValueError(f"无法检查缓存锁目录 {locks_dir}（{exc}），已拒绝接管") from exc
+                    if stat.S_ISLNK(lkst.st_mode) or not stat.S_ISDIR(lkst.st_mode) or lkst.st_uid != os.getuid():
+                        raise ValueError(f"缓存目录 {cache_dir} 的 {_META_DIR_NAME}/locks 目录不安全（{locks_dir}），已拒绝接管")
+                    with os.scandir(locks_dir) as lkit:
+                        for lk_entry in lkit:
+                            if lk_entry.name.startswith("."):
+                                continue
+                            if lk_entry.name.startswith("settings-") and lk_entry.name.endswith(".lock") and _is_empty_owned_lock_file(locks_dir / lk_entry.name):
+                                continue
+                            raise ValueError(
+                                f"缓存目录 {cache_dir} 的 {_META_DIR_NAME}/locks 目录包含非受管文件（{lk_entry.name}），"
+                                "已拒绝接管以保护已有文件"
+                            )
+                    continue
                 if entry.name == "bin":
                     meta_bin = meta_dir / "bin"
                     try:
@@ -1041,12 +1060,103 @@ def ensure_trampoline(
     return res["trampoline"]
 
 
-def _settings_path(client: str) -> Path:
+class SettingsWriteError(ValueError):
+    """Structured, human-readable error for settings.json validation failures (symlink, JSONC, permissions)."""
+
+    def __init__(self, code: str, path: Path, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.path = path
+
+
+def _client_config_dir(client: str) -> Path:
     if client == "claude":
-        return Path.home() / ".claude" / "settings.json"
+        override = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+        return Path(override).expanduser() if override else (Path.home() / ".claude")
     if client == "sema":
-        return Path.home() / ".sema" / "settings.json"
+        override = os.environ.get("SEMA_CONFIG_DIR", "").strip()
+        return Path(override).expanduser() if override else (Path.home() / ".sema")
     raise ValueError(f"Unknown client: {client}")
+
+
+def _settings_path(client: str) -> Path:
+    return _client_config_dir(client) / "settings.json"
+
+
+def _resolve_install_clients(client_arg: str) -> tuple[list[str], bool]:
+    """Return `(clients, skip_missing_clients)`.
+
+    - `auto` (default): inspect both clients, only touch those whose config dir or settings.json already exists.
+    - `both`: same non-intrusive guard unless explicitly created (never pollutes ~/.claude on sema-only hosts).
+    - `claude` / `sema`: explicitly requested single client (allowed to initialize settings.json if absent).
+    """
+    if client_arg in ("claude", "sema"):
+        return ([client_arg], False)
+    if client_arg in ("auto", "both"):
+        return (["claude", "sema"], True)
+    raise ValueError(f"Unknown client option: {client_arg}")
+
+
+def _validate_and_read_settings(sp: Path) -> tuple[bool, dict[str, Any], int]:
+    """Pre-validate `settings.json` BEFORE creating any backup or lock file.
+
+    Returns `(exists, data_dict, preserved_file_mode)`.
+    Raises `SettingsWriteError` (a `ValueError` subclass) with human-readable guidance on symlink,
+    non-regular file, foreign owner, or malformed JSON / JSONC (comments / trailing commas).
+    """
+    try:
+        st = os.lstat(sp)
+    except FileNotFoundError:
+        return (False, {}, 0o600)
+    except OSError as exc:
+        raise SettingsWriteError("stat_failed", sp, f"无法读取配置文件状态：{sp}（{exc}）") from exc
+
+    if stat.S_ISLNK(st.st_mode):
+        raise SettingsWriteError(
+            "settings_symlink",
+            sp,
+            f"Refusing to overwrite symlink: 配置文件 {sp} 是符号链接（疑似由 dotfiles 管理），"
+            "已拒绝修改且未生成备份/锁文件；请在源文件手工配置 statusLine 或先解除软链后重试。",
+        )
+    if not stat.S_ISREG(st.st_mode):
+        raise SettingsWriteError("unsafe_settings", sp, f"配置文件 {sp} 不是常规文件，已拒绝修改。")
+    if st.st_uid != os.getuid():
+        raise SettingsWriteError("unsafe_settings", sp, f"配置文件 {sp} 不属于当前用户，已拒绝修改。")
+
+    orig_mode = stat.S_IMODE(st.st_mode) or 0o600
+    try:
+        rfd = os.open(sp, os.O_RDONLY | _O_NOFOLLOW)
+    except OSError as exc:
+        raise SettingsWriteError("read_failed", sp, f"无法打开配置文件 {sp}（{exc}）") from exc
+    try:
+        with os.fdopen(rfd, "r", encoding="utf-8") as fh:
+            rfd = -1
+            raw = fh.read(2 * 1024 * 1024 + 1)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SettingsWriteError("read_failed", sp, f"配置文件 {sp} 读取失败或非 UTF-8 编码（{exc}）") from exc
+    finally:
+        if rfd >= 0:
+            try:
+                os.close(rfd)
+            except OSError:
+                pass
+
+    if len(raw.encode("utf-8")) > 2 * 1024 * 1024:
+        raise SettingsWriteError("file_too_large", sp, f"配置文件 {sp} 超过 2 MiB 安全上限，已拒绝修改。")
+    if not raw.strip():
+        return (True, {}, orig_mode)
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise SettingsWriteError(
+            "invalid_json",
+            sp,
+            f"配置文件 {sp} 不是标准 JSON（第 {exc.lineno} 行第 {exc.colno} 列：{exc.msg}；可能含注释或尾逗号 JSONC）。"
+            "为避免破坏原文件格式，已拒绝修改且未生成备份/锁文件；请先转为标准 JSON 或手工添加 statusLine。",
+        ) from exc
+    if not isinstance(data, dict):
+        raise SettingsWriteError("invalid_json", sp, f"配置文件 {sp} 顶层必须是 JSON 对象（{{...}}），已拒绝修改。")
+    return (True, data, orig_mode)
 
 
 def _is_verified_trampoline_file(path_str: str) -> bool:
@@ -1180,11 +1290,15 @@ def _install_meta_path(cache_dir: Path, client: str) -> Path:
 
 
 @contextmanager
-def _settings_install_lock(settings_path: Path) -> Iterator[Path]:
-    """Per-settings.json shared flock serializing install/uninstall across arbitrary --cache-dir values."""
-    sp_resolved = settings_path.expanduser().resolve()
-    sp_resolved.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = sp_resolved.parent / f".{sp_resolved.name}.vagaa-hud.lock"
+def _settings_install_lock(settings_path: Path, cache_dir: Path | None = None) -> Iterator[Path]:
+    """Per-settings.json shared flock stored under default cache `.vagaa-hud-meta/locks/` (shared across --cache-dir, never pollutes settings/dotfiles dirs)."""
+    _ = cache_dir  # Deliberately lock under default_cache_dir() so concurrent installs with different --cache-dir serialize cleanly.
+    cdir = model.ensure_secure_dir(model.default_cache_dir())
+    meta_dir = model.ensure_secure_dir(cdir / _META_DIR_NAME)
+    locks_dir = model.ensure_secure_dir(meta_dir / "locks")
+    sp_norm = os.path.abspath(os.path.expanduser(str(settings_path)))
+    key = hashlib.sha256(sp_norm.encode("utf-8")).hexdigest()[:16]
+    lock_path = locks_dir / f"settings-{key}.lock"
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | _O_NOFOLLOW, 0o600)
     try:
         st = os.fstat(fd)
@@ -1224,6 +1338,7 @@ def install_statusline(
     cache_dir: Path | None = None,
     install_local_bin: bool | None = None,
     local_bin_dir: Path | None = None,
+    skip_missing_clients: bool = False,
 ) -> list[dict[str, Any]]:
     """Wire versionless statusLine trampoline in CC/Sema settings.json with per-client transaction journal."""
     cdir = cache_dir or model.default_cache_dir()
@@ -1231,6 +1346,19 @@ def install_statusline(
     legacy_line_script = str(_hud_line_script())
     extra_managed = (legacy_line_script,)
     report: list[dict[str, Any]] = []
+
+    # Pre-check target settings paths BEFORE mutating cache/trampolines/backups so symlink or JSONC
+    # errors fail cleanly with ZERO side effects (no .bak, no .lock, no partial trampoline changes).
+    targets: list[tuple[str, Path, bool]] = []
+    for cl in clients:
+        explicit_override = bool(settings_override and cl in settings_override)
+        sp = (settings_override or {}).get(cl) or _settings_path(cl)
+        if skip_missing_clients and not explicit_override:
+            if not sp.exists() and not sp.is_symlink() and not sp.parent.exists():
+                targets.append((cl, sp, True))
+                continue
+        _validate_and_read_settings(sp)
+        targets.append((cl, sp, False))
 
     if apply:
         _validate_cache_dir_no_path_overlap(cdir, local_bin_dir=local_bin_dir)
@@ -1250,14 +1378,22 @@ def install_statusline(
     else:
         local_bin_status = inspect_local_bin_trampoline(local_bin_dir, cache_dir=cdir)
 
-    for cl in clients:
-        sp = (settings_override or {}).get(cl) or _settings_path(cl)
+    for cl, sp, skipped in targets:
+        if skipped:
+            report.append(
+                {
+                    "client": cl,
+                    "path": str(sp),
+                    "trampoline": tramp,
+                    "local_bin_status": local_bin_status,
+                    "status": "skipped_not_installed",
+                    "applied": False,
+                }
+            )
+            continue
 
         def _process_one() -> dict[str, Any]:
-            exists = sp.exists()
-            data: dict[str, Any] = {}
-            if exists:
-                data = json.loads(sp.read_text(encoding="utf-8"))
+            exists, data, orig_mode = _validate_and_read_settings(sp)
             prev_sl = data.get("statusLine")
             prev_cmd = prev_sl.get("command") if isinstance(prev_sl, dict) else None
             meta_doc = _load_install_meta(cdir, cl, sp) if exists else None
@@ -1285,10 +1421,6 @@ def install_statusline(
                     entry["backup"] = str(bak)
 
                 # M7: Write recoverable pre-commit journal BEFORE writing settings.json!
-                # ONLY inherit `original_statusLine` when current `settings.json` command EXACTLY matches
-                # this cache's journal (`installed_command`, or `previous_installed_command` if pending).
-                # Switching back to an older cache after another cache updated the wrapped user command
-                # MUST NOT inherit stale `original_statusLine` from the old cache journal!
                 meta_p = _install_meta_path(cdir, cl)
                 meta_matches = _meta_matches_current_command(meta_doc, prev_cmd)
                 meta_has_orig = bool(
@@ -1319,7 +1451,7 @@ def install_statusline(
                 model.atomic_write_text(meta_p, json.dumps(journal, ensure_ascii=False) + "\n", mode=0o600)
 
                 data["statusLine"] = new_sl
-                model.atomic_write_text(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+                model.atomic_write_text(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=orig_mode)
 
                 journal["state"] = "committed"
                 model.atomic_write_text(meta_p, json.dumps(journal, ensure_ascii=False) + "\n", mode=0o600)
@@ -1327,7 +1459,7 @@ def install_statusline(
             return entry
 
         if apply:
-            with _settings_install_lock(sp):
+            with _settings_install_lock(sp, cache_dir=cdir):
                 report.append(_process_one())
         else:
             report.append(_process_one())
@@ -1350,9 +1482,9 @@ def uninstall_statusline(
         sp = (settings_override or {}).get(cl) or _settings_path(cl)
 
         def _process_uninstall() -> dict[str, Any]:
-            if not sp.exists():
+            if not sp.exists() and not sp.is_symlink():
                 return {"client": cl, "path": str(sp), "status": "missing", "applied": False}
-            data = json.loads(sp.read_text(encoding="utf-8"))
+            _exists, data, orig_mode = _validate_and_read_settings(sp)
             prev_sl = data.get("statusLine")
             prev_cmd = prev_sl.get("command") if isinstance(prev_sl, dict) else ""
             meta_doc = _load_install_meta(cdir, cl, sp)
@@ -1382,7 +1514,7 @@ def uninstall_statusline(
                     data["statusLine"] = restored
                 else:
                     data.pop("statusLine", None)
-                model.atomic_write_text(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+                model.atomic_write_text(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=orig_mode)
                 try:
                     os.unlink(_install_meta_path(cdir, cl))
                 except OSError:
@@ -1390,8 +1522,10 @@ def uninstall_statusline(
                 entry["applied"] = True
             return entry
 
-        if apply and sp.parent.exists():
-            with _settings_install_lock(sp):
+        if apply and (sp.exists() or sp.is_symlink()):
+            # Validate BEFORE acquiring cache lock so symlink/JSONC fails cleanly with 0 side effects.
+            _validate_and_read_settings(sp)
+            with _settings_install_lock(sp, cache_dir=cdir):
                 report.append(_process_uninstall())
         else:
             report.append(_process_uninstall())
@@ -1480,10 +1614,10 @@ def run_doctor(
     syncd_alive = syncd.syncd_is_running(cdir, active_scope) if active_scope else False
     has_creds = creds.has_stored_credentials(cfg_dir)
 
-    # Read-only check of installed CC plugin version drift (never reads credentials)
+    # Read-only check of installed CC/Sema plugin version drift (never reads credentials)
     cc_cached_versions: list[str] = []
     if settings_override is None:
-        inst_p = Path.home() / ".claude" / "plugins" / "installed_plugins.json"
+        inst_p = _client_config_dir("claude") / "plugins" / "installed_plugins.json"
         raw_inst = model.read_regular_file(inst_p, max_bytes=256 * 1024)
         if raw_inst:
             try:
@@ -2083,11 +2217,11 @@ def main(argv: list[str] | None = None) -> int:
     p_web.add_argument("--json", action="store_true", help="Output structured JSON")
 
     p_inst = sub.add_parser("install", help="Configure CC / Sema statusLine (dry-run unless --apply)")
-    p_inst.add_argument("--client", default="both", choices=("claude", "sema", "both"))
+    p_inst.add_argument("--client", default="auto", choices=("auto", "claude", "sema", "both"))
     p_inst.add_argument("--apply", action="store_true", help="Actually write settings.json (with .bak backup)")
 
     p_uninst = sub.add_parser("uninstall", help="Remove vagaa-hud-line from CC / Sema settings.json")
-    p_uninst.add_argument("--client", default="both", choices=("claude", "sema", "both"))
+    p_uninst.add_argument("--client", default="auto", choices=("auto", "claude", "sema", "both"))
     p_uninst.add_argument("--apply", action="store_true")
 
     p_sync = sub.add_parser("sync", help="Poll media-mcp once or run syncd (reads token from --token-file or stdin)")
@@ -2185,6 +2319,8 @@ def main(argv: list[str] | None = None) -> int:
         use_demo = bool(getattr(args, "demo", False))
         cfg = model.load_mode(cdir, scope="demo") if use_demo else model.load_mode(cdir)
         snap = model.load_snapshot(cdir, scope="demo") if use_demo else model.load_snapshot(cdir)
+        if use_demo and snap is None:
+            snap = model.demo_snapshot()
         use_color = (not bool(getattr(args, "no_color", False))) and (bool(getattr(args, "color", False)) or sys.stdout.isatty())
         print(render.render_terminal_drawer(snap, mode_cfg=cfg, color=use_color))
         return 0
@@ -2525,15 +2661,29 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.cmd == "install":
-        clients = ["claude", "sema"] if args.client == "both" else [args.client]
-        rep = install_statusline(clients=clients, apply=args.apply, cache_dir=cdir)
+        clients, skip_missing = _resolve_install_clients(args.client)
+        try:
+            rep = install_statusline(clients=clients, apply=args.apply, cache_dir=cdir, skip_missing_clients=skip_missing)
+        except SettingsWriteError as exc:
+            print(f"[vagaa-hud install] {exc}", file=sys.stderr)
+            return 1
+        except (ValueError, OSError) as exc:
+            print(f"[vagaa-hud install] 安装失败：{exc}", file=sys.stderr)
+            return 1
         lbs = rep[0].get("local_bin_status") if rep else inspect_local_bin_trampoline(cache_dir=cdir)
         print(json.dumps({"dry_run": not args.apply, "local_bin_status": lbs, "results": rep}, ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == "uninstall":
-        clients = ["claude", "sema"] if args.client == "both" else [args.client]
-        rep = uninstall_statusline(clients=clients, apply=args.apply, cache_dir=cdir)
+        clients, _ = _resolve_install_clients(args.client)
+        try:
+            rep = uninstall_statusline(clients=clients, apply=args.apply, cache_dir=cdir)
+        except SettingsWriteError as exc:
+            print(f"[vagaa-hud uninstall] {exc}", file=sys.stderr)
+            return 1
+        except (ValueError, OSError) as exc:
+            print(f"[vagaa-hud uninstall] 卸载失败：{exc}", file=sys.stderr)
+            return 1
         print(json.dumps({"dry_run": not args.apply, "results": rep}, ensure_ascii=False, indent=2))
         return 0
 

@@ -589,6 +589,52 @@ else
 fi
 
 # --------------------------------------------------------------------------
+# 12. vagaa-media 0.5.9 sema/CC real-host & install hardening regressions
+# --------------------------------------------------------------------------
+echo
+echo "vagaa-media sema/CC real-host & install hardening"
+
+sema_suite_out="$(
+  python3 -B - "$REPO/tests" <<'PY'
+import sys, unittest
+suite = unittest.defaultTestLoader.discover(sys.argv[1], pattern="test_sema_real_host_e2e.py")
+class _LineResult(unittest.TestResult):
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        print(f"OK\t{test._testMethodName}")
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        print(f"OK\t{test._testMethodName} (skipped: {reason})")
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        msg = " ".join(str(err[1]).splitlines())
+        print(f"FAIL\t{test._testMethodName}\t{msg}")
+    def addError(self, test, err):
+        super().addError(test, err)
+        msg = " ".join(str(err[1]).splitlines())
+        print(f"FAIL\t{test._testMethodName}\t{msg}")
+res = _LineResult()
+suite.run(res)
+if res.testsRun == 0:
+    print("FAIL\tdiscovery\tno tests found")
+    sys.exit(1)
+sys.exit(0 if res.wasSuccessful() else 1)
+PY
+)"
+sema_rc=$?
+if [ -z "$sema_suite_out" ]; then
+  no "sema-real-host test runner" "test output" "empty (rc=$sema_rc)"
+else
+  while IFS=$'\t' read -r status name detail; do
+    if [ "$status" = "OK" ]; then
+      ok "sema-real-host: $name"
+    else
+      no "sema-real-host: $name" "pass" "${detail:-failed}"
+    fi
+  done <<< "$sema_suite_out"
+fi
+
+# --------------------------------------------------------------------------
 echo
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

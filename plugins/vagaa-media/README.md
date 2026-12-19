@@ -12,7 +12,7 @@ include facts from their verified deployment; the token is `sensitive`, so Claud
 
 | | |
 |---|---|
-| Plugin version | **0.5.8** |
+| Plugin version | **0.5.9** |
 | Verified with Claude Code | **2.1.212** (`userConfig`, exec-form hooks, skill loading and production MCP calls with hyphen-preserving tool names; minimum supported version not established) |
 | Verified against | 以 [`skills/EXPORTED-FROM`](skills/EXPORTED-FROM) 为准（各技能 front matter 的 `verified_against` 随导出同步） |
 | Platforms | **macOS, Linux.** Windows only through WSL or Git Bash — the hooks are bash scripts |
@@ -143,16 +143,18 @@ Then restart sema to apply the updated version.
   - **One-Click Darkroom Web Monitor (`/vagaa-media:hud web` / `vagaa-hud web`)**: non-blocking background `127.0.0.1` floating darkroom window (`<1s` return, `vagaa-hud web --stop` to stop cleanly) with real-time SSE updates, full task cards on first open, 4-shot storyboard rail (`review_overall` + `seam_ssim`), media library `/admin` quick link, and a live Sema `MOD_UI` 8-element tree inspector ready for native mounting.
 
 ```bash
-# In-session slash commands (shortest entry)
-/vagaa-media:hud              # Verbatim terminal darkroom panel
+# In-session slash commands (handled locally by UserPromptExpansion hook = 0 LLM tokens;
+# if hooks are disabled, falls back to in-session prompt execution which consumes tokens)
+/vagaa-media:hud              # Verbatim terminal darkroom panel (0 tokens via hook)
 /vagaa-media:hud web          # One-click non-blocking browser darkroom window
 /vagaa-media:hud mini|bar|off # Switch terminal bottom status bar
 
-# Wire into Claude Code / Sema statusLine + ~/.local/bin/vagaa-hud (dry-run by default)
-./plugins/vagaa-media/scripts/vagaa-hud install --client both
-./plugins/vagaa-media/scripts/vagaa-hud install --client both --apply
+# Wire into detected Claude Code / Sema statusLine (respects CLAUDE_CONFIG_DIR / SEMA_CONFIG_DIR;
+# default --client auto only modifies clients whose config directory already exists; dry-run by default)
+./plugins/vagaa-media/scripts/vagaa-hud install
+./plugins/vagaa-media/scripts/vagaa-hud install --apply
 
-# After install --apply, run `vagaa-hud` directly in any terminal (0 LLM tokens):
+# After install --apply, run `vagaa-hud` directly in any terminal (always 0 LLM tokens):
 vagaa-hud demo && vagaa-hud show --demo
 vagaa-hud web                 # Non-blocking background web monitor (+ --demo / --status / --stop)
 vagaa-hud web --stop
