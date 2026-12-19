@@ -299,12 +299,19 @@ def _resolve_stable_host_pid(raw_ppid):
 plugin_root = sys.argv[1]
 raw_ppid = sys.argv[2] if len(sys.argv) > 2 else ""
 parent_pid = _resolve_stable_host_pid(raw_ppid)
-url = sys.stdin.readline().rstrip("\n")
-tok = sys.stdin.readline().rstrip("\n")
-if not url or not tok:
+raw_url = sys.stdin.readline().rstrip("\n")
+raw_tok = sys.stdin.readline().rstrip("\n")
+if not raw_url or not raw_tok:
     sys.exit(0)
 sys.path.insert(0, plugin_root)
-from hud import model, syncd
+from hud import creds, model, syncd
+try:
+    url = creds.validate_gateway_url(raw_url)
+except Exception:
+    sys.exit(0)
+tok = creds.validate_token(raw_tok)
+if not url or not tok:
+    sys.exit(0)
 cdir = model.ensure_secure_dir(model.default_cache_dir())
 scope = model.compute_scope_id(url, tok)
 if not scope:

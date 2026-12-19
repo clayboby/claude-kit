@@ -703,6 +703,7 @@ class TestSemaRealHostAndInstallHardening(unittest.TestCase):
                     settings_override={"claude": rb_c1, "sema": rb_c2},
                     cache_dir=cdir_rb,
                 )
+                rb_c1_orig_bytes = rb_c1.read_bytes()
                 real_aw_u = cli._atomic_write_user_settings
                 calls_rb = {"n": 0}
 
@@ -727,9 +728,9 @@ class TestSemaRealHostAndInstallHardening(unittest.TestCase):
                 rec_file = cdir_rb / f"uninstall-recovery-claude-{cli._settings_path_key(rb_c1)}.json"
                 self.assertTrue(rec_file.exists())
 
-                # 13. hud-wake.sh normalizes identical trailing-whitespace dual-prefix token to match syncd scope_id!
+                # 13. hud-wake.sh normalizes identical trailing-whitespace dual-prefix token across BOTH PostToolUse AND foreground wake!
                 cdir_ws = base / "cache-ws-wake"
-                ws_url = "http://127.0.0.1:8150/mcp "
+                ws_url = "http://127.0.0.1:1/mcp "
                 ws_tok = "tok-ws-1234 "
                 env_ws = _clean_env(
                     {
@@ -759,6 +760,19 @@ class TestSemaRealHostAndInstallHardening(unittest.TestCase):
                 self.assertEqual(r_ws.returncode, 0, r_ws.stderr)
                 expected_clean_scope = model.compute_scope_id(ws_url.strip(), ws_tok.strip())
                 self.assertTrue((cdir_ws / "scopes" / expected_clean_scope).is_dir())
+                # Also invoke explicit foreground wake (PreToolUse / SessionStart path) and verify active-scope matches EXACTLY!
+                r_fg = subprocess.run(
+                    ["bash", str(SCRIPTS / "hud-wake.sh"), "wake"],
+                    input="{}",
+                    env=env_ws,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(r_fg.returncode, 0, r_fg.stderr)
+                self.assertEqual(model.load_active_scope_id(cdir_ws), expected_clean_scope)
+                # Ensure recovery snapshot persisted BEFORE first replacement matches byte-for-byte!
+                self.assertEqual(rec_file.read_bytes(), rb_c1_orig_bytes)
             finally:
                 if old_home is None:
                     os.environ.pop("HOME", None)
