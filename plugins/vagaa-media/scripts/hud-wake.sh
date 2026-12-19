@@ -157,19 +157,23 @@ fi
 unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok _has_claude _has_sema _has_agy _sema_host_hint _active_count
 
 # Normalize URL & token identically to creds.validate_gateway_url / creds.validate_token
-# AFTER raw dual-prefix equality passes so foreground scope_id matches background syncd 1:1.
+# AFTER raw dual-prefix equality passes (using NUL delimiter so embedded newlines can NEVER split fields).
 SCOPE_ID=""
 CLEAN_URL=""
 if [ -n "$URL" ]; then
   _norm_out="$(
-    builtin printf '%s\n%s\n' "$URL" "$token" \
+    builtin printf '%s\0%s' "$URL" "$token" \
     | python3 -I -B -c '
 import sys
 sys.path.insert(0, sys.argv[1])
 from hud import creds, model
-raw_u = sys.stdin.readline().rstrip("\n")
-raw_t = sys.stdin.readline().rstrip("\n")
+raw = sys.stdin.buffer.read(65536)
+parts = raw.split(b"\x00")
+if len(parts) != 2:
+    sys.exit(0)
 try:
+    raw_u = parts[0].decode("utf-8")
+    raw_t = parts[1].decode("utf-8")
     clean_u = creds.validate_gateway_url(raw_u)
 except Exception:
     sys.exit(0)
@@ -243,14 +247,11 @@ fi
 
 # 2. Only foreground lifecycle events (SessionStart / PreToolUse) activate SCOPE_ID and
 # launch/wake its own per-scope syncd (zero interference with other scopes!).
+# URL and token were already validated by creds.validate_* above; pass NUL-delimited to Python
+# so mixed-case schemes and proxy paths with `@` stay 100% consistent with PostToolUse.
 if [ "$EVENT_KIND" = "foreground" ] && [ -n "$URL" ] && [ -n "$token" ]; then
-  case "$URL" in
-    http://*|https://*)
-      case "$URL" in
-        *@*|*\?*|*#*) ;;
-        *)
-          builtin printf '%s\n%s\n' "$URL" "$token" \
-          | python3 -I -B -c '
+  builtin printf '%s\0%s' "$URL" "$token" \
+  | python3 -I -B -c '
 import json, os, subprocess, sys
 
 def _resolve_stable_host_pid(raw_ppid):
@@ -299,8 +300,14 @@ def _resolve_stable_host_pid(raw_ppid):
 plugin_root = sys.argv[1]
 raw_ppid = sys.argv[2] if len(sys.argv) > 2 else ""
 parent_pid = _resolve_stable_host_pid(raw_ppid)
-raw_url = sys.stdin.readline().rstrip("\n")
-raw_tok = sys.stdin.readline().rstrip("\n")
+raw_pair = sys.stdin.buffer.read(65536).split(b"\x00")
+if len(raw_pair) != 2:
+    sys.exit(0)
+try:
+    raw_url = raw_pair[0].decode("utf-8")
+    raw_tok = raw_pair[1].decode("utf-8")
+except UnicodeDecodeError:
+    sys.exit(0)
 if not raw_url or not raw_tok:
     sys.exit(0)
 sys.path.insert(0, plugin_root)
@@ -342,10 +349,6 @@ with model.publish_lock(sdir):
     except OSError:
         pass
 ' "$PLUGIN_ROOT" "${PPID:-}" 2>/dev/null || true
-          ;;
-      esac
-      ;;
-  esac
 fi
 
 unset -v URL token SCOPE_ID EVENT_KIND

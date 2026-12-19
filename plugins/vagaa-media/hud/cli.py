@@ -1522,25 +1522,26 @@ def install_statusline(
     extra_managed = (legacy_line_script,)
     report: list[dict[str, Any]] = []
 
-    # Pre-check ALL target settings paths (including duplicate canonical target & serialized size)
-    # BEFORE mutating cache/trampolines/backups so errors fail cleanly with ZERO side effects.
+    # Pre-check ALL target settings paths (freezing canonical target Path once for dedup, locking,
+    # reading, journaling, and atomic write so a re-pointed parent symlink can never drift onto another dir).
     targets: list[tuple[str, Path, bool]] = []
     seen_canon: dict[str, str] = {}
     for cl in clients:
         explicit_override = bool(settings_override and cl in settings_override)
-        sp = (settings_override or {}).get(cl) or _settings_path(cl)
+        raw_sp = (settings_override or {}).get(cl) or _settings_path(cl)
         if skip_missing_clients and not explicit_override:
-            if not sp.exists() and not sp.is_symlink() and not sp.parent.exists():
-                targets.append((cl, sp, True))
+            if not raw_sp.exists() and not raw_sp.is_symlink() and not raw_sp.parent.exists():
+                targets.append((cl, raw_sp, True))
                 continue
-        canon_sp = _canonical_settings_target(sp)
-        if canon_sp in seen_canon:
+        canon_str = _canonical_settings_target(raw_sp)
+        if canon_str in seen_canon:
             raise SettingsWriteError(
                 "duplicate_target",
-                sp,
-                f"客户端 {seen_canon[canon_sp]} 与 {cl} 指向同一配置文件 {canon_sp}，请显式指定 --client {cl} 或 --client {seen_canon[canon_sp]} 以避免恢复日志串味。",
+                raw_sp,
+                f"客户端 {seen_canon[canon_str]} 与 {cl} 指向同一配置文件 {canon_str}，请显式指定 --client {cl} 或 --client {seen_canon[canon_str]} 以避免恢复日志串味。",
             )
-        seen_canon[canon_sp] = cl
+        seen_canon[canon_str] = cl
+        sp = Path(canon_str)
         exists_pre, data_pre, _ = _validate_and_read_settings(sp)
         meta_pre = _load_install_meta(cdir, cl, sp) if exists_pre else None
         prev_sl_pre, prev_cmd_pre, already_pre, new_cmd_pre, new_sl_pre = _build_proposed_statusline(
@@ -1712,19 +1713,21 @@ def uninstall_statusline(
     tramp = str(trampoline_path(cdir))
     extra_managed = (str(_hud_line_script()),)
 
-    # Pre-check duplicate canonical targets BEFORE acquiring locks or touching any file.
+    # Freeze canonical target Path ONCE for dedup, sorting, locking, reading, journaling, and writing
+    # so a re-pointed parent symlink can never drift onto an unrelated directory.
     target_paths: list[tuple[str, Path, str]] = []
     seen_canon: dict[str, str] = {}
     for cl in clients:
-        sp = (settings_override or {}).get(cl) or _settings_path(cl)
-        canon_sp = _canonical_settings_target(sp)
+        raw_sp = (settings_override or {}).get(cl) or _settings_path(cl)
+        canon_sp = _canonical_settings_target(raw_sp)
         if canon_sp in seen_canon:
             raise SettingsWriteError(
                 "duplicate_target",
-                sp,
+                raw_sp,
                 f"客户端 {seen_canon[canon_sp]} 与 {cl} 指向同一配置文件 {canon_sp}，请显式指定 --client {cl} 或 --client {seen_canon[canon_sp]} 后卸载。",
             )
         seen_canon[canon_sp] = cl
+        sp = Path(canon_sp)
         if sp.exists() or sp.is_symlink():
             _validate_and_read_settings(sp)
         target_paths.append((cl, sp, canon_sp))
@@ -1783,6 +1786,9 @@ def uninstall_statusline(
         entries, _ = _plan_all()
         return entries
 
+    # Guard cache_dir root safety BEFORE writing any pre-uninstall recovery snapshot into cache_dir!
+    _validate_cache_dir_root_safe(cdir)
+
     # Acquire locks for ALL deduplicated canonical targets (including currently absent paths, since locks
     # live in ~/.cache/vagaa-hud-locks/ and never create client config dirs) so a concurrently created
     # target cannot race during multi-client uninstall.
@@ -1795,12 +1801,25 @@ def uninstall_statusline(
             stack.enter_context(_settings_install_lock(sp, cache_dir=cdir))
         entries, commits = _plan_all()
         # Persist pre-uninstall recovery snapshots BEFORE the first settings.json replacement
-        # so even SIGKILL / hook timeout mid-commit leaves exact pre-uninstall originals on disk!
+        # so even SIGKILL / hook timeout mid-commit leaves exact pre-uninstall originals on disk;
+        # if snapshot preparation fails mid-way, clean up any snapshots created during this attempt.
         pre_snapshots: dict[Path, Path] = {}
-        for cl, sp, _out_text, _orig_mode, orig_bytes, _meta_p, _entry in commits:
-            rec_path = cdir / f"uninstall-recovery-{cl}-{_settings_path_key(sp)}.json"
-            model.atomic_write_text(rec_path, orig_bytes.decode("utf-8"), mode=0o600)
-            pre_snapshots[sp] = rec_path
+        created_now: list[Path] = []
+        try:
+            for cl, sp, _out_text, _orig_mode, orig_bytes, _meta_p, _entry in commits:
+                rec_path = cdir / f"uninstall-recovery-{cl}-{_settings_path_key(sp)}.json"
+                existed_before = rec_path.exists()
+                model.atomic_write_text(rec_path, orig_bytes.decode("utf-8"), mode=0o600)
+                pre_snapshots[sp] = rec_path
+                if not existed_before:
+                    created_now.append(rec_path)
+        except Exception:
+            for orphan_p in reversed(created_now):
+                try:
+                    os.unlink(orphan_p)
+                except OSError:
+                    pass
+            raise
         written: list[tuple[str, Path, bytes, int]] = []
         failed_sp: Path | None = None
         try:
@@ -2556,13 +2575,15 @@ def main(argv: list[str] | None = None) -> int:
     # Hard-block any cache dir overlapping user PATH bin dirs BEFORE any directory creation / chmod / write;
     # run trampoline foreign-command validation ONLY on commands that write cache trampolines (`install --apply`)
     # so unrelated trampoline issues NEVER block `web/desktop --stop|--status`, `show`, or `doctor`!
-    if args.cmd in ("off", "mini", "ribbon", "drawer", "auto", "theme", "demo", "wake", "desktop", "web", "install", "sync"):
-        want_json = (args.cmd == "install") or bool(getattr(args, "json", False))
-        is_companion_ctrl = args.cmd in ("desktop", "web") and (
-            bool(getattr(args, "stop", False)) or bool(getattr(args, "status", False))
+    if args.cmd in ("off", "mini", "ribbon", "drawer", "auto", "theme", "demo", "wake", "desktop", "web", "install", "uninstall", "sync"):
+        want_json = (args.cmd in ("install", "uninstall")) or bool(getattr(args, "json", False))
+        is_root_only_guard = (args.cmd == "uninstall") or (
+            args.cmd in ("desktop", "web") and (
+                bool(getattr(args, "stop", False)) or bool(getattr(args, "status", False))
+            )
         )
         try:
-            if is_companion_ctrl:
+            if is_root_only_guard:
                 _validate_cache_dir_root_safe(cdir)
             else:
                 _validate_cache_dir_no_path_overlap(cdir)

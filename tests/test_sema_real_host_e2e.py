@@ -773,6 +773,65 @@ class TestSemaRealHostAndInstallHardening(unittest.TestCase):
                 self.assertEqual(model.load_active_scope_id(cdir_ws), expected_clean_scope)
                 # Ensure recovery snapshot persisted BEFORE first replacement matches byte-for-byte!
                 self.assertEqual(rec_file.read_bytes(), rb_c1_orig_bytes)
+
+                # 14. hud-wake.sh rejects embedded newline in URL (zero scope created!) and accepts mixed-case scheme + `@` in proxy path!
+                cdir_nl = base / "cache-nl-wake"
+                env_nl = _clean_env(
+                    {
+                        "VAGAA_HUD_CACHE_DIR": str(cdir_nl),
+                        "SEMA_PLUGIN_ROOT": str(PLUGIN_DIR),
+                        "SEMA_PLUGIN_OPTION_MEDIA_MCP_URL": "http://127.0.0.1:1/mcp\nspoofed-tok",
+                        "SEMA_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "real-tok",
+                        "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": "http://127.0.0.1:1/mcp\nspoofed-tok",
+                        "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "real-tok",
+                    }
+                )
+                r_nl = subprocess.run(
+                    ["bash", str(SCRIPTS / "hud-wake.sh"), "wake"],
+                    input="{}",
+                    env=env_nl,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(r_nl.returncode, 0)
+                self.assertFalse((cdir_nl / "scopes").exists())
+
+                # Mixed-case scheme (HTTP://) works identically on foreground wake
+                cdir_mc = base / "cache-mc-wake"
+                mc_url = "HTTP://127.0.0.1:1/mcp"
+                mc_tok = "tok-mc-999"
+                env_mc = _clean_env(
+                    {
+                        "VAGAA_HUD_CACHE_DIR": str(cdir_mc),
+                        "SEMA_PLUGIN_ROOT": str(PLUGIN_DIR),
+                        "SEMA_PLUGIN_OPTION_MEDIA_MCP_URL": mc_url,
+                        "SEMA_PLUGIN_OPTION_MEDIA_MCP_TOKEN": mc_tok,
+                        "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": mc_url,
+                        "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN": mc_tok,
+                    }
+                )
+                r_mc = subprocess.run(
+                    ["bash", str(SCRIPTS / "hud-wake.sh"), "wake"],
+                    input="{}",
+                    env=env_mc,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(r_mc.returncode, 0)
+                self.assertEqual(model.load_active_scope_id(cdir_mc), model.compute_scope_id(mc_url, mc_tok))
+
+                # 15. uninstall_statusline rejects unsafe cache_dir=HOME BEFORE touching HOME perms or settings!
+                os.chmod(home, 0o755)
+                with self.assertRaises(ValueError):
+                    cli.uninstall_statusline(
+                        clients=["claude"],
+                        apply=True,
+                        settings_override={"claude": cc_set},
+                        cache_dir=home,
+                    )
+                self.assertEqual(stat.S_IMODE(os.stat(home).st_mode), 0o755)
             finally:
                 if old_home is None:
                     os.environ.pop("HOME", None)
