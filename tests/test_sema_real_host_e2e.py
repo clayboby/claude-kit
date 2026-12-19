@@ -606,19 +606,159 @@ class TestSemaRealHostAndInstallHardening(unittest.TestCase):
                     _, _, _, bad_agy = creds._read_host_env_credentials(scrub_env=False)
                     self.assertTrue(bad_agy)
 
-                    # SEMA_CONFIG_DIR override without endpoint.json refuses unbound URL discovery
+                    # SEMA_CONFIG_DIR / CLAUDE_CONFIG_DIR override without endpoint.json refuses unbound URL discovery
+                    # First prove positive baseline with real `pluginOptions` schema in default ~/.sema/settings.json + legacy token file!
+                    def_sema = home / ".sema"
+                    def_sema.mkdir(exist_ok=True)
+                    (def_sema / "settings.json").write_text(
+                        json.dumps({"pluginOptions": {"vagaa-media": {"media_mcp_url": "https://default.example.com/mcp"}}}),
+                        encoding="utf-8",
+                    )
+                    leg_cred_dir = base / "legacy-cred-cfg"
+                    leg_cred_dir.mkdir()
+                    tok_file = leg_cred_dir / "token"
+                    tok_file.write_text("legacy-unbound-tok\n", encoding="utf-8")
+                    os.chmod(tok_file, 0o600)
+
+                    # Positive baseline: NO override -> resolves default ~/.sema/settings.json URL + legacy token
+                    os.environ.clear()
+                    os.environ.update(
+                        _clean_env(
+                            {
+                                "HOME": str(home),
+                                "VAGAA_MEDIA_DISABLE_KEYCHAIN": "1",
+                            }
+                        )
+                    )
+                    u_base, t_base, src_base = creds.resolve_credentials(config_dir=leg_cred_dir, allow_keychain=False)
+                    self.assertEqual(u_base, "https://default.example.com/mcp")
+                    self.assertEqual(t_base, "legacy-unbound-tok")
+                    self.assertEqual(src_base, "file-0600")
+
+                    # With SEMA_CONFIG_DIR override pointing at another gateway, resolve_credentials MUST refuse unbound pairing!
                     alt_sm = base / "alt-sema-creds"
                     alt_sm.mkdir()
                     (alt_sm / "settings.json").write_text(
-                        json.dumps({"env": {"SEMA_PLUGIN_OPTION_MEDIA_MCP_URL": "https://other.example.com/mcp"}}),
+                        json.dumps({"pluginOptions": {"vagaa-media": {"media_mcp_url": "https://other.example.com/mcp"}}}),
                         encoding="utf-8",
                     )
                     os.environ.clear()
-                    os.environ.update(_clean_env({"HOME": str(home), "SEMA_CONFIG_DIR": str(alt_sm)}))
-                    self.assertEqual(creds.load_configured_url(config_dir=base / "empty-cred-cfg"), "")
+                    os.environ.update(
+                        _clean_env(
+                            {
+                                "HOME": str(home),
+                                "SEMA_CONFIG_DIR": str(alt_sm),
+                                "VAGAA_MEDIA_DISABLE_KEYCHAIN": "1",
+                            }
+                        )
+                    )
+                    self.assertEqual(creds.load_configured_url(config_dir=leg_cred_dir), "")
+                    u_ovr, t_ovr, src_ovr = creds.resolve_credentials(config_dir=leg_cred_dir, allow_keychain=False)
+                    self.assertEqual((u_ovr, t_ovr, src_ovr), ("", "", "none"))
+
+                    # Explicit bound endpoint.json STILL works even when SEMA_CONFIG_DIR is overridden!
+                    bound_dir = base / "bound-cred-cfg"
+                    creds.save_credentials_to_keychain(
+                        "https://bound.example.com/mcp",
+                        "bound-tok-999",
+                        config_dir=bound_dir,
+                        use_keychain=False,
+                    )
+                    u_bnd, t_bnd, src_bnd = creds.resolve_credentials(config_dir=bound_dir, allow_keychain=False)
+                    self.assertEqual(u_bnd, "https://bound.example.com/mcp")
+                    self.assertEqual(t_bnd, "bound-tok-999")
+                    self.assertEqual(src_bnd, "file-0600")
                 finally:
                     os.environ.clear()
                     os.environ.update(old_env)
+
+                # 11. CRLF file > 2 MiB raw bytes (even if LF-normalized < 2 MiB) MUST be rejected by raw-byte validator!
+                crlf_dir = base / "crlf-cfg"
+                crlf_dir.mkdir()
+                crlf_set = crlf_dir / "settings.json"
+                # 120,000 CRLF lines of `"a":1` -> raw > 2 MiB, LF-stripped < 2 MiB
+                lines_payload = [f'"{i:06d}":1,' for i in range(172000)]
+                lines_payload[-1] = lines_payload[-1].rstrip(",")
+                crlf_raw = ("{\r\n" + "\r\n".join(lines_payload) + "\r\n}\r\n").encode("utf-8")
+                self.assertGreater(len(crlf_raw), cli._MAX_SETTINGS_BYTES)
+                self.assertLess(len(crlf_raw.replace(b"\r\n", b"\n")), cli._MAX_SETTINGS_BYTES)
+                crlf_set.write_bytes(crlf_raw)
+                with self.assertRaises(cli.SettingsWriteError) as ctx_crlf:
+                    cli._validate_and_read_settings_raw(crlf_set)
+                self.assertEqual(ctx_crlf.exception.code, "file_too_large")
+
+                # 12. Fault injection: 2nd client write fails AND rollback of 1st client also fails -> raises rollback_failed + saves recovery snapshot!
+                rb_c1_dir = base / "rb-c1"
+                rb_c1_dir.mkdir()
+                rb_c1 = rb_c1_dir / "settings.json"
+                rb_c1.write_text('{"id": 1}\n', encoding="utf-8")
+                rb_c2_dir = base / "rb-c2"
+                rb_c2_dir.mkdir()
+                rb_c2 = rb_c2_dir / "settings.json"
+                rb_c2.write_text('{"id": 2}\n', encoding="utf-8")
+                cdir_rb = base / "cache-rb"
+                cli.install_statusline(
+                    clients=["claude", "sema"],
+                    apply=True,
+                    settings_override={"claude": rb_c1, "sema": rb_c2},
+                    cache_dir=cdir_rb,
+                )
+                real_aw_u = cli._atomic_write_user_settings
+                calls_rb = {"n": 0}
+
+                def _fail_second_and_rollback(path: Path, text: str | bytes, *, mode: int = 0o600) -> None:
+                    calls_rb["n"] += 1
+                    if calls_rb["n"] == 1:
+                        return real_aw_u(path, text, mode=mode)
+                    raise OSError("ENOSPC simulated disk full")
+
+                from unittest import mock as _mock
+
+                with _mock.patch.object(cli, "_atomic_write_user_settings", side_effect=_fail_second_and_rollback):
+                    with self.assertRaises(cli.SettingsWriteError) as ctx_rb:
+                        cli.uninstall_statusline(
+                            clients=["claude", "sema"],
+                            apply=True,
+                            settings_override={"claude": rb_c1, "sema": rb_c2},
+                            cache_dir=cdir_rb,
+                        )
+                self.assertEqual(ctx_rb.exception.code, "rollback_failed")
+                self.assertIn("回滚失败", str(ctx_rb.exception))
+                rec_file = cdir_rb / f"uninstall-recovery-claude-{cli._settings_path_key(rb_c1)}.json"
+                self.assertTrue(rec_file.exists())
+
+                # 13. hud-wake.sh normalizes identical trailing-whitespace dual-prefix token to match syncd scope_id!
+                cdir_ws = base / "cache-ws-wake"
+                ws_url = "http://127.0.0.1:8150/mcp "
+                ws_tok = "tok-ws-1234 "
+                env_ws = _clean_env(
+                    {
+                        "VAGAA_HUD_CACHE_DIR": str(cdir_ws),
+                        "SEMA_PLUGIN_ROOT": str(PLUGIN_DIR),
+                        "SEMA_PLUGIN_OPTION_MEDIA_MCP_URL": ws_url,
+                        "SEMA_PLUGIN_OPTION_MEDIA_MCP_TOKEN": ws_tok,
+                        "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": ws_url,
+                        "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN": ws_tok,
+                    }
+                )
+                wake_ev = json.dumps(
+                    {
+                        "hook_event_name": "PostToolUse",
+                        "tool_name": "mcp__plugin_vagaa-media_media__image_submit",
+                        "tool_response": {"job_id": "img-ws01", "status": "queued"},
+                    }
+                )
+                r_ws = subprocess.run(
+                    ["bash", str(SCRIPTS / "hud-wake.sh")],
+                    input=wake_ev,
+                    env=env_ws,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(r_ws.returncode, 0, r_ws.stderr)
+                expected_clean_scope = model.compute_scope_id(ws_url.strip(), ws_tok.strip())
+                self.assertTrue((cdir_ws / "scopes" / expected_clean_scope).is_dir())
             finally:
                 if old_home is None:
                     os.environ.pop("HOME", None)

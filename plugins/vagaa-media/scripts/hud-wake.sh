@@ -156,25 +156,40 @@ elif [ "$_active_count" -eq 1 ]; then
 fi
 unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok _has_claude _has_sema _has_agy _sema_host_hint _active_count
 
-# Require a valid configured gateway URL to compute a strict non-secret scope id
+# Normalize URL & token identically to creds.validate_gateway_url / creds.validate_token
+# AFTER raw dual-prefix equality passes so foreground scope_id matches background syncd 1:1.
 SCOPE_ID=""
+CLEAN_URL=""
 if [ -n "$URL" ]; then
-  SCOPE_ID="$(
+  _norm_out="$(
     builtin printf '%s\n%s\n' "$URL" "$token" \
     | python3 -I -B -c '
 import sys
 sys.path.insert(0, sys.argv[1])
-from hud import model
-u = sys.stdin.readline().rstrip("\n")
-t = sys.stdin.readline().rstrip("\n")
-print(model.compute_scope_id(u, t))
+from hud import creds, model
+raw_u = sys.stdin.readline().rstrip("\n")
+raw_t = sys.stdin.readline().rstrip("\n")
+try:
+    clean_u = creds.validate_gateway_url(raw_u)
+except Exception:
+    sys.exit(0)
+clean_t = creds.validate_token(raw_t)
+if not clean_u or not clean_t:
+    sys.exit(0)
+print(clean_u)
+print(model.compute_scope_id(clean_u, clean_t))
 ' "$PLUGIN_ROOT" 2>/dev/null || true
   )"
+  CLEAN_URL="$(builtin printf '%s\n' "$_norm_out" | sed -n '1p')"
+  SCOPE_ID="$(builtin printf '%s\n' "$_norm_out" | sed -n '2p')"
+  unset -v _norm_out
 fi
-if [ -z "$SCOPE_ID" ]; then
-  unset -v URL token SCOPE_ID
+if [ -z "$SCOPE_ID" ] || [ -z "$CLEAN_URL" ]; then
+  unset -v URL token CLEAN_URL SCOPE_ID
   exit 0
 fi
+URL="$CLEAN_URL"
+unset -v CLEAN_URL
 
 # 1. PostToolUse ONLY projects into its own scope dir and NEVER switches active-scope!
 EVENT_KIND="post"

@@ -1119,9 +1119,9 @@ def _user_settings_lock_dir() -> Path:
     return model.ensure_secure_dir(cache_parent / "vagaa-hud-locks")
 
 
-def _atomic_write_user_settings(path: Path, text: str, *, mode: int) -> None:
+def _atomic_write_user_settings(path: Path, text: str | bytes, *, mode: int) -> None:
     """Atomically write user settings.json preserving existing parent dir permissions and file mode."""
-    raw = text.encode("utf-8")
+    raw = text if isinstance(text, (bytes, bytearray)) else text.encode("utf-8")
     if len(raw) > _MAX_SETTINGS_BYTES:
         raise SettingsWriteError(
             "file_too_large",
@@ -1159,17 +1159,17 @@ def _atomic_write_user_settings(path: Path, text: str, *, mode: int) -> None:
         raise
 
 
-def _validate_and_read_settings(sp: Path) -> tuple[bool, dict[str, Any], int]:
-    """Pre-validate `settings.json` BEFORE creating any backup or lock file.
+def _validate_and_read_settings_raw(sp: Path) -> tuple[bool, dict[str, Any], int, bytes]:
+    """Pre-validate `settings.json` on raw bytes BEFORE creating any backup or lock file.
 
-    Returns `(exists, data_dict, preserved_file_mode)`.
-    Raises `SettingsWriteError` (a `ValueError` subclass) with human-readable guidance on symlink,
-    non-regular file, foreign owner, or malformed JSON / JSONC (comments / trailing commas).
+    Returns `(exists, data_dict, preserved_file_mode, raw_bytes)`.
+    Checks `os.fstat(rfd)` and raw byte length before UTF-8 decoding so CRLF files
+    cannot bypass `_MAX_SETTINGS_BYTES` and rollback reuses the exact verified snapshot.
     """
     try:
         st = os.lstat(sp)
     except FileNotFoundError:
-        return (False, {}, 0o600)
+        return (False, {}, 0o600, b"")
     except OSError as exc:
         raise SettingsWriteError("stat_failed", sp, f"无法读取配置文件状态：{sp}（{exc}）") from exc
 
@@ -1191,11 +1191,19 @@ def _validate_and_read_settings(sp: Path) -> tuple[bool, dict[str, Any], int]:
     except OSError as exc:
         raise SettingsWriteError("read_failed", sp, f"无法打开配置文件 {sp}（{exc}）") from exc
     try:
-        with os.fdopen(rfd, "r", encoding="utf-8") as fh:
+        fst = os.fstat(rfd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != os.getuid():
+            raise SettingsWriteError("unsafe_settings", sp, f"配置文件 {sp} 状态异常，已拒绝修改。")
+        if fst.st_size > _MAX_SETTINGS_BYTES:
+            raise SettingsWriteError("file_too_large", sp, f"配置文件 {sp} 超过 2 MiB 安全上限（{fst.st_size} bytes），已拒绝修改。")
+        orig_mode = stat.S_IMODE(fst.st_mode) or 0o600
+        with os.fdopen(rfd, "rb") as fh:
             rfd = -1
-            raw = fh.read(2 * 1024 * 1024 + 1)
-    except (OSError, UnicodeDecodeError) as exc:
-        raise SettingsWriteError("read_failed", sp, f"配置文件 {sp} 读取失败或非 UTF-8 编码（{exc}）") from exc
+            raw_bytes = fh.read(_MAX_SETTINGS_BYTES + 1)
+    except SettingsWriteError:
+        raise
+    except OSError as exc:
+        raise SettingsWriteError("read_failed", sp, f"配置文件 {sp} 读取失败（{exc}）") from exc
     finally:
         if rfd >= 0:
             try:
@@ -1203,10 +1211,14 @@ def _validate_and_read_settings(sp: Path) -> tuple[bool, dict[str, Any], int]:
             except OSError:
                 pass
 
-    if len(raw.encode("utf-8")) > _MAX_SETTINGS_BYTES:
+    if len(raw_bytes) > _MAX_SETTINGS_BYTES:
         raise SettingsWriteError("file_too_large", sp, f"配置文件 {sp} 超过 2 MiB 安全上限，已拒绝修改。")
+    try:
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SettingsWriteError("read_failed", sp, f"配置文件 {sp} 非有效 UTF-8 编码（{exc}）") from exc
     if not raw.strip():
-        return (True, {}, orig_mode)
+        return (True, {}, orig_mode, raw_bytes)
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -1218,7 +1230,12 @@ def _validate_and_read_settings(sp: Path) -> tuple[bool, dict[str, Any], int]:
         ) from exc
     if not isinstance(data, dict):
         raise SettingsWriteError("invalid_json", sp, f"配置文件 {sp} 顶层必须是 JSON 对象（{{...}}），已拒绝修改。")
-    return (True, data, orig_mode)
+    return (True, data, orig_mode, raw_bytes)
+
+
+def _validate_and_read_settings(sp: Path) -> tuple[bool, dict[str, Any], int]:
+    exists, data, orig_mode, _raw_bytes = _validate_and_read_settings_raw(sp)
+    return (exists, data, orig_mode)
 
 
 def _is_verified_trampoline_file(path_str: str) -> bool:
@@ -1435,6 +1452,59 @@ def _build_proposed_statusline(
     return (prev_sl, prev_cmd, already_managed, new_cmd, new_sl)
 
 
+def _build_install_journal(
+    *,
+    client: str,
+    settings_path: Path,
+    prev_sl: Any,
+    prev_cmd: str | None,
+    already_managed: bool,
+    new_cmd: str,
+    meta_doc: dict[str, Any] | None,
+) -> tuple[dict[str, Any], str, str]:
+    """Construct the exact install journal and both serialized pending/committed payloads (including trailing LF).
+
+    Raises `SettingsWriteError('journal_too_large', ...)` if either state exceeds `_MAX_INSTALL_META_BYTES`.
+    """
+    meta_matches = _meta_matches_current_command(meta_doc, prev_cmd)
+    meta_has_orig = bool(
+        meta_matches
+        and meta_doc is not None
+        and "original_statusLine" in meta_doc
+        and meta_doc.get("has_original_statusLine", True) is True
+    )
+    if already_managed and meta_has_orig:
+        orig_sl = meta_doc["original_statusLine"]
+        has_orig = True
+    elif not already_managed:
+        orig_sl = prev_sl
+        has_orig = True
+    else:
+        orig_sl = None
+        has_orig = False
+    journal: dict[str, Any] = {
+        "schema_version": 4,
+        "client": client,
+        "settings_path": _canonical_settings_target(settings_path),
+        "state": "pending",
+        "installed_command": new_cmd,
+        "previous_installed_command": prev_cmd if already_managed else None,
+        "original_statusLine": orig_sl,
+        "has_original_statusLine": has_orig,
+    }
+    pending_text = json.dumps(journal, ensure_ascii=False) + "\n"
+    journal_committed = dict(journal, state="committed")
+    committed_text = json.dumps(journal_committed, ensure_ascii=False) + "\n"
+    max_len = max(len(pending_text.encode("utf-8")), len(committed_text.encode("utf-8")))
+    if max_len > _MAX_INSTALL_META_BYTES:
+        raise SettingsWriteError(
+            "journal_too_large",
+            settings_path,
+            f"恢复日志将超过安全上限（{max_len} bytes > {_MAX_INSTALL_META_BYTES} bytes），已拒绝修改以保证可完整卸载恢复。",
+        )
+    return (journal, pending_text, committed_text)
+
+
 def install_statusline(
     *,
     clients: list[str],
@@ -1485,25 +1555,15 @@ def install_statusline(
                 sp,
                 f"安装后的配置文件 {sp} 将超过 2 MiB 安全上限（{len(serialized_pre)} bytes），已拒绝修改且未生成备份或日志。",
             )
-        journal_probe = json.dumps(
-            {
-                "schema_version": 4,
-                "client": cl,
-                "settings_path": canon_sp,
-                "state": "committed",
-                "installed_command": new_cmd_pre,
-                "previous_installed_command": prev_cmd_pre if already_pre else None,
-                "original_statusLine": prev_sl_pre,
-                "has_original_statusLine": True,
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
-        if len(journal_probe) > _MAX_INSTALL_META_BYTES:
-            raise SettingsWriteError(
-                "journal_too_large",
-                sp,
-                f"恢复日志将超过安全上限（{len(journal_probe)} bytes），已拒绝修改以保证可完整卸载恢复。",
-            )
+        _build_install_journal(
+            client=cl,
+            settings_path=sp,
+            prev_sl=prev_sl_pre,
+            prev_cmd=prev_cmd_pre,
+            already_managed=already_pre,
+            new_cmd=new_cmd_pre,
+            meta_doc=meta_pre,
+        )
         targets.append((cl, sp, False))
 
     if apply:
@@ -1562,6 +1622,16 @@ def install_statusline(
                         sp,
                         f"安装后的配置文件 {sp} 将超过 2 MiB 安全上限，已拒绝修改且未生成备份或日志。",
                     )
+                # Re-validate exact journal bytes under lock BEFORE creating backup or mutating settings.json!
+                _journal, pending_text, committed_text = _build_install_journal(
+                    client=cl,
+                    settings_path=sp,
+                    prev_sl=prev_sl,
+                    prev_cmd=prev_cmd,
+                    already_managed=already_managed,
+                    new_cmd=new_cmd,
+                    meta_doc=meta_doc,
+                )
                 if not sp.parent.exists():
                     sp.parent.mkdir(parents=True, exist_ok=True)
                 if exists and not already_managed:
@@ -1571,38 +1641,11 @@ def install_statusline(
 
                 # M7: Write recoverable per-target pre-commit journal BEFORE writing settings.json!
                 meta_p = _install_meta_path(cdir, cl, sp)
-                meta_matches = _meta_matches_current_command(meta_doc, prev_cmd)
-                meta_has_orig = bool(
-                    meta_matches
-                    and meta_doc is not None
-                    and "original_statusLine" in meta_doc
-                    and meta_doc.get("has_original_statusLine", True) is True
-                )
-                if already_managed and meta_has_orig:
-                    orig_sl = meta_doc["original_statusLine"]
-                    has_orig = True
-                elif not already_managed:
-                    orig_sl = prev_sl
-                    has_orig = True
-                else:
-                    orig_sl = None
-                    has_orig = False
-                journal: dict[str, Any] = {
-                    "schema_version": 4,
-                    "client": cl,
-                    "settings_path": _canonical_settings_target(sp),
-                    "state": "pending",
-                    "installed_command": new_cmd,
-                    "previous_installed_command": prev_cmd if already_managed else None,
-                    "original_statusLine": orig_sl,
-                    "has_original_statusLine": has_orig,
-                }
-                model.atomic_write_text(meta_p, json.dumps(journal, ensure_ascii=False) + "\n", mode=0o600)
+                model.atomic_write_text(meta_p, pending_text, mode=0o600)
 
                 _atomic_write_user_settings(sp, new_text, mode=orig_mode)
 
-                journal["state"] = "committed"
-                model.atomic_write_text(meta_p, json.dumps(journal, ensure_ascii=False) + "\n", mode=0o600)
+                model.atomic_write_text(meta_p, committed_text, mode=0o600)
                 if matched_meta_p is not None and matched_meta_p != meta_p:
                     try:
                         os.unlink(matched_meta_p)
@@ -1648,14 +1691,14 @@ def uninstall_statusline(
             _validate_and_read_settings(sp)
         target_paths.append((cl, sp, canon_sp))
 
-    def _plan_all() -> tuple[list[dict[str, Any]], list[tuple[Path, str, int, bytes, Path | None, dict[str, Any]]]]:
+    def _plan_all() -> tuple[list[dict[str, Any]], list[tuple[str, Path, str, int, bytes, Path | None, dict[str, Any]]]]:
         entries: list[dict[str, Any]] = []
-        commits: list[tuple[Path, str, int, bytes, Path | None, dict[str, Any]]] = []
+        commits: list[tuple[str, Path, str, int, bytes, Path | None, dict[str, Any]]] = []
         for cl, sp, _canon in target_paths:
             if not sp.exists() and not sp.is_symlink():
                 entries.append({"client": cl, "path": str(sp), "status": "missing", "applied": False})
                 continue
-            _exists, data, orig_mode = _validate_and_read_settings(sp)
+            _exists, data, orig_mode, orig_bytes = _validate_and_read_settings_raw(sp)
             prev_sl = data.get("statusLine")
             prev_cmd = prev_sl.get("command") if isinstance(prev_sl, dict) else ""
             meta_doc, matched_meta_p = _load_install_meta_with_path(cdir, cl, sp)
@@ -1695,37 +1738,55 @@ def uninstall_statusline(
                 )
             entry = {"client": cl, "path": str(sp), "previous": prev_sl, "restored": restored, "applied": False}
             entries.append(entry)
-            orig_bytes = sp.read_bytes()
-            commits.append((sp, out_text, orig_mode, orig_bytes, matched_meta_p, entry))
+            commits.append((cl, sp, out_text, orig_mode, orig_bytes, matched_meta_p, entry))
         return (entries, commits)
 
     if not apply:
         entries, _ = _plan_all()
         return entries
 
-    # Acquire ALL necessary locks in deterministic canonical-path order so multi-client uninstall is atomic & deadlock-free.
+    # Acquire locks for ALL deduplicated canonical targets (including currently absent paths, since locks
+    # live in ~/.cache/vagaa-hud-locks/ and never create client config dirs) so a concurrently created
+    # target cannot race during multi-client uninstall.
     with ExitStack() as stack:
         lock_targets = sorted(
-            [(canon_sp, sp) for _cl, sp, canon_sp in target_paths if sp.exists() or sp.is_symlink()],
+            [(canon_sp, sp) for _cl, sp, canon_sp in target_paths],
             key=lambda item: item[0],
         )
         for _canon, sp in lock_targets:
             stack.enter_context(_settings_install_lock(sp, cache_dir=cdir))
         entries, commits = _plan_all()
-        written: list[tuple[Path, bytes, int]] = []
+        written: list[tuple[str, Path, bytes, int]] = []
+        failed_sp: Path | None = None
         try:
-            for sp, out_text, orig_mode, orig_bytes, _meta_p, _entry in commits:
+            for cl, sp, out_text, orig_mode, orig_bytes, _meta_p, _entry in commits:
+                failed_sp = sp
                 _atomic_write_user_settings(sp, out_text, mode=orig_mode)
-                written.append((sp, orig_bytes, orig_mode))
-        except Exception:
-            for sp_rb, orig_rb, mode_rb in reversed(written):
+                written.append((cl, sp, orig_bytes, orig_mode))
+        except Exception as primary_exc:
+            rollback_failures: list[str] = []
+            for cl_rb, sp_rb, orig_rb, mode_rb in reversed(written):
                 try:
-                    _atomic_write_user_settings(sp_rb, orig_rb.decode("utf-8"), mode=mode_rb)
-                except Exception:
-                    pass
+                    _atomic_write_user_settings(sp_rb, orig_rb, mode=mode_rb)
+                except Exception as rb_exc:
+                    recovery_note = ""
+                    try:
+                        rec_path = cdir / f"uninstall-recovery-{cl_rb}-{_settings_path_key(sp_rb)}.json"
+                        model.atomic_write_text(rec_path, orig_rb.decode("utf-8"), mode=0o600)
+                        recovery_note = f"（卸载前原文件快照已保存至 {rec_path}）"
+                    except Exception:
+                        recovery_note = "（未能落盘备份快照）"
+                    rollback_failures.append(f"{sp_rb}: 回滚失败（{rb_exc}）{recovery_note}")
+            if rollback_failures:
+                raise SettingsWriteError(
+                    "rollback_failed",
+                    failed_sp or target_paths[0][1],
+                    f"卸载写入 {failed_sp} 失败（{primary_exc}），且以下先前已写目标回滚失败："
+                    + "；".join(rollback_failures),
+                ) from primary_exc
             raise
         # Delete matched journals ONLY after ALL target settings files succeeded!
-        for _sp, _out_text, _orig_mode, _orig_bytes, matched_meta_p, entry in commits:
+        for _cl, _sp, _out_text, _orig_mode, _orig_bytes, matched_meta_p, entry in commits:
             if matched_meta_p is not None:
                 try:
                     os.unlink(matched_meta_p)
