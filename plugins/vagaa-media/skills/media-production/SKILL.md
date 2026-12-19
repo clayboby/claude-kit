@@ -45,4 +45,5 @@ Specialists (invoke by listed skill name; loading core does not load them): `ima
 
 ## 4. Jobs, Presets & Admin Tools
 - `jobs_list(limit, service, status)` (`service`: video/image/music/tts/workflow/shot/embed), `presets_list(brief=true|false)` (read brief first), `job_cancel(job_id)` (check `cancelled`/`cancelling`), `creative_params`.
+- **Live HUD & Web Monitor:** `/vagaa-media:hud` (verbatim terminal panel, never summarize), `/vagaa-media:hud web` (one-click non-blocking browser darkroom monitor), `/vagaa-media:hud mini|bar|off` (or zero-token `vagaa-hud` CLI in any terminal).
 - **Admin / batch / cloud-gated tools:** If this session exposes (or the user asks for) any `ops_*`, `prompt_asset_*`, `asset_rate`, `job_recover`, `embed_batch_*`, `compliance_*`, `voice_enroll`, or `lipsync`, **MUST read `../_shared/admin-ops.md`** before calling.
