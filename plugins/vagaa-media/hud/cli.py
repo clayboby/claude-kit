@@ -1473,12 +1473,12 @@ def _load_install_meta_with_path(cache_dir: Path, client: str, settings_path: Pa
     scoped_path = _install_meta_path(cache_dir, client, settings_path)
     legacy_path = _install_meta_path(cache_dir, client, None)
     for cand, is_legacy in ((scoped_path, False), (legacy_path, True)):
-        raw = model.read_regular_file(cand, max_bytes=_MAX_INSTALL_META_BYTES)
-        if not raw:
+        raw_bytes = _read_current_bytes_nofollow(cand, max_bytes=_MAX_INSTALL_META_BYTES)
+        if raw_bytes is None:
             continue
         try:
-            doc = json.loads(raw)
-        except ValueError:
+            doc = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
             continue
         if not isinstance(doc, dict):
             continue
@@ -1837,6 +1837,7 @@ def install_statusline(
                     wr_rb = rec["new_bytes"]
                     mp_rb = rec["meta_p"]
                     prev_mp_rb = rec["prev_meta_bytes"]
+                    settings_rb_ok = True
                     if rec["settings_written"]:
                         try:
                             if ex_rb:
@@ -1846,16 +1847,20 @@ def install_statusline(
                                     raise SettingsWriteError("concurrent_modification", sp_rb, "写入后已被外部进程修改")
                                 os.unlink(sp_rb)
                         except Exception as rb_exc:
+                            settings_rb_ok = False
                             rec_note = ""
                             if ex_rb:
                                 try:
                                     rp = cdir / f"install-recovery-{cl_rb}-{_settings_path_key(sp_rb)}-{tx_id}.json"
                                     model.atomic_write_text(rp, orig_rb.decode("utf-8"), mode=0o600)
                                     rec_note = f"（安装前原文件快照已保存至 {rp}）"
-                                except Exception:
-                                    pass
-                            rb_errors.append(f"{sp_rb}: 配置回滚失败（{rb_exc}）{rec_note}")
-                    if rec["meta_touched"]:
+                                except Exception as snap_exc:
+                                    rec_note = f"（未能保存恢复快照：{snap_exc}）"
+                            rb_errors.append(f"{sp_rb}: 配置回滚失败（{rb_exc}，已保留恢复日志 {mp_rb}）{rec_note}")
+                    # Revert/remove journal ONLY when settings rollback succeeded (or settings was never written);
+                    # if settings remains installed after rollback failure, keep the matching pending journal so
+                    # a subsequent uninstall can still restore original_statusLine!
+                    if rec["meta_touched"] and settings_rb_ok:
                         try:
                             if prev_mp_rb is not None:
                                 model.atomic_write_text(mp_rb, prev_mp_rb.decode("utf-8"), mode=0o600)
