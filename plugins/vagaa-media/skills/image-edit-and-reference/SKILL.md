@@ -1,9 +1,9 @@
 ---
 name: image-edit-and-reference
 description: MUST load BEFORE editing, cutting out, upscaling, or referencing existing images/videos (image_edit, image_upscale, character_swap, motion_animate, asset_upload). 触发：改图、修图、抠图、放大、换背景、换人、动作迁移、参考图、上传。纯文生新图或写代码不加载。
-verified_against: media-mcp 0.9.71 (2026-12-18)
+verified_against: media-mcp 0.9.75 (2026-12-19)
 shared_facts: ../_shared/cluster-facts.md
-shared_facts_sha256: c158c700baeffe0f0a10055125f2fbe371a9c1c4bed6138a6771479a1a70f015
+shared_facts_sha256: 55298ca902924da9b94d954aad5bcb7abb922b07be838a0dd51fdf323cdbd460
 when_to_use: 改已有图/视频、抠图、放大、换人、动作迁移或上传参考图时必须先加载；文生新图或写代码不加载。
 ---
 # Images, References and Identity — Gateway Contracts

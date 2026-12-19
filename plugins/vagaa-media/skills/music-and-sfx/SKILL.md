@@ -1,9 +1,9 @@
 ---
 name: music-and-sfx
 description: MUST load BEFORE making BGM, SFX/ambience, vocal songs/covers (YuE2), beat cuts, or loudness mix (music_submit, beat_grid, beat_cut, video_audio_level). 触发：配乐、BGM、音效、写歌、唱出来、翻唱、卡点、混音。旁白(tts)或写代码不加载。
-verified_against: media-mcp 0.9.71 (2026-12-18)
+verified_against: media-mcp 0.9.75 (2026-12-19)
 shared_facts: ../_shared/cluster-facts.md
-shared_facts_sha256: c158c700baeffe0f0a10055125f2fbe371a9c1c4bed6138a6771479a1a70f015
+shared_facts_sha256: 55298ca902924da9b94d954aad5bcb7abb922b07be838a0dd51fdf323cdbd460
 when_to_use: 背景音乐、音效、有人声歌曲/翻唱、节拍卡点或混音拉平时加载；人声旁白(tts)或写代码不加载。
 ---
 # Music, Songs, SFX & Mixing (YuE2 + ACE-Step + Stable Audio 3, GB10 Nodes)

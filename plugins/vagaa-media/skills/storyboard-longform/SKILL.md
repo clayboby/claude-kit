@@ -1,9 +1,9 @@
 ---
 name: storyboard-longform
 description: MUST load BEFORE multi-shot/long video (>15s)—plan & confirm new briefs via storyboard_plan, or render/resume approved plan_id/run_id. 触发：分镜、镜头表、长视频、短片、宣传片、MV、剧本、开拍、续拍。单镜或写代码不加载。
-verified_against: media-mcp 0.9.71 (2026-12-18)
+verified_against: media-mcp 0.9.75 (2026-12-19)
 shared_facts: ../_shared/cluster-facts.md
-shared_facts_sha256: c158c700baeffe0f0a10055125f2fbe371a9c1c4bed6138a6771479a1a70f015
+shared_facts_sha256: 55298ca902924da9b94d954aad5bcb7abb922b07be838a0dd51fdf323cdbd460
 when_to_use: 多镜头短片、分镜规划确认、按镜修改或导演开拍/续拍时必须先加载；单镜或写代码不加载。
 ---
 > **Plan & Confirm Before First Render:** For any new multi-shot / >15 s brief (or substantial script revision), call `storyboard_plan` and get user confirmation on the shot table, duration, cast, and set sheet BEFORE calling `storyboard_run`, `storyboard_direct`, or multi-segment `director_run`. Once a `plan_id` is approved (and unchanged)—or when resuming an existing `run_id`—proceed directly with that `plan_id` or `resume_run_id` without regenerating a new plan.
@@ -21,14 +21,14 @@ Facts (limits, timings, error codes): `../_shared/cluster-facts.md`. Single-clip
 - Inspect `plan.shots[*]` and `shot_prompts` (0.6.0 does not route storyboard prompts through `prompt_rewrite`). Fit dialogue (~3 words/s, 1 s margin), set `transition: "continue"` only for true same-place continuation, save via `storyboard_plan_update(plan_id, plan)`, re-read with `storyboard_plan_get(plan_id)`. Report `未登记说话人` / `漏登记说话人` warnings plainly to the user.
 
 ## 2. Run, Review, Resume & Deliver
-- `storyboard_run(plan_id, preset="fast", seed=<fixed>, continuity="fl2v"|"guide"|"cut", review_threshold=3.5, max_retries=2)` → `run_id`. Poll `storyboard_wait(run_id)` (`storyboard_status(run_id)` one-shot). Use `cut` for montage/multi-location; reserve `quality` for an approved `fast` plan.
+- `storyboard_run(plan_id, preset="fast", seed=<fixed>, continuity="fl2v"|"cut", review_threshold=3.5, max_retries=2)` → `run_id` (Tela `general_video` `T8`/`L8`/`R8`/`B25F-T` with 4 default guards; legacy `guide` retired). Poll `storyboard_wait(run_id)` (`storyboard_status(run_id)` one-shot). Use `cut` for montage; reserve `quality` (`B25F-T` zero-LoRA) for an approved `fast` plan.
 - Review per-shot `review_overall`, `seam_ssim`, `below_threshold`, `notes`; fix weak shots with `storyboard_plan_update`, then resume via `storyboard_run(resume_run_id=<run>)` alone (reuses unchanged completed shots; at most one resume). On `submission_unknown` / `cancel_pending` / `cancel_unconfirmed`, resolve with admin `job_recover` before resuming. Stop a film with `job_cancel(job_id=<run-…>)` (read `cancelled`, never parse `error`). Per-shot inspection: `jobs_list(service="shot")`, `video_review(source=job_id)`, `asset_get(asset_id)`.
 - Deliver: `storyboard_fetch(run_id)` → temporary `url`, per-shot clips, `asset_id` / `asset_url`, `report`. Trimming/reordering/subtitles have no MCP tool — hand over clips honestly.
 
 ## 3. Director Timeline (`director_run`)
 - Renders a multi-segment plan in one job with 22-frame motion+audio continuity (`r2v`/`v2v` run on GB10 nodes only):
   `director_run(segments=[{"prompt": "...", "seconds": 5}, ...], style="...", width=832, height=480, seed=<int>, continuity=True, idempotency_key="<plan_id>")` → `director_status(run_id)` → `director_fetch(run_id)`.
-- `style` is prefixed to every segment (keep weather/light/set-sheet inside each segment prompt — `style` is not a set). One timeline kind per plan: `t2v` may mix with `fl2v` OR `r2v`, never `fl2v`+`r2v`, and `v2v` (`source_video`) is always alone; `ref_videos` is unsupported. Single-segment director shortcut: `video_submit(prompt, preset="director_t2v")`.
+- `style` is prefixed to every segment (keep weather/light/set-sheet inside each segment prompt — `style` is not a set). One timeline kind per plan: `t2v` may mix with `fl2v` OR `r2v`, never `fl2v`+`r2v`, and `v2v` (`source_video`) is always alone; `ref_videos` is unsupported. Single clips go through `video_submit` (`draft`/`fast`/`daily`/`quality`).
 - **First-frame i2v:** A segment with only `first_frame` runs native i2v; add `last_frame` only for a target end state (made via `image_edit` of the same frame).
 - **Character table / `storyboard_direct` / packs:** When using `characters` (`@alias`, `alias: 台词`, `旁白:`), `ref_images`/`ref_audios`, `storyboard_direct`, `director_accept`, or `director_pack_*`, **MUST read `../_shared/director-guide.md`** first.
 
