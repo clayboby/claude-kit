@@ -1159,6 +1159,31 @@ def _atomic_write_user_settings(path: Path, text: str | bytes, *, mode: int) -> 
         raise
 
 
+def _read_current_bytes_nofollow(sp: Path) -> bytes | None:
+    """Read raw bytes of regular file `sp` via O_NOFOLLOW without following symlinks (None if absent)."""
+    try:
+        fd = os.open(sp, os.O_RDONLY | _O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != os.getuid() or fst.st_size > _MAX_SETTINGS_BYTES:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            return fh.read(_MAX_SETTINGS_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _validate_and_read_settings_raw(sp: Path) -> tuple[bool, dict[str, Any], int, bytes]:
     """Pre-validate `settings.json` on raw bytes BEFORE creating any backup or lock file.
 
@@ -1639,7 +1664,8 @@ def install_statusline(
 
     if apply:
         # Acquire ALL non-skipped target locks in deterministic canonical-path order BEFORE re-validating
-        # and mutating so multi-client install cannot interleave with multi-client uninstall.
+        # and mutating so multi-client install is atomic with respect to both multi-client uninstall and
+        # 2nd-client write failures (rolling back earlier clients if a later client fails).
         with ExitStack() as stack:
             lock_targets = sorted(
                 [(_canonical_settings_target(sp), sp) for _cl, sp, skipped in targets if not skipped],
@@ -1647,28 +1673,8 @@ def install_statusline(
             )
             for _canon, sp in lock_targets:
                 stack.enter_context(_settings_install_lock(sp, cache_dir=cdir))
-            # Re-validate ALL non-skipped targets under lock before mutating ANY file
-            for cl, sp, skipped in targets:
-                if skipped:
-                    continue
-                exists_lk, data_lk, _ = _validate_and_read_settings(sp)
-                meta_lk = _load_install_meta(cdir, cl, sp) if exists_lk else None
-                prev_sl_lk, prev_cmd_lk, already_lk, new_cmd_lk, new_sl_lk = _build_proposed_statusline(
-                    data_lk, tramp=tramp, meta_doc=meta_lk, extra_managed=extra_managed
-                )
-                prop_lk = dict(data_lk)
-                prop_lk["statusLine"] = new_sl_lk
-                if len((json.dumps(prop_lk, ensure_ascii=False, indent=2) + "\n").encode("utf-8")) > _MAX_SETTINGS_BYTES:
-                    raise SettingsWriteError("file_too_large", sp, f"安装后的配置文件 {sp} 将超过 2 MiB 安全上限，已拒绝修改。")
-                _build_install_journal(
-                    client=cl,
-                    settings_path=sp,
-                    prev_sl=prev_sl_lk,
-                    prev_cmd=prev_cmd_lk,
-                    already_managed=already_lk,
-                    new_cmd=new_cmd_lk,
-                    meta_doc=meta_lk,
-                )
+            # Phase 1: Re-read & plan ALL non-skipped targets under lock before mutating ANY file
+            install_plans: list[tuple[str, Path, bool, bytes, int, str, str, str, Path, Path | None, bytes | None, dict[str, Any]]] = []
             for cl, sp, skipped in targets:
                 if skipped:
                     report.append(
@@ -1682,7 +1688,124 @@ def install_statusline(
                         }
                     )
                     continue
-                report.append(_process_one_for(cl, sp))
+                exists_lk, data_lk, orig_mode_lk, orig_bytes_lk = _validate_and_read_settings_raw(sp)
+                meta_lk, matched_meta_lk = _load_install_meta_with_path(cdir, cl, sp) if exists_lk else (None, None)
+                prev_sl_lk, prev_cmd_lk, already_lk, new_cmd_lk, new_sl_lk = _build_proposed_statusline(
+                    data_lk, tramp=tramp, meta_doc=meta_lk, extra_managed=extra_managed
+                )
+                prop_lk = dict(data_lk)
+                prop_lk["statusLine"] = new_sl_lk
+                new_text_lk = json.dumps(prop_lk, ensure_ascii=False, indent=2) + "\n"
+                if len(new_text_lk.encode("utf-8")) > _MAX_SETTINGS_BYTES:
+                    raise SettingsWriteError("file_too_large", sp, f"安装后的配置文件 {sp} 将超过 2 MiB 安全上限，已拒绝修改。")
+                _j, pending_lk, committed_lk = _build_install_journal(
+                    client=cl,
+                    settings_path=sp,
+                    prev_sl=prev_sl_lk,
+                    prev_cmd=prev_cmd_lk,
+                    already_managed=already_lk,
+                    new_cmd=new_cmd_lk,
+                    meta_doc=meta_lk,
+                )
+                meta_p_lk = _install_meta_path(cdir, cl, sp)
+                prev_meta_bytes_lk = _read_current_bytes_nofollow(meta_p_lk)
+                entry_lk: dict[str, Any] = {
+                    "client": cl,
+                    "path": str(sp),
+                    "trampoline": tramp,
+                    "local_bin_status": local_bin_status,
+                    "applied": False,
+                    "previous": prev_sl_lk,
+                    "proposed": new_sl_lk,
+                }
+                report.append(entry_lk)
+                install_plans.append(
+                    (
+                        cl, sp, exists_lk, orig_bytes_lk, orig_mode_lk,
+                        new_text_lk, pending_lk, committed_lk,
+                        meta_p_lk, matched_meta_lk, prev_meta_bytes_lk, entry_lk,
+                    )
+                )
+
+            # Phase 2: Commit all targets with compare-before-write & reverse rollback on any failure
+            tx_id = secrets.token_hex(6)
+            written_inst: list[tuple[str, Path, bool, bytes, int, bytes, Path, bytes | None]] = []
+            failed_inst_sp: Path | None = None
+            try:
+                for (
+                    cl, sp, exists_lk, orig_bytes_lk, orig_mode_lk,
+                    new_text_lk, pending_lk, committed_lk,
+                    meta_p_lk, _matched_meta_lk, prev_meta_bytes_lk, entry_lk,
+                ) in install_plans:
+                    failed_inst_sp = sp
+                    cur_now = _read_current_bytes_nofollow(sp)
+                    if (exists_lk and cur_now != orig_bytes_lk) or ((not exists_lk) and cur_now is not None):
+                        raise SettingsWriteError(
+                            "concurrent_modification",
+                            sp,
+                            f"配置文件 {sp} 在安装准备后被外部进程修改，已中止安装以防覆盖用户更改。",
+                        )
+                    if not sp.parent.exists():
+                        sp.parent.mkdir(parents=True, exist_ok=True)
+                    if exists_lk and not _is_plugin_managed_command(
+                        entry_lk["previous"].get("command") if isinstance(entry_lk["previous"], dict) else None,
+                        tramp,
+                        None,
+                        extra_managed_paths=extra_managed,
+                    ):
+                        bak = sp.with_name(f"{sp.name}.vagaa-hud.bak")
+                        shutil.copy2(sp, bak)
+                        entry_lk["backup"] = str(bak)
+                    model.atomic_write_text(meta_p_lk, pending_lk, mode=0o600)
+                    new_bytes_lk = new_text_lk.encode("utf-8")
+                    _atomic_write_user_settings(sp, new_text_lk, mode=orig_mode_lk)
+                    model.atomic_write_text(meta_p_lk, committed_lk, mode=0o600)
+                    written_inst.append((cl, sp, exists_lk, orig_bytes_lk, orig_mode_lk, new_bytes_lk, meta_p_lk, prev_meta_bytes_lk))
+            except Exception as inst_exc:
+                rb_errors: list[str] = []
+                for cl_rb, sp_rb, ex_rb, orig_rb, mode_rb, wr_rb, mp_rb, prev_mp_rb in reversed(written_inst):
+                    try:
+                        if _read_current_bytes_nofollow(sp_rb) != wr_rb:
+                            raise SettingsWriteError("concurrent_modification", sp_rb, "写入后已被外部进程修改")
+                        if ex_rb:
+                            _atomic_write_user_settings(sp_rb, orig_rb, mode=mode_rb)
+                        else:
+                            os.unlink(sp_rb)
+                        if prev_mp_rb is not None:
+                            model.atomic_write_text(mp_rb, prev_mp_rb.decode("utf-8"), mode=0o600)
+                        else:
+                            try:
+                                os.unlink(mp_rb)
+                            except OSError:
+                                pass
+                    except Exception as rb_exc:
+                        rec_note = ""
+                        if ex_rb:
+                            try:
+                                rp = cdir / f"install-recovery-{cl_rb}-{_settings_path_key(sp_rb)}-{tx_id}.json"
+                                model.atomic_write_text(rp, orig_rb.decode("utf-8"), mode=0o600)
+                                rec_note = f"（安装前原文件快照已保存至 {rp}）"
+                            except Exception:
+                                pass
+                        rb_errors.append(f"{sp_rb}: 回滚失败（{rb_exc}）{rec_note}")
+                if rb_errors:
+                    raise SettingsWriteError(
+                        "rollback_failed",
+                        failed_inst_sp or install_plans[0][1],
+                        f"安装写入 {failed_inst_sp} 失败（{inst_exc}），且先前已写目标回滚失败：" + "；".join(rb_errors),
+                    ) from inst_exc
+                raise
+            # Clean up migrated legacy journals ONLY after all installs succeeded
+            for (
+                _cl, _sp, _ex, _ob, _om, _nt, _pt, _ct,
+                meta_p_lk, matched_meta_lk, _pm, entry_lk,
+            ) in install_plans:
+                if matched_meta_lk is not None and matched_meta_lk != meta_p_lk:
+                    try:
+                        os.unlink(matched_meta_lk)
+                    except OSError:
+                        pass
+                entry_lk["applied"] = True
     else:
         for cl, sp, skipped in targets:
             if skipped:
@@ -1800,19 +1923,17 @@ def uninstall_statusline(
         for _canon, sp in lock_targets:
             stack.enter_context(_settings_install_lock(sp, cache_dir=cdir))
         entries, commits = _plan_all()
-        # Persist pre-uninstall recovery snapshots BEFORE the first settings.json replacement
-        # so even SIGKILL / hook timeout mid-commit leaves exact pre-uninstall originals on disk;
-        # if snapshot preparation fails mid-way, clean up any snapshots created during this attempt.
+        # Persist unique per-transaction pre-uninstall recovery snapshots BEFORE the first settings.json
+        # replacement so retries NEVER overwrite or delete prior unresolved recovery snapshots!
+        tx_id = secrets.token_hex(6)
         pre_snapshots: dict[Path, Path] = {}
         created_now: list[Path] = []
         try:
             for cl, sp, _out_text, _orig_mode, orig_bytes, _meta_p, _entry in commits:
-                rec_path = cdir / f"uninstall-recovery-{cl}-{_settings_path_key(sp)}.json"
-                existed_before = rec_path.exists()
+                rec_path = cdir / f"uninstall-recovery-{cl}-{_settings_path_key(sp)}-{tx_id}.json"
                 model.atomic_write_text(rec_path, orig_bytes.decode("utf-8"), mode=0o600)
                 pre_snapshots[sp] = rec_path
-                if not existed_before:
-                    created_now.append(rec_path)
+                created_now.append(rec_path)
         except Exception:
             for orphan_p in reversed(created_now):
                 try:
@@ -1820,26 +1941,35 @@ def uninstall_statusline(
                 except OSError:
                     pass
             raise
-        written: list[tuple[str, Path, bytes, int]] = []
+        written: list[tuple[str, Path, bytes, int, bytes]] = []
         failed_sp: Path | None = None
         try:
             for cl, sp, out_text, orig_mode, orig_bytes, _meta_p, _entry in commits:
                 failed_sp = sp
+                if _read_current_bytes_nofollow(sp) != orig_bytes:
+                    raise SettingsWriteError(
+                        "concurrent_modification",
+                        sp,
+                        f"配置文件 {sp} 在卸载规划后被外部进程修改，已中止卸载以防覆盖用户更改。",
+                    )
+                out_bytes = out_text.encode("utf-8")
                 _atomic_write_user_settings(sp, out_text, mode=orig_mode)
-                written.append((cl, sp, orig_bytes, orig_mode))
+                written.append((cl, sp, orig_bytes, orig_mode, out_bytes))
         except Exception as primary_exc:
             rollback_failures: list[str] = []
             rb_ok_paths: set[Path] = set()
-            for cl_rb, sp_rb, orig_rb, mode_rb in reversed(written):
+            for cl_rb, sp_rb, orig_rb, mode_rb, wr_rb in reversed(written):
+                rec_path = pre_snapshots.get(sp_rb)
                 try:
+                    if _read_current_bytes_nofollow(sp_rb) != wr_rb:
+                        raise SettingsWriteError("concurrent_modification", sp_rb, "卸载写入后又被外部进程修改")
                     _atomic_write_user_settings(sp_rb, orig_rb, mode=mode_rb)
                     rb_ok_paths.add(sp_rb)
                 except Exception as rb_exc:
-                    rec_path = pre_snapshots.get(sp_rb)
                     recovery_note = f"（卸载前原文件快照已持久保存至 {rec_path}）" if (rec_path and rec_path.exists()) else "（未能保留快照）"
                     rollback_failures.append(f"{sp_rb}: 回滚失败（{rb_exc}）{recovery_note}")
-            # Clean up pre-snapshots for targets that were never modified or rolled back cleanly;
-            # keep snapshots for any target whose rollback failed!
+            # Clean up ONLY this transaction's snapshots for untouched or cleanly rolled-back targets;
+            # NEVER delete snapshots for targets whose rollback failed (or snapshots from prior runs)!
             for sp_snap, rec_p in pre_snapshots.items():
                 if sp_snap in rb_ok_paths or all(w[1] != sp_snap for w in written):
                     try:
@@ -1854,7 +1984,7 @@ def uninstall_statusline(
                     + "；".join(rollback_failures),
                 ) from primary_exc
             raise
-        # Delete matched journals & pre-uninstall recovery snapshots ONLY after ALL target writes succeeded!
+        # Delete matched journals & ONLY this transaction's snapshots AFTER ALL target writes succeeded!
         for _cl, sp, _out_text, _orig_mode, _orig_bytes, matched_meta_p, entry in commits:
             if matched_meta_p is not None:
                 try:

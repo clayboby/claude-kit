@@ -381,14 +381,24 @@ if has_ctrl "$URL"; then
   finish
 fi
 case "$URL" in
-  http://*|https://*) ;;
+  [hH][tT][tT][pP]://*|[hH][tT][tT][pP][sS]://*) ;;
   *)
     add_msg "${LABEL}: the configured URL is not http(s) — run /plugin and fix media_mcp_url."
     finish
     ;;
 esac
+_url_after_scheme="${URL#*://}"
+_url_authority="${_url_after_scheme%%/*}"
+case "$_url_authority" in
+  *@*)
+    unset -v _url_after_scheme _url_authority
+    add_msg "${LABEL}: configured URL must not contain userinfo (@), query (?), or fragment (#) — fix media_mcp_url."
+    finish
+    ;;
+esac
+unset -v _url_after_scheme _url_authority
 case "$URL" in
-  *@*|*\?*|*#*)
+  *\?*|*#*)
     add_msg "${LABEL}: configured URL must not contain userinfo (@), query (?), or fragment (#) — fix media_mcp_url."
     finish
     ;;

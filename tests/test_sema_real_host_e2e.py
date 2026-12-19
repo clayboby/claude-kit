@@ -725,8 +725,47 @@ class TestSemaRealHostAndInstallHardening(unittest.TestCase):
                         )
                 self.assertEqual(ctx_rb.exception.code, "rollback_failed")
                 self.assertIn("回滚失败", str(ctx_rb.exception))
-                rec_file = cdir_rb / f"uninstall-recovery-claude-{cli._settings_path_key(rb_c1)}.json"
+                rec_matches = list(cdir_rb.glob(f"uninstall-recovery-claude-{cli._settings_path_key(rb_c1)}-*.json"))
+                self.assertEqual(len(rec_matches), 1)
+                rec_file = rec_matches[0]
+                self.assertEqual(rec_file.read_bytes(), rb_c1_orig_bytes)
+
+                # Retry uninstall afterwards MUST NOT overwrite or delete the prior unresolved recovery snapshot!
+                cli.uninstall_statusline(
+                    clients=["sema"],
+                    apply=True,
+                    settings_override={"sema": rb_c2},
+                    cache_dir=cdir_rb,
+                )
                 self.assertTrue(rec_file.exists())
+                self.assertEqual(rec_file.read_bytes(), rb_c1_orig_bytes)
+
+                # Multi-client install failure on 2nd client rolls back 1st client + journal cleanly!
+                mi_c1 = base / "mi-c1" / "settings.json"
+                mi_c1.parent.mkdir()
+                mi_c1.write_text('{"id": "mi1"}\n', encoding="utf-8")
+                mi_c2 = base / "mi-c2" / "settings.json"
+                mi_c2.parent.mkdir()
+                mi_c2.write_text('{"id": "mi2"}\n', encoding="utf-8")
+                cdir_mi = base / "cache-mi"
+                calls_mi = {"n": 0}
+
+                def _fail_second_install(path: Path, text: str | bytes, *, mode: int = 0o600) -> None:
+                    calls_mi["n"] += 1
+                    if calls_mi["n"] == 2:
+                        raise OSError("ENOSPC on 2nd install")
+                    return real_aw_u(path, text, mode=mode)
+
+                with _mock.patch.object(cli, "_atomic_write_user_settings", side_effect=_fail_second_install):
+                    with self.assertRaises(OSError):
+                        cli.install_statusline(
+                            clients=["claude", "sema"],
+                            apply=True,
+                            settings_override={"claude": mi_c1, "sema": mi_c2},
+                            cache_dir=cdir_mi,
+                        )
+                self.assertEqual(mi_c1.read_text(encoding="utf-8"), '{"id": "mi1"}\n')
+                self.assertFalse(cli._install_meta_path(cdir_mi, "claude", mi_c1).exists())
 
                 # 13. hud-wake.sh normalizes identical trailing-whitespace dual-prefix token across BOTH PostToolUse AND foreground wake!
                 cdir_ws = base / "cache-ws-wake"
@@ -771,8 +810,6 @@ class TestSemaRealHostAndInstallHardening(unittest.TestCase):
                 )
                 self.assertEqual(r_fg.returncode, 0, r_fg.stderr)
                 self.assertEqual(model.load_active_scope_id(cdir_ws), expected_clean_scope)
-                # Ensure recovery snapshot persisted BEFORE first replacement matches byte-for-byte!
-                self.assertEqual(rec_file.read_bytes(), rb_c1_orig_bytes)
 
                 # 14. hud-wake.sh rejects embedded newline in URL (zero scope created!) and accepts mixed-case scheme + `@` in proxy path!
                 cdir_nl = base / "cache-nl-wake"
@@ -797,9 +834,9 @@ class TestSemaRealHostAndInstallHardening(unittest.TestCase):
                 self.assertEqual(r_nl.returncode, 0)
                 self.assertFalse((cdir_nl / "scopes").exists())
 
-                # Mixed-case scheme (HTTP://) works identically on foreground wake
+                # Mixed-case scheme + `@` in reverse-proxy path works consistently in BOTH wake AND preflight!
                 cdir_mc = base / "cache-mc-wake"
-                mc_url = "HTTP://127.0.0.1:1/mcp"
+                mc_url = "HTTP://127.0.0.1:1/team@proxy/mcp"
                 mc_tok = "tok-mc-999"
                 env_mc = _clean_env(
                     {
@@ -821,6 +858,17 @@ class TestSemaRealHostAndInstallHardening(unittest.TestCase):
                 )
                 self.assertEqual(r_mc.returncode, 0)
                 self.assertEqual(model.load_active_scope_id(cdir_mc), model.compute_scope_id(mc_url, mc_tok))
+                r_pre_mc = subprocess.run(
+                    ["bash", str(SCRIPTS / "preflight.sh")],
+                    input="",
+                    env=env_mc,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(r_pre_mc.returncode, 0)
+                self.assertNotIn("not http(s)", r_pre_mc.stdout)
+                self.assertNotIn("userinfo", r_pre_mc.stdout)
 
                 # 15. uninstall_statusline rejects unsafe cache_dir=HOME BEFORE touching HOME perms or settings!
                 os.chmod(home, 0o755)
