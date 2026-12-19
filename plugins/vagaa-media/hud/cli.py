@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import getpass
 import hashlib
@@ -1098,6 +1098,7 @@ def _resolve_install_clients(client_arg: str) -> tuple[list[str], bool]:
 
 
 _MAX_SETTINGS_BYTES = 2 * 1024 * 1024
+_MAX_INSTALL_META_BYTES = _MAX_SETTINGS_BYTES + 65536
 
 
 def _canonical_settings_target(settings_path: Path) -> str:
@@ -1378,12 +1379,10 @@ def _settings_install_lock(settings_path: Path, cache_dir: Path | None = None) -
 def _load_install_meta_with_path(cache_dir: Path, client: str, settings_path: Path) -> tuple[dict[str, Any] | None, Path | None]:
     canon = _canonical_settings_target(settings_path)
     resolved = str(settings_path.resolve())
-    candidates = [
-        _install_meta_path(cache_dir, client, settings_path),
-        _install_meta_path(cache_dir, client, None),
-    ]
-    for cand in candidates:
-        raw = model.read_regular_file(cand, max_bytes=16384)
+    scoped_path = _install_meta_path(cache_dir, client, settings_path)
+    legacy_path = _install_meta_path(cache_dir, client, None)
+    for cand, is_legacy in ((scoped_path, False), (legacy_path, True)):
+        raw = model.read_regular_file(cand, max_bytes=_MAX_INSTALL_META_BYTES)
         if not raw:
             continue
         try:
@@ -1393,8 +1392,21 @@ def _load_install_meta_with_path(cache_dir: Path, client: str, settings_path: Pa
         if not isinstance(doc, dict):
             continue
         recorded = doc.get("settings_path")
-        if recorded and recorded not in (canon, resolved):
-            continue
+        rec_client = doc.get("client")
+        if is_legacy:
+            # Legacy single-file journal MUST carry a verified non-empty settings_path AND matching client
+            # before automatic adoption/migration/deletion.
+            if not isinstance(recorded, str) or not recorded.strip():
+                continue
+            if recorded not in (canon, resolved):
+                continue
+            if rec_client != client:
+                continue
+        else:
+            if recorded and recorded not in (canon, resolved):
+                continue
+            if rec_client and rec_client != client:
+                continue
         return (doc, cand)
     return (None, None)
 
@@ -1440,9 +1452,10 @@ def install_statusline(
     extra_managed = (legacy_line_script,)
     report: list[dict[str, Any]] = []
 
-    # Pre-check ALL target settings paths (including serialized output size) BEFORE mutating cache/trampolines/backups
-    # so symlink, JSONC, or size-limit errors fail cleanly with ZERO side effects.
+    # Pre-check ALL target settings paths (including duplicate canonical target & serialized size)
+    # BEFORE mutating cache/trampolines/backups so errors fail cleanly with ZERO side effects.
     targets: list[tuple[str, Path, bool]] = []
+    seen_canon: dict[str, str] = {}
     for cl in clients:
         explicit_override = bool(settings_override and cl in settings_override)
         sp = (settings_override or {}).get(cl) or _settings_path(cl)
@@ -1450,9 +1463,19 @@ def install_statusline(
             if not sp.exists() and not sp.is_symlink() and not sp.parent.exists():
                 targets.append((cl, sp, True))
                 continue
+        canon_sp = _canonical_settings_target(sp)
+        if canon_sp in seen_canon:
+            raise SettingsWriteError(
+                "duplicate_target",
+                sp,
+                f"客户端 {seen_canon[canon_sp]} 与 {cl} 指向同一配置文件 {canon_sp}，请显式指定 --client {cl} 或 --client {seen_canon[canon_sp]} 以避免恢复日志串味。",
+            )
+        seen_canon[canon_sp] = cl
         exists_pre, data_pre, _ = _validate_and_read_settings(sp)
         meta_pre = _load_install_meta(cdir, cl, sp) if exists_pre else None
-        _, _, _, _, new_sl_pre = _build_proposed_statusline(data_pre, tramp=tramp, meta_doc=meta_pre, extra_managed=extra_managed)
+        prev_sl_pre, prev_cmd_pre, already_pre, new_cmd_pre, new_sl_pre = _build_proposed_statusline(
+            data_pre, tramp=tramp, meta_doc=meta_pre, extra_managed=extra_managed
+        )
         proposed_pre = dict(data_pre)
         proposed_pre["statusLine"] = new_sl_pre
         serialized_pre = (json.dumps(proposed_pre, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
@@ -1461,6 +1484,25 @@ def install_statusline(
                 "file_too_large",
                 sp,
                 f"安装后的配置文件 {sp} 将超过 2 MiB 安全上限（{len(serialized_pre)} bytes），已拒绝修改且未生成备份或日志。",
+            )
+        journal_probe = json.dumps(
+            {
+                "schema_version": 4,
+                "client": cl,
+                "settings_path": canon_sp,
+                "state": "committed",
+                "installed_command": new_cmd_pre,
+                "previous_installed_command": prev_cmd_pre if already_pre else None,
+                "original_statusLine": prev_sl_pre,
+                "has_original_statusLine": True,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        if len(journal_probe) > _MAX_INSTALL_META_BYTES:
+            raise SettingsWriteError(
+                "journal_too_large",
+                sp,
+                f"恢复日志将超过安全上限（{len(journal_probe)} bytes），已拒绝修改以保证可完整卸载恢复。",
             )
         targets.append((cl, sp, False))
 
@@ -1588,26 +1630,38 @@ def uninstall_statusline(
     cdir = cache_dir or model.default_cache_dir()
     tramp = str(trampoline_path(cdir))
     extra_managed = (str(_hud_line_script()),)
-    report: list[dict[str, Any]] = []
 
-    # Pre-validate ALL target settings files BEFORE modifying ANY client or deleting ANY restore journal!
-    target_paths: list[tuple[str, Path]] = []
+    # Pre-check duplicate canonical targets BEFORE acquiring locks or touching any file.
+    target_paths: list[tuple[str, Path, str]] = []
+    seen_canon: dict[str, str] = {}
     for cl in clients:
         sp = (settings_override or {}).get(cl) or _settings_path(cl)
+        canon_sp = _canonical_settings_target(sp)
+        if canon_sp in seen_canon:
+            raise SettingsWriteError(
+                "duplicate_target",
+                sp,
+                f"客户端 {seen_canon[canon_sp]} 与 {cl} 指向同一配置文件 {canon_sp}，请显式指定 --client {cl} 或 --client {seen_canon[canon_sp]} 后卸载。",
+            )
+        seen_canon[canon_sp] = cl
         if sp.exists() or sp.is_symlink():
             _validate_and_read_settings(sp)
-        target_paths.append((cl, sp))
+        target_paths.append((cl, sp, canon_sp))
 
-    for cl, sp in target_paths:
-        def _process_uninstall() -> dict[str, Any]:
+    def _plan_all() -> tuple[list[dict[str, Any]], list[tuple[Path, str, int, bytes, Path | None, dict[str, Any]]]]:
+        entries: list[dict[str, Any]] = []
+        commits: list[tuple[Path, str, int, bytes, Path | None, dict[str, Any]]] = []
+        for cl, sp, _canon in target_paths:
             if not sp.exists() and not sp.is_symlink():
-                return {"client": cl, "path": str(sp), "status": "missing", "applied": False}
+                entries.append({"client": cl, "path": str(sp), "status": "missing", "applied": False})
+                continue
             _exists, data, orig_mode = _validate_and_read_settings(sp)
             prev_sl = data.get("statusLine")
             prev_cmd = prev_sl.get("command") if isinstance(prev_sl, dict) else ""
             meta_doc, matched_meta_p = _load_install_meta_with_path(cdir, cl, sp)
             if not _is_plugin_managed_command(prev_cmd, tramp, meta_doc, extra_managed_paths=extra_managed):
-                return {"client": cl, "path": str(sp), "status": "unchanged", "applied": False}
+                entries.append({"client": cl, "path": str(sp), "status": "unchanged", "applied": False})
+                continue
 
             restored: dict[str, Any] | None = None
             used_journal_original = False
@@ -1626,28 +1680,59 @@ def uninstall_statusline(
                 if wrapped:
                     restored = dict(prev_sl) if isinstance(prev_sl, dict) else {"type": "command"}
                     restored["command"] = wrapped
+            new_data = dict(data)
+            if restored is not None:
+                new_data["statusLine"] = restored
+            else:
+                new_data.pop("statusLine", None)
+            out_text = json.dumps(new_data, ensure_ascii=False, indent=2) + "\n"
+            out_bytes = out_text.encode("utf-8")
+            if len(out_bytes) > _MAX_SETTINGS_BYTES:
+                raise SettingsWriteError(
+                    "file_too_large",
+                    sp,
+                    f"卸载恢复后的配置文件 {sp} 将超过 2 MiB 安全上限（{len(out_bytes)} bytes），已拒绝修改且未影响其他客户端。",
+                )
             entry = {"client": cl, "path": str(sp), "previous": prev_sl, "restored": restored, "applied": False}
-            if apply:
-                if restored is not None:
-                    data["statusLine"] = restored
-                else:
-                    data.pop("statusLine", None)
-                out_text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-                _atomic_write_user_settings(sp, out_text, mode=orig_mode)
-                if matched_meta_p is not None:
-                    try:
-                        os.unlink(matched_meta_p)
-                    except OSError:
-                        pass
-                entry["applied"] = True
-            return entry
+            entries.append(entry)
+            orig_bytes = sp.read_bytes()
+            commits.append((sp, out_text, orig_mode, orig_bytes, matched_meta_p, entry))
+        return (entries, commits)
 
-        if apply and (sp.exists() or sp.is_symlink()):
-            with _settings_install_lock(sp, cache_dir=cdir):
-                report.append(_process_uninstall())
-        else:
-            report.append(_process_uninstall())
-    return report
+    if not apply:
+        entries, _ = _plan_all()
+        return entries
+
+    # Acquire ALL necessary locks in deterministic canonical-path order so multi-client uninstall is atomic & deadlock-free.
+    with ExitStack() as stack:
+        lock_targets = sorted(
+            [(canon_sp, sp) for _cl, sp, canon_sp in target_paths if sp.exists() or sp.is_symlink()],
+            key=lambda item: item[0],
+        )
+        for _canon, sp in lock_targets:
+            stack.enter_context(_settings_install_lock(sp, cache_dir=cdir))
+        entries, commits = _plan_all()
+        written: list[tuple[Path, bytes, int]] = []
+        try:
+            for sp, out_text, orig_mode, orig_bytes, _meta_p, _entry in commits:
+                _atomic_write_user_settings(sp, out_text, mode=orig_mode)
+                written.append((sp, orig_bytes, orig_mode))
+        except Exception:
+            for sp_rb, orig_rb, mode_rb in reversed(written):
+                try:
+                    _atomic_write_user_settings(sp_rb, orig_rb.decode("utf-8"), mode=mode_rb)
+                except Exception:
+                    pass
+            raise
+        # Delete matched journals ONLY after ALL target settings files succeeded!
+        for _sp, _out_text, _orig_mode, _orig_bytes, matched_meta_p, entry in commits:
+            if matched_meta_p is not None:
+                try:
+                    os.unlink(matched_meta_p)
+                except OSError:
+                    pass
+            entry["applied"] = True
+        return entries
 
 
 def run_doctor(

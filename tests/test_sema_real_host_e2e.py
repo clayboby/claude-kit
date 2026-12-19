@@ -482,6 +482,143 @@ class TestSemaRealHostAndInstallHardening(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "file_too_large")
                 self.assertEqual([p.name for p in big_dir.iterdir()], ["settings.json"])
                 self.assertFalse(cli._install_meta_path(cdir_big, "sema", big_set).exists())
+
+                # 6. Multi-client uninstall: if 2nd client's restored output exceeds 2 MiB, 1st client & journal stay untouched!
+                tramp_big = str(cli.trampoline_path(cdir))
+                big_un_obj = {f"u{i}": i for i in range(135000)}
+                big_un_obj["statusLine"] = {"type": "command", "command": tramp_big}
+                big_un_raw = json.dumps(big_un_obj, separators=(",", ":"))
+                self.assertLess(len(big_un_raw.encode("utf-8")), cli._MAX_SETTINGS_BYTES)
+                big_un_set = base / "sema-big-un" / "settings.json"
+                big_un_set.parent.mkdir()
+                big_un_set.write_text(big_un_raw, encoding="utf-8")
+                with self.assertRaises(cli.SettingsWriteError) as ctx_un:
+                    cli.uninstall_statusline(
+                        clients=["claude", "sema"],
+                        apply=True,
+                        settings_override={"claude": cc_set, "sema": big_un_set},
+                        cache_dir=cdir,
+                    )
+                self.assertEqual(ctx_un.exception.code, "file_too_large")
+                self.assertEqual(cc_set.read_text(encoding="utf-8"), cc_installed_text)
+                self.assertTrue(cc_meta.exists())
+
+                # 7. Legacy single-file journal WITHOUT settings_path is refused (never adopted or deleted);
+                #    valid legacy journal WITH matching settings_path + client migrates cleanly!
+                leg_dir = base / "sema-leg"
+                leg_dir.mkdir()
+                leg_set = leg_dir / "settings.json"
+                leg_set.write_text(json.dumps({"statusLine": {"type": "command", "command": tramp_big}}) + "\n", encoding="utf-8")
+                cdir_leg = base / "cache-leg"
+                cdir_leg.mkdir()
+                legacy_meta = cli._install_meta_path(cdir_leg, "sema", None)
+                legacy_meta.write_text(
+                    json.dumps({"schema_version": 4, "client": "sema", "installed_command": tramp_big, "original_statusLine": {"type": "command", "command": "stolen"}}),
+                    encoding="utf-8",
+                )
+                doc_bad, path_bad = cli._load_install_meta_with_path(cdir_leg, "sema", leg_set)
+                self.assertIsNone(doc_bad)
+                self.assertIsNone(path_bad)
+                self.assertTrue(legacy_meta.exists())
+
+                # Valid legacy journal with matching canonical settings_path + client IS accepted and cleaned on uninstall
+                legacy_meta.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 4,
+                            "client": "sema",
+                            "settings_path": cli._canonical_settings_target(leg_set),
+                            "installed_command": tramp_big,
+                            "original_statusLine": {"type": "command", "command": "legit-bar"},
+                            "has_original_statusLine": True,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                cli.uninstall_statusline(clients=["sema"], apply=True, settings_override={"sema": leg_set}, cache_dir=cdir_leg)
+                self.assertEqual(json.loads(leg_set.read_text(encoding="utf-8"))["statusLine"], {"type": "command", "command": "legit-bar"})
+                self.assertFalse(legacy_meta.exists())
+
+                # 8. Large (>16 KiB) custom statusLine command journal round-trips cleanly across install & uninstall
+                big_cmd_dir = base / "big-cmd-cfg"
+                big_cmd_dir.mkdir()
+                big_cmd_set = big_cmd_dir / "settings.json"
+                long_orig = {"type": "command", "command": "echo " + ("x" * 10000)}
+                big_cmd_set.write_text(json.dumps({"statusLine": long_orig}) + "\n", encoding="utf-8")
+                cli.install_statusline(clients=["sema"], apply=True, settings_override={"sema": big_cmd_set}, cache_dir=cdir)
+                cli.install_statusline(clients=["sema"], apply=True, settings_override={"sema": big_cmd_set}, cache_dir=cdir)
+                meta_big_p = cli._install_meta_path(cdir, "sema", big_cmd_set)
+                self.assertGreater(meta_big_p.stat().st_size, 16384)
+                cli.uninstall_statusline(clients=["sema"], apply=True, settings_override={"sema": big_cmd_set}, cache_dir=cdir)
+                self.assertEqual(json.loads(big_cmd_set.read_text(encoding="utf-8"))["statusLine"], long_orig)
+
+                # 9. Duplicate canonical target across claude + sema is cleanly refused (duplicate_target)
+                with self.assertRaises(cli.SettingsWriteError) as ctx_dup:
+                    cli.install_statusline(
+                        clients=["claude", "sema"],
+                        apply=False,
+                        settings_override={"claude": set_a, "sema": alias_set},
+                        cache_dir=cdir,
+                    )
+                self.assertEqual(ctx_dup.exception.code, "duplicate_target")
+                with self.assertRaises(cli.SettingsWriteError) as ctx_dup_u:
+                    cli.uninstall_statusline(
+                        clients=["claude", "sema"],
+                        apply=False,
+                        settings_override={"claude": set_a, "sema": alias_set},
+                        cache_dir=cdir,
+                    )
+                self.assertEqual(ctx_dup_u.exception.code, "duplicate_target")
+
+                # 10. creds.py parity: trailing whitespace diff, third non-cred AGY option, and SEMA_CONFIG_DIR override never pairs unbound token!
+                old_env = dict(os.environ)
+                try:
+                    # Trailing whitespace mismatch must fail closed just like bash scripts
+                    os.environ.clear()
+                    os.environ.update(
+                        _clean_env(
+                            {
+                                "SEMA_PLUGIN_ROOT": str(PLUGIN_DIR),
+                                "SEMA_PLUGIN_OPTION_MEDIA_MCP_URL": "http://127.0.0.1:8150/mcp",
+                                "SEMA_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "tok-1",
+                                "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": "http://127.0.0.1:8150/mcp ",
+                                "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "tok-1",
+                            }
+                        )
+                    )
+                    _, _, _, bad_ws = creds._read_host_env_credentials(scrub_env=False)
+                    self.assertTrue(bad_ws)
+
+                    # Extra non-cred AGY option alongside sema+claude must fail closed just like bash scripts
+                    os.environ.clear()
+                    os.environ.update(
+                        _clean_env(
+                            {
+                                "SEMA_PLUGIN_ROOT": str(PLUGIN_DIR),
+                                "SEMA_PLUGIN_OPTION_MEDIA_MCP_URL": "http://127.0.0.1:8150/mcp",
+                                "SEMA_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "tok-1",
+                                "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": "http://127.0.0.1:8150/mcp",
+                                "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "tok-1",
+                                "AGY_PLUGIN_OPTION_PROFILE": "lan",
+                            }
+                        )
+                    )
+                    _, _, _, bad_agy = creds._read_host_env_credentials(scrub_env=False)
+                    self.assertTrue(bad_agy)
+
+                    # SEMA_CONFIG_DIR override without endpoint.json refuses unbound URL discovery
+                    alt_sm = base / "alt-sema-creds"
+                    alt_sm.mkdir()
+                    (alt_sm / "settings.json").write_text(
+                        json.dumps({"env": {"SEMA_PLUGIN_OPTION_MEDIA_MCP_URL": "https://other.example.com/mcp"}}),
+                        encoding="utf-8",
+                    )
+                    os.environ.clear()
+                    os.environ.update(_clean_env({"HOME": str(home), "SEMA_CONFIG_DIR": str(alt_sm)}))
+                    self.assertEqual(creds.load_configured_url(config_dir=base / "empty-cred-cfg"), "")
+                finally:
+                    os.environ.clear()
+                    os.environ.update(old_env)
             finally:
                 if old_home is None:
                     os.environ.pop("HOME", None)
@@ -715,20 +852,38 @@ class TestSemaRealHostAndInstallHardening(unittest.TestCase):
                         except OSError:
                             pass
 
+                def _clean_buf() -> str:
+                    return re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07", "", buf.decode("utf-8", "replace"))
+
                 try:
-                    _drain(3.5)
-                    clean0 = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07", "", buf.decode("utf-8", "replace"))
-                    if "trust" in clean0.lower() and proc.poll() is None:
-                        _send(b"\x1b[B")
-                        time.sleep(0.3)
-                        _send(b"\r")
-                        _drain(4.0)
-                    self.assertIsNone(proc.poll(), f"sema exited early: {clean0[-1000:]}")
+                    # Wait deterministically (up to 15s) for trust prompt or REPL readiness instead of fixed sleep
+                    deadline = time.monotonic() + 15.0
+                    handled_trust = False
+                    while time.monotonic() < deadline and proc.poll() is None:
+                        _drain(0.4)
+                        txt = _clean_buf()
+                        if not handled_trust and ("trust" in txt.lower() or "safety" in txt.lower()):
+                            time.sleep(0.3)
+                            _send(b"\x1b[B")
+                            time.sleep(0.3)
+                            _send(b"\r")
+                            handled_trust = True
+                            continue
+                        if handled_trust and ("shift+tab" in txt.lower() or "engine" in txt.lower() or "❯" in txt):
+                            # Wait a beat for REPL input loop to settle after banner
+                            _drain(1.5)
+                            break
+                    self.assertIsNone(proc.poll(), f"sema exited early: {_clean_buf()[-1000:]}")
                     req_before = len(req_log)
                     _send(b"/vagaa-media:hud show --demo")
                     time.sleep(0.5)
                     _send(b"\r")
-                    _drain(4.5)
+                    # Poll up to 8s for local hook panel render
+                    p_deadline = time.monotonic() + 8.0
+                    while time.monotonic() < p_deadline and proc.poll() is None:
+                        _drain(0.3)
+                        if "暗房监视器" in _clean_buf() and "blocked by hook" in _clean_buf():
+                            break
                     post_reqs = [r for r in req_log[req_before:] if r[0] == "POST"]
                 finally:
                     _send(b"\x03\x03")

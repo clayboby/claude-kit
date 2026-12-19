@@ -1454,7 +1454,7 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             orig_sl = {"type": "command", "command": "custom-bar"}  # NOTE: NO refreshInterval / padding!
             cc_cfg.write_text(json.dumps({"statusLine": orig_sl, "keep": 42}), encoding="utf-8")
             cli.install_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_cfg}, cache_dir=cdir)
-            meta_p = cli._install_meta_path(cdir, "claude")
+            meta_p = cli._install_meta_path(cdir, "claude", cc_cfg)
             meta_doc = json.loads(meta_p.read_text(encoding="utf-8"))
             self.assertEqual(meta_doc["state"], "committed")
             meta_doc["state"] = "pending"  # simulate crash before commit marker!
@@ -2236,7 +2236,7 @@ class HudSyncAndCompanionTests(unittest.TestCase):
 
             # Reinstall back in C1 MUST NOT inherit C1's stale original_statusLine (`old-user-bar`)!
             cli.install_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_m7}, cache_dir=c1)
-            c1_meta = json.loads(cli._install_meta_path(c1, "claude").read_text(encoding="utf-8"))
+            c1_meta = json.loads(cli._install_meta_path(c1, "claude", cc_m7).read_text(encoding="utf-8"))
             self.assertFalse(c1_meta["has_original_statusLine"])
             self.assertIsNone(c1_meta["original_statusLine"])
             # Uninstall from C1 now restores `new-user-bar`, NOT `old-user-bar`!
@@ -5363,14 +5363,18 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             _seed_0b_install(cdir_ord, old_plug, cc_ord)
             events: list[str] = []
             real_aw = model.atomic_write_text
+            real_aw_settings = cli._atomic_write_user_settings
             real_read_line = cli._read_single_abs_path_line
 
             def _trace_aw(path: Path, text: str, mode: int = 0o600):
                 if path == cli.current_root_path(cdir_ord):
                     events.append("root_write")
-                elif path == cc_ord:
-                    events.append("settings_write")
                 return real_aw(path, text, mode=mode)
+
+            def _trace_aw_settings(path: Path, text: str, *, mode: int = 0o600):
+                if path == cc_ord:
+                    events.append("settings_write")
+                return real_aw_settings(path, text, mode=mode)
 
             def _trace_read_line(path: Path):
                 res = real_read_line(path)
@@ -5387,6 +5391,7 @@ class HudSyncAndCompanionTests(unittest.TestCase):
 
             with (
                 mock.patch.object(model, "atomic_write_text", side_effect=_trace_aw),
+                mock.patch.object(cli, "_atomic_write_user_settings", side_effect=_trace_aw_settings),
                 mock.patch.object(cli, "_read_single_abs_path_line", side_effect=_trace_read_line),
                 mock.patch.object(cli, "_ensure_immutable_cache_trampoline", side_effect=_trace_imm),
             ):
@@ -5460,12 +5465,12 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             _seed_0b_install(cdir_c3, old_plug, cc_c3)
             orig_cc_c3 = cc_c3.read_text(encoding="utf-8")
 
-            def _fail_settings_write(path: Path, text: str, mode: int = 0o600):
+            def _fail_settings_write(path: Path, text: str, *, mode: int = 0o600):
                 if path == cc_c3:
                     raise OSError("EACCES on settings.json")
-                return real_aw(path, text, mode=mode)
+                return real_aw_settings(path, text, mode=mode)
 
-            with mock.patch.object(model, "atomic_write_text", side_effect=_fail_settings_write):
+            with mock.patch.object(cli, "_atomic_write_user_settings", side_effect=_fail_settings_write):
                 with self.assertRaises(OSError):
                     cli.install_statusline(
                         clients=["claude"], apply=True, settings_override={"claude": cc_c3}, cache_dir=cdir_c3, install_local_bin=False

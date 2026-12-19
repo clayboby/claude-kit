@@ -194,41 +194,45 @@ def _read_host_env_credentials(*, scrub_env: bool = True) -> tuple[str, str, str
     with local stored credentials.
     """
     sema_host_hint = any(
-        bool((os.environ.get(k) or "").strip())
+        bool(os.environ.get(k))
         for k in ("SEMA_PLUGIN_ROOT", "SEMA_CONFIG_DIR", "SEMA_PID")
     )
-    active_creds: list[tuple[str, str, str]] = []
+    active_hosts: set[str] = set()
+    by_host_raw: dict[str, tuple[str, str]] = {}
     for host, prefix in _HOST_PREFIXES:
-        url = (
+        has_any = any(bool(v) for k, v in os.environ.items() if k.startswith(prefix))
+        url_raw = (
             os.environ.get(f"{prefix}MEDIA_MCP_URL", "")
             or os.environ.get(f"{prefix}media_mcp_url", "")
-        ).strip()
-        tok = (
+        )
+        tok_raw = (
             os.environ.get(f"{prefix}MEDIA_MCP_TOKEN", "")
             or os.environ.get(f"{prefix}media_mcp_token", "")
-        ).strip()
-        if url or tok:
-            active_creds.append((host, url, tok))
+        )
+        if has_any or url_raw or tok_raw:
+            active_hosts.add(host)
+            by_host_raw[host] = (url_raw, tok_raw)
 
     if scrub_env:
         scrub_plugin_option_env()
 
-    if not active_creds:
+    if not active_hosts:
         return ("", "", "", False)
-    if len(active_creds) > 1:
-        by_host = {h: (u, t) for h, u, t in active_creds}
+    if len(active_hosts) > 1:
         if (
-            len(active_creds) == 2
-            and "sema" in by_host
-            and "claude" in by_host
+            active_hosts == {"sema", "claude"}
             and sema_host_hint
-            and by_host["sema"] == by_host["claude"]
+            and by_host_raw["sema"] == by_host_raw["claude"]
         ):
-            host, (raw_url, raw_tok) = "sema", by_host["sema"]
+            host = "sema"
+            raw_url, raw_tok = by_host_raw["sema"]
         else:
             return ("", "", "", True)
     else:
-        host, raw_url, raw_tok = active_creds[0]
+        host = next(iter(active_hosts))
+        raw_url, raw_tok = by_host_raw[host]
+    if not raw_url.strip() and not raw_tok.strip():
+        return ("", "", "", False)
     try:
         clean_url = validate_gateway_url(raw_url) if raw_url else ""
     except CredentialError:
@@ -613,12 +617,26 @@ def load_configured_url(
     if allow_host_settings and os.environ.get("VAGAA_MEDIA_DISABLE_HOST_SETTINGS") != "1":
         cc_dir_env = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
         sm_dir_env = os.environ.get("SEMA_CONFIG_DIR", "").strip()
-        cc_sp = (Path(cc_dir_env).expanduser() if cc_dir_env else (Path.home() / ".claude")) / "settings.json"
-        sm_sp = (Path(sm_dir_env).expanduser() if sm_dir_env else (Path.home() / ".sema")) / "settings.json"
-        for sp in (sm_sp, cc_sp) if sm_dir_env else (cc_sp, sm_sp):
+        # When host config dir is explicitly overridden without a bound endpoint.json,
+        # refuse to discover an unbound gateway URL that could be paired with old credentials.
+        if cc_dir_env or sm_dir_env:
+            return ""
+        cc_sp = Path.home() / ".claude" / "settings.json"
+        sm_sp = Path.home() / ".sema" / "settings.json"
+        found_urls: list[str] = []
+        found_bases: set[str] = set()
+        for sp in (cc_sp, sm_sp):
             found = _extract_url_from_settings_file(sp)
             if found:
-                return found
+                try:
+                    found_bases.add(normalize_gateway_base_url(found))
+                    found_urls.append(found)
+                except CredentialError:
+                    continue
+        if len(found_bases) > 1:
+            return ""
+        if found_urls:
+            return found_urls[0]
     return ""
 
 
