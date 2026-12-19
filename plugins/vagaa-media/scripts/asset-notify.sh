@@ -125,24 +125,28 @@ done
 set -u
 unset -v _n
 
-_c_url=""; _s_url=""; _a_url=""
+_c_url=""; _c_tok=""; _s_url=""; _s_tok=""; _a_url=""; _a_tok=""
 plugin_read_opt _c_url CLAUDE_PLUGIN_OPTION_ MEDIA_MCP_URL media_mcp_url
+plugin_read_opt _c_tok CLAUDE_PLUGIN_OPTION_ MEDIA_MCP_TOKEN media_mcp_token
 plugin_read_opt _s_url SEMA_PLUGIN_OPTION_ MEDIA_MCP_URL media_mcp_url
+plugin_read_opt _s_tok SEMA_PLUGIN_OPTION_ MEDIA_MCP_TOKEN media_mcp_token
 plugin_read_opt _a_url AGY_PLUGIN_OPTION_ MEDIA_MCP_URL media_mcp_url
+plugin_read_opt _a_tok AGY_PLUGIN_OPTION_ MEDIA_MCP_TOKEN media_mcp_token
 
 if ! plugin_scrub_all_opts; then
-  unset -v _c_url _s_url _a_url
+  unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok
   exit 0
 fi
 
-# Require unambiguous host prefix (allow sema's standard dual SEMA_* + CLAUDE_* export).
+# Require unambiguous host prefix (allow sema's standard dual SEMA_* + CLAUDE_* export
+# ONLY when sema host hint is present AND URL/token match identically; fail closed on conflict).
 RAW_URL=""
 _active_count=$((_has_claude + _has_sema + _has_agy))
 if [ "$_has_sema" -eq 1 ] && [ "$_has_claude" -eq 1 ] && [ "$_has_agy" -eq 0 ] \
-   && { [ "$_sema_host_hint" -eq 1 ] || [ "$_s_url" = "$_c_url" ]; }; then
+   && [ "$_sema_host_hint" -eq 1 ] && [ "$_s_url" = "$_c_url" ] && [ "$_s_tok" = "$_c_tok" ]; then
   RAW_URL="$_s_url"
 elif [ "$_active_count" -ne 1 ]; then
-  unset -v _c_url _s_url _a_url _has_claude _has_sema _has_agy _sema_host_hint _active_count
+  unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok _has_claude _has_sema _has_agy _sema_host_hint _active_count
   exit 0
 elif [ "$_has_sema" -eq 1 ]; then
   RAW_URL="$_s_url"
@@ -151,7 +155,7 @@ elif [ "$_has_agy" -eq 1 ]; then
 else
   RAW_URL="$_c_url"
 fi
-unset -v _c_url _s_url _a_url _has_claude _has_sema _has_agy _sema_host_hint _active_count
+unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok _has_claude _has_sema _has_agy _sema_host_hint _active_count
 
 if [ -z "$RAW_URL" ] || has_ctrl "$RAW_URL"; then
   unset -v RAW_URL

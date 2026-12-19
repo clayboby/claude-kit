@@ -353,9 +353,10 @@ if [ "$HOST_PROTOCOL" = "agy" ]; then
   fi
 else
   if [ "$_has_sema" -eq 1 ] && [ "$_has_claude" -eq 1 ] && [ "$_has_agy" -eq 0 ] \
-     && { [ "$_sema_host_hint" -eq 1 ] || { [ "$_s_url" = "$_c_url" ] && [ "$_s_tok" = "$_c_tok" ]; }; }; then
+     && [ "$_sema_host_hint" -eq 1 ] && [ "$_s_url" = "$_c_url" ] && [ "$_s_tok" = "$_c_tok" ]; then
     # Sema legitimately exports BOTH SEMA_PLUGIN_OPTION_* and CLAUDE_PLUGIN_OPTION_*
-    # compatibility prefixes simultaneously; bind strictly to SEMA_* without mixing.
+    # compatibility prefixes with identical values; require host hint AND exact equality
+    # so conflicting nested sessions still fail closed.
     CLIENT="sema"; URL="$_s_url"; token="$_s_tok"
   elif [ "$_active_count" -gt 1 ]; then
     unset -v _c_url _c_tok _s_url _s_tok _a_url _a_tok

@@ -190,87 +190,303 @@ class TestSemaRealHostAndInstallHardening(unittest.TestCase):
             self.assertEqual(r3.returncode, 0)
             self.assertEqual(r3.stdout.strip(), "")
 
-    def test_preflight_and_asset_notify_and_creds_sema_dual_prefix(self) -> None:
+            # 4. Multiline plain prompt whose first line looks like /vagaa-media:hud MUST pass through untouched!
+            ev_multiline = {
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": "/vagaa-media:hud show\n顺便帮我解释一下上面这个命令怎么用",
+            }
+            r4 = subprocess.run(
+                ["bash", str(SCRIPTS / "hud-expand.sh")],
+                input=json.dumps(ev_multiline),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r4.returncode, 0)
+            self.assertEqual(r4.stdout.strip(), "")
+
+            # 5. Desktop browser env vars (DISPLAY / WAYLAND_DISPLAY / XDG_RUNTIME_DIR) stay in allowlist for Linux web launch
+            hook_src = (SCRIPTS / "hud-expand.sh").read_text(encoding="utf-8")
+            for vname in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "BROWSER"):
+                self.assertIn(vname, hook_src)
+
+    def test_preflight_hud_wake_asset_notify_and_creds_unified_sema_dual_prefix_matrix(self) -> None:
         srv = _CountingStubServer()
         try:
             mcp_url = f"http://127.0.0.1:{srv.port}/mcp"
-            # Sema exports BOTH SEMA_PLUGIN_OPTION_* and CLAUDE_PLUGIN_OPTION_* + SEMA_PLUGIN_ROOT
-            env_sema_dual = _clean_env(
-                {
-                    "SEMA_PLUGIN_ROOT": str(PLUGIN_DIR),
-                    "CLAUDE_PLUGIN_ROOT": str(PLUGIN_DIR),
-                    "SEMA_PLUGIN_OPTION_MEDIA_MCP_URL": mcp_url,
-                    "SEMA_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "tok-sema-dual-1234",
-                    "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": mcp_url,
-                    "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "tok-sema-dual-1234",
-                }
-            )
-            r = subprocess.run(
-                ["bash", str(SCRIPTS / "preflight.sh")],
-                input="",
-                env=env_sema_dual,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(r.stdout.strip(), "", f"healthy sema dual-prefix must be silent, got: {r.stdout!r}")
-            self.assertEqual(srv.discover_hits, 1, "server/discover must actually fire once under sema dual-prefix")
-            self.assertEqual(srv.last_auth, "Bearer tok-sema-dual-1234")
+            with tempfile.TemporaryDirectory(prefix="vagaa_dual_matrix_") as td:
+                cdir = Path(td) / "cache"
+                # Case A: Authentic sema dual-prefix (SEMA_PLUGIN_ROOT + identical SEMA_* and CLAUDE_*)
+                env_sema_dual = _clean_env(
+                    {
+                        "VAGAA_HUD_CACHE_DIR": str(cdir),
+                        "SEMA_PLUGIN_ROOT": str(PLUGIN_DIR),
+                        "CLAUDE_PLUGIN_ROOT": str(PLUGIN_DIR),
+                        "SEMA_PLUGIN_OPTION_MEDIA_MCP_URL": mcp_url,
+                        "SEMA_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "tok-sema-dual-1234",
+                        "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": mcp_url,
+                        "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "tok-sema-dual-1234",
+                    }
+                )
+                r = subprocess.run(
+                    ["bash", str(SCRIPTS / "preflight.sh")],
+                    input="",
+                    env=env_sema_dual,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.strip(), "", f"healthy sema dual-prefix must be silent, got: {r.stdout!r}")
+                self.assertEqual(srv.discover_hits, 1, "server/discover must actually fire once under sema dual-prefix")
+                self.assertEqual(srv.last_auth, "Bearer tok-sema-dual-1234")
 
-            # asset-notify.sh also succeeds under sema dual-prefix
-            an_in = json.dumps(
-                {
-                    "tool_name": "mcp__plugin_vagaa-media_media__video_fetch",
-                    "tool_response": {"asset_url": f"http://127.0.0.1:{srv.port}/assets/as-dual9999"},
-                }
-            )
-            r_an = subprocess.run(
-                ["bash", str(SCRIPTS / "asset-notify.sh")],
-                input=an_in,
-                env=env_sema_dual,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(r_an.returncode, 0)
-            self.assertIn("as-dual9999", r_an.stdout)
+                # asset-notify.sh accepts authentic sema dual-prefix
+                an_in = json.dumps(
+                    {
+                        "tool_name": "mcp__plugin_vagaa-media_media__video_fetch",
+                        "tool_response": {"asset_url": f"http://127.0.0.1:{srv.port}/assets/as-dual9999"},
+                    }
+                )
+                r_an = subprocess.run(
+                    ["bash", str(SCRIPTS / "asset-notify.sh")],
+                    input=an_in,
+                    env=env_sema_dual,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(r_an.returncode, 0)
+                self.assertIn("as-dual9999", r_an.stdout)
 
-            # hud/creds.py also resolves cleanly under sema dual-prefix
-            old_env = dict(os.environ)
-            try:
-                os.environ.clear()
-                os.environ.update(env_sema_dual)
-                u, t, src, bad = creds._read_host_env_credentials(scrub_env=False)
-                self.assertFalse(bad)
-                self.assertEqual(u, mcp_url)
-                self.assertEqual(t, "tok-sema-dual-1234")
-                self.assertEqual(src, "env:sema")
-            finally:
-                os.environ.clear()
-                os.environ.update(old_env)
+                # hud-wake.sh accepts authentic sema dual-prefix and creates a valid scope dir
+                wake_in = json.dumps(
+                    {
+                        "hook_event_name": "PostToolUse",
+                        "tool_name": "mcp__plugin_vagaa-media_media__image_submit",
+                        "tool_response": {"job_id": "img-dual01", "status": "queued"},
+                    }
+                )
+                r_wk = subprocess.run(
+                    ["bash", str(SCRIPTS / "hud-wake.sh")],
+                    input=wake_in,
+                    env=env_sema_dual,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(r_wk.returncode, 0, r_wk.stderr)
+                expected_scope = model.compute_scope_id(mcp_url, "tok-sema-dual-1234")
+                self.assertTrue((cdir / "scopes" / expected_scope).is_dir())
 
-            # Conflicting values WITHOUT sema host hint MUST still fail closed
-            env_conflict = _clean_env(
-                {
-                    "SEMA_PLUGIN_OPTION_MEDIA_MCP_URL": mcp_url,
-                    "SEMA_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "tok-a",
-                    "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": "http://127.0.0.1:19/mcp",
-                    "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "tok-b",
-                }
-            )
-            r_c = subprocess.run(
-                ["bash", str(SCRIPTS / "preflight.sh")],
-                input="",
-                env=env_conflict,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(r_c.returncode, 0)
-            self.assertIn("多端插件环境变量冲突", r_c.stdout)
+                # hud/creds.py resolves cleanly under authentic sema dual-prefix
+                old_env = dict(os.environ)
+                try:
+                    os.environ.clear()
+                    os.environ.update(env_sema_dual)
+                    u, t, src, bad = creds._read_host_env_credentials(scrub_env=False)
+                    self.assertFalse(bad)
+                    self.assertEqual(u, mcp_url)
+                    self.assertEqual(t, "tok-sema-dual-1234")
+                    self.assertEqual(src, "env:sema")
+                finally:
+                    os.environ.clear()
+                    os.environ.update(old_env)
+
+                # Case B: Conflicting values EVEN WITH SEMA_PLUGIN_ROOT present MUST fail closed across ALL 4 entrypoints!
+                cdir_conflict = Path(td) / "cache-conflict"
+                env_conflict_with_hint = _clean_env(
+                    {
+                        "VAGAA_HUD_CACHE_DIR": str(cdir_conflict),
+                        "SEMA_PLUGIN_ROOT": str(PLUGIN_DIR),
+                        "SEMA_PLUGIN_OPTION_MEDIA_MCP_URL": mcp_url,
+                        "SEMA_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "tok-sema-a",
+                        "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": mcp_url,
+                        "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "tok-claude-b",
+                    }
+                )
+                # Also test Case C: Identical values WITHOUT any sema host hint MUST fail closed across ALL 4 entrypoints!
+                cdir_nohint = Path(td) / "cache-nohint"
+                env_no_hint = _clean_env(
+                    {
+                        "VAGAA_HUD_CACHE_DIR": str(cdir_nohint),
+                        "SEMA_PLUGIN_OPTION_MEDIA_MCP_URL": mcp_url,
+                        "SEMA_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "tok-same",
+                        "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_URL": mcp_url,
+                        "CLAUDE_PLUGIN_OPTION_MEDIA_MCP_TOKEN": "tok-same",
+                    }
+                )
+                for label, bad_env, bad_cdir in (
+                    ("conflict_with_hint", env_conflict_with_hint, cdir_conflict),
+                    ("same_without_hint", env_no_hint, cdir_nohint),
+                ):
+                    hits_before = srv.discover_hits
+                    r_p = subprocess.run(
+                        ["bash", str(SCRIPTS / "preflight.sh")],
+                        input="",
+                        env=bad_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(r_p.returncode, 0, label)
+                    self.assertIn("多端插件环境变量冲突", r_p.stdout, label)
+                    self.assertEqual(srv.discover_hits, hits_before, f"{label}: must send 0 HTTP requests")
+
+                    r_a = subprocess.run(
+                        ["bash", str(SCRIPTS / "asset-notify.sh")],
+                        input=an_in,
+                        env=bad_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(r_a.returncode, 0, label)
+                    self.assertEqual(r_a.stdout.strip(), "", f"{label}: asset-notify must stay silent on conflict")
+
+                    r_w = subprocess.run(
+                        ["bash", str(SCRIPTS / "hud-wake.sh")],
+                        input=wake_in,
+                        env=bad_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(r_w.returncode, 0, label)
+                    self.assertFalse((bad_cdir / "scopes").exists(), f"{label}: hud-wake must not create scope on conflict")
+
+                    old_env = dict(os.environ)
+                    try:
+                        os.environ.clear()
+                        os.environ.update(bad_env)
+                        u, t, src, bad = creds._read_host_env_credentials(scrub_env=False)
+                        self.assertTrue(bad, f"{label}: creds.py must fail closed")
+                        self.assertEqual((u, t), ("", ""), label)
+                    finally:
+                        os.environ.clear()
+                        os.environ.update(old_env)
         finally:
             srv.close()
+
+    def test_interleaved_config_dirs_multi_client_atomic_uninstall_dir_mode_lock_and_size_cap(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vagaa_astra_r1_") as td:
+            base = Path(td)
+            home = base / "home"
+            home.mkdir()
+            cdir = base / "cache-1"
+            cdir2 = base / "cache-2"
+
+            # 1. Parent dir mode (0755) + file mode (0644) MUST BOTH be preserved across install & uninstall
+            dir_a = base / "sema-cfg-a"
+            dir_a.mkdir(mode=0o755)
+            os.chmod(dir_a, 0o755)
+            set_a = dir_a / "settings.json"
+            orig_a = {"theme": "dark", "statusLine": {"type": "command", "command": "bar-a"}}
+            set_a.write_text(json.dumps(orig_a) + "\n", encoding="utf-8")
+            os.chmod(set_a, 0o644)
+
+            dir_b = base / "sema-cfg-b"
+            dir_b.mkdir(mode=0o750)
+            os.chmod(dir_b, 0o750)
+            set_b = dir_b / "settings.json"
+            orig_b = {"theme": "light", "statusLine": {"type": "command", "command": "bar-b", "padding": 3}}
+            set_b.write_text(json.dumps(orig_b) + "\n", encoding="utf-8")
+            os.chmod(set_b, 0o644)
+
+            old_home = os.environ.get("HOME")
+            os.environ["HOME"] = str(home)
+            try:
+                # 2. Interleaved install A -> install B -> uninstall A -> uninstall B restores EXACT originals!
+                cli.install_statusline(clients=["sema"], apply=True, settings_override={"sema": set_a}, cache_dir=cdir)
+                cli.install_statusline(clients=["sema"], apply=True, settings_override={"sema": set_b}, cache_dir=cdir)
+                self.assertEqual(stat.S_IMODE(os.stat(dir_a).st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE(os.stat(set_a).st_mode), 0o644)
+                self.assertEqual(stat.S_IMODE(os.stat(dir_b).st_mode), 0o750)
+                self.assertEqual(stat.S_IMODE(os.stat(set_b).st_mode), 0o644)
+
+                cli.uninstall_statusline(clients=["sema"], apply=True, settings_override={"sema": set_a}, cache_dir=cdir)
+                self.assertEqual(json.loads(set_a.read_text(encoding="utf-8")), orig_a)
+                self.assertEqual(stat.S_IMODE(os.stat(dir_a).st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE(os.stat(set_a).st_mode), 0o644)
+                # Uninstalling A MUST NOT delete B's restore journal!
+                self.assertTrue(cli._install_meta_path(cdir, "sema", set_b).exists())
+
+                cli.uninstall_statusline(clients=["sema"], apply=True, settings_override={"sema": set_b}, cache_dir=cdir)
+                self.assertEqual(json.loads(set_b.read_text(encoding="utf-8")), orig_b)
+                self.assertEqual(stat.S_IMODE(os.stat(dir_b).st_mode), 0o750)
+                self.assertEqual(stat.S_IMODE(os.stat(set_b).st_mode), 0o644)
+
+                # 3. Multi-client uninstall: if 2nd client (sema) is invalid JSONC, 1st client (claude) & its journal stay untouched!
+                cc_dir = base / "cc-cfg"
+                cc_dir.mkdir()
+                cc_set = cc_dir / "settings.json"
+                cc_set.write_text('{"keep": "cc"}\n', encoding="utf-8")
+                cli.install_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_set}, cache_dir=cdir)
+                cc_installed_text = cc_set.read_text(encoding="utf-8")
+                cc_meta = cli._install_meta_path(cdir, "claude", cc_set)
+                self.assertTrue(cc_meta.exists())
+
+                bad_sema = base / "sema-bad" / "settings.json"
+                bad_sema.parent.mkdir()
+                bad_sema.write_text('{\n // jsonc\n "a": 1,\n}\n', encoding="utf-8")
+                with self.assertRaises(cli.SettingsWriteError):
+                    cli.uninstall_statusline(
+                        clients=["claude", "sema"],
+                        apply=True,
+                        settings_override={"claude": cc_set, "sema": bad_sema},
+                        cache_dir=cdir,
+                    )
+                self.assertEqual(cc_set.read_text(encoding="utf-8"), cc_installed_text)
+                self.assertTrue(cc_meta.exists())
+
+                # 4. Shared lock is invariant across different VAGAA_HUD_CACHE_DIR / XDG_CACHE_HOME and symlinked parent dir!
+                alias_dir = base / "sema-alias"
+                os.symlink(dir_a, alias_dir)
+                alias_set = alias_dir / "settings.json"
+                old_vcache = os.environ.get("VAGAA_HUD_CACHE_DIR")
+                old_xdg = os.environ.get("XDG_CACHE_HOME")
+                try:
+                    os.environ["VAGAA_HUD_CACHE_DIR"] = str(cdir)
+                    os.environ["XDG_CACHE_HOME"] = str(base / "xdg1")
+                    with cli._settings_install_lock(set_a, cache_dir=cdir) as lp1:
+                        p1 = lp1
+                    os.environ["VAGAA_HUD_CACHE_DIR"] = str(cdir2)
+                    os.environ["XDG_CACHE_HOME"] = str(base / "xdg2")
+                    with cli._settings_install_lock(alias_set, cache_dir=cdir2) as lp2:
+                        p2 = lp2
+                    self.assertEqual(p1, p2)
+                    self.assertNotEqual(p1.parent, dir_a)
+                finally:
+                    if old_vcache is None:
+                        os.environ.pop("VAGAA_HUD_CACHE_DIR", None)
+                    else:
+                        os.environ["VAGAA_HUD_CACHE_DIR"] = old_vcache
+                    if old_xdg is None:
+                        os.environ.pop("XDG_CACHE_HOME", None)
+                    else:
+                        os.environ["XDG_CACHE_HOME"] = old_xdg
+
+                # 5. Near-2MiB compact JSON whose pretty-printed install would exceed 2 MiB MUST fail BEFORE creating .bak/journal!
+                big_dir = base / "big-cfg"
+                big_dir.mkdir()
+                big_set = big_dir / "settings.json"
+                # Compact JSON ~1.7 MiB of short keys expands to >2.3 MiB with indent=2
+                big_obj = {f"k{i}": i for i in range(135000)}
+                compact_raw = json.dumps(big_obj, separators=(",", ":"))
+                self.assertLess(len(compact_raw.encode("utf-8")), cli._MAX_SETTINGS_BYTES)
+                big_set.write_text(compact_raw, encoding="utf-8")
+                cdir_big = base / "cache-big"
+                with self.assertRaises(cli.SettingsWriteError) as ctx:
+                    cli.install_statusline(clients=["sema"], apply=True, settings_override={"sema": big_set}, cache_dir=cdir_big)
+                self.assertEqual(ctx.exception.code, "file_too_large")
+                self.assertEqual([p.name for p in big_dir.iterdir()], ["settings.json"])
+                self.assertFalse(cli._install_meta_path(cdir_big, "sema", big_set).exists())
+            finally:
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
 
     def test_install_respects_sema_config_dir_mode_no_leftovers_and_skip_missing(self) -> None:
         with tempfile.TemporaryDirectory(prefix="vagaa_inst_sema_") as td:

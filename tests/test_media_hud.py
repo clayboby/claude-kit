@@ -1876,19 +1876,19 @@ class HudSyncAndCompanionTests(unittest.TestCase):
             )
             cdir_m7 = base / "cache-m7-new"
             cli.install_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_m7}, cache_dir=cdir_m7)
-            meta1 = json.loads(cli._install_meta_path(cdir_m7, "claude").read_text(encoding="utf-8"))
+            meta1 = json.loads(cli._install_meta_path(cdir_m7, "claude", cc_m7).read_text(encoding="utf-8"))
             self.assertFalse(meta1["has_original_statusLine"])
             # 2nd reinstall in the new cache MUST keep has_original_statusLine=False!
             cli.install_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_m7}, cache_dir=cdir_m7)
-            meta2 = json.loads(cli._install_meta_path(cdir_m7, "claude").read_text(encoding="utf-8"))
+            meta2 = json.loads(cli._install_meta_path(cdir_m7, "claude", cc_m7).read_text(encoding="utf-8"))
             self.assertFalse(meta2["has_original_statusLine"])
             # Uninstall MUST unwrap and restore `my-user-bar` instead of deleting statusLine!
             cli.uninstall_statusline(clients=["claude"], apply=True, settings_override={"claude": cc_m7}, cache_dir=cdir_m7)
             after_uninst = json.loads(cc_m7.read_text(encoding="utf-8"))
             self.assertEqual(after_uninst["statusLine"]["command"], "my-user-bar")
-            # Shared settings lock lives under cache `.vagaa-hud-meta/locks/` (never pollutes settings dir, shared across cache_dir)!
+            # Shared settings lock lives under per-user ~/.cache/vagaa-hud-locks (independent of HUD cache env, never pollutes settings dir)!
             with cli._settings_install_lock(cc_m7, cache_dir=cdir_m7) as lock_p:
-                self.assertEqual(lock_p.parent, model.default_cache_dir() / ".vagaa-hud-meta" / "locks")
+                self.assertEqual(lock_p.parent, cli._user_settings_lock_dir())
                 self.assertNotEqual(lock_p.parent, cc_m7.resolve().parent)
 
             # M8: Unparseable or older plugin version refuses BOTH root pointer AND trampoline script overwrite!

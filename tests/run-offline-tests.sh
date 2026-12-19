@@ -19,8 +19,10 @@ SECRET="stub-credential-must-never-appear"
 
 pass=0
 fail=0
+skip=0
 
 ok() { printf '  ok    %s\n' "$1"; pass=$((pass + 1)); }
+sk() { printf '  SKIP  %s (%s)\n' "$1" "$2"; skip=$((skip + 1)); }
 no() { printf '  FAIL  %s\n' "$1"; printf '        expected: %s\n        actual:   %s\n' "$2" "$3"; fail=$((fail + 1)); }
 
 expect_eq() { # name expected actual
@@ -604,7 +606,7 @@ class _LineResult(unittest.TestResult):
         print(f"OK\t{test._testMethodName}")
     def addSkip(self, test, reason):
         super().addSkip(test, reason)
-        print(f"OK\t{test._testMethodName} (skipped: {reason})")
+        print(f"SKIP\t{test._testMethodName}\t{reason}")
     def addFailure(self, test, err):
         super().addFailure(test, err)
         msg = " ".join(str(err[1]).splitlines())
@@ -628,6 +630,8 @@ else
   while IFS=$'\t' read -r status name detail; do
     if [ "$status" = "OK" ]; then
       ok "sema-real-host: $name"
+    elif [ "$status" = "SKIP" ]; then
+      sk "sema-real-host: $name" "${detail:-skipped}"
     else
       no "sema-real-host: $name" "pass" "${detail:-failed}"
     fi
@@ -636,5 +640,9 @@ fi
 
 # --------------------------------------------------------------------------
 echo
-printf '%s passed, %s failed\n' "$pass" "$fail"
+if [ "$skip" -gt 0 ]; then
+  printf '%s passed, %s skipped, %s failed\n' "$pass" "$skip" "$fail"
+else
+  printf '%s passed, %s failed\n' "$pass" "$fail"
+fi
 [ "$fail" -eq 0 ]

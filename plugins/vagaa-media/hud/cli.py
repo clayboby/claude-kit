@@ -1097,6 +1097,67 @@ def _resolve_install_clients(client_arg: str) -> tuple[list[str], bool]:
     raise ValueError(f"Unknown client option: {client_arg}")
 
 
+_MAX_SETTINGS_BYTES = 2 * 1024 * 1024
+
+
+def _canonical_settings_target(settings_path: Path) -> str:
+    """Canonicalize parent directory aliases without resolving a symlink leaf."""
+    expanded = settings_path.expanduser()
+    parent_real = os.path.realpath(str(expanded.parent))
+    return str(Path(parent_real) / expanded.name)
+
+
+def _settings_path_key(settings_path: Path) -> str:
+    return hashlib.sha256(_canonical_settings_target(settings_path).encode("utf-8")).hexdigest()[:16]
+
+
+def _user_settings_lock_dir() -> Path:
+    """Per-user settings flock root independent of mutable VAGAA_HUD_CACHE_DIR / XDG_CACHE_HOME."""
+    cache_parent = Path.home() / ".cache"
+    cache_parent.mkdir(parents=True, exist_ok=True)
+    return model.ensure_secure_dir(cache_parent / "vagaa-hud-locks")
+
+
+def _atomic_write_user_settings(path: Path, text: str, *, mode: int) -> None:
+    """Atomically write user settings.json preserving existing parent dir permissions and file mode."""
+    raw = text.encode("utf-8")
+    if len(raw) > _MAX_SETTINGS_BYTES:
+        raise SettingsWriteError(
+            "file_too_large",
+            path,
+            f"写入后的配置文件 {path} 将超过 2 MiB 安全上限（{len(raw)} bytes），已拒绝修改且未留副作用。",
+        )
+    if path.is_symlink():
+        raise SettingsWriteError(
+            "symlink_settings",
+            path,
+            f"配置文件 {path} 是符号链接（常见于 dotfiles 仓库），已拒绝自动改写以防覆盖链接本身。",
+        )
+    if not path.parent.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.vagaa-tmp-{os.getpid()}-{secrets.token_hex(4)}"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode & 0o777)
+        os.replace(tmp_path, path)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def _validate_and_read_settings(sp: Path) -> tuple[bool, dict[str, Any], int]:
     """Pre-validate `settings.json` BEFORE creating any backup or lock file.
 
@@ -1141,7 +1202,7 @@ def _validate_and_read_settings(sp: Path) -> tuple[bool, dict[str, Any], int]:
             except OSError:
                 pass
 
-    if len(raw.encode("utf-8")) > 2 * 1024 * 1024:
+    if len(raw.encode("utf-8")) > _MAX_SETTINGS_BYTES:
         raise SettingsWriteError("file_too_large", sp, f"配置文件 {sp} 超过 2 MiB 安全上限，已拒绝修改。")
     if not raw.strip():
         return (True, {}, orig_mode)
@@ -1285,19 +1346,18 @@ def _compose_statusline_command(
     return f"VAGAA_HUD_WRAP_CMD={shlex.quote(existing_cmd)} {quoted}"
 
 
-def _install_meta_path(cache_dir: Path, client: str) -> Path:
+def _install_meta_path(cache_dir: Path, client: str, settings_path: Path | None = None) -> Path:
+    if settings_path is not None:
+        return cache_dir / f"install-meta-{client}-{_settings_path_key(settings_path)}.json"
     return cache_dir / f"install-meta-{client}.json"
 
 
 @contextmanager
 def _settings_install_lock(settings_path: Path, cache_dir: Path | None = None) -> Iterator[Path]:
-    """Per-settings.json shared flock stored under default cache `.vagaa-hud-meta/locks/` (shared across --cache-dir, never pollutes settings/dotfiles dirs)."""
-    _ = cache_dir  # Deliberately lock under default_cache_dir() so concurrent installs with different --cache-dir serialize cleanly.
-    cdir = model.ensure_secure_dir(model.default_cache_dir())
-    meta_dir = model.ensure_secure_dir(cdir / _META_DIR_NAME)
-    locks_dir = model.ensure_secure_dir(meta_dir / "locks")
-    sp_norm = os.path.abspath(os.path.expanduser(str(settings_path)))
-    key = hashlib.sha256(sp_norm.encode("utf-8")).hexdigest()[:16]
+    """Per-settings.json shared flock stored under per-user ~/.cache/vagaa-hud-locks/ (independent of HUD cache env, never pollutes settings/dotfiles dirs)."""
+    _ = cache_dir  # Deliberately independent of mutable VAGAA_HUD_CACHE_DIR / XDG_CACHE_HOME.
+    locks_dir = _user_settings_lock_dir()
+    key = _settings_path_key(settings_path)
     lock_path = locks_dir / f"settings-{key}.lock"
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | _O_NOFOLLOW, 0o600)
     try:
@@ -1315,19 +1375,52 @@ def _settings_install_lock(settings_path: Path, cache_dir: Path | None = None) -
         os.close(fd)
 
 
+def _load_install_meta_with_path(cache_dir: Path, client: str, settings_path: Path) -> tuple[dict[str, Any] | None, Path | None]:
+    canon = _canonical_settings_target(settings_path)
+    resolved = str(settings_path.resolve())
+    candidates = [
+        _install_meta_path(cache_dir, client, settings_path),
+        _install_meta_path(cache_dir, client, None),
+    ]
+    for cand in candidates:
+        raw = model.read_regular_file(cand, max_bytes=16384)
+        if not raw:
+            continue
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        recorded = doc.get("settings_path")
+        if recorded and recorded not in (canon, resolved):
+            continue
+        return (doc, cand)
+    return (None, None)
+
+
 def _load_install_meta(cache_dir: Path, client: str, settings_path: Path) -> dict[str, Any] | None:
-    raw = model.read_regular_file(_install_meta_path(cache_dir, client), max_bytes=16384)
-    if not raw:
-        return None
-    try:
-        doc = json.loads(raw)
-    except ValueError:
-        return None
-    if not isinstance(doc, dict):
-        return None
-    if doc.get("settings_path") and doc.get("settings_path") != str(settings_path.resolve()):
-        return None
+    doc, _ = _load_install_meta_with_path(cache_dir, client, settings_path)
     return doc
+
+
+def _build_proposed_statusline(
+    data: dict[str, Any],
+    *,
+    tramp: str,
+    meta_doc: dict[str, Any] | None,
+    extra_managed: tuple[str, ...],
+) -> tuple[Any, str | None, bool, str, dict[str, Any]]:
+    prev_sl = data.get("statusLine")
+    prev_cmd = prev_sl.get("command") if isinstance(prev_sl, dict) else None
+    already_managed = _is_plugin_managed_command(prev_cmd, tramp, meta_doc, extra_managed_paths=extra_managed)
+    new_cmd = _compose_statusline_command(prev_cmd, tramp, meta_doc, extra_managed_paths=extra_managed)
+    new_sl: dict[str, Any] = dict(prev_sl) if isinstance(prev_sl, dict) else {}
+    new_sl["type"] = "command"
+    new_sl["command"] = new_cmd
+    new_sl.setdefault("refreshInterval", 2)
+    new_sl.setdefault("padding", 1)
+    return (prev_sl, prev_cmd, already_managed, new_cmd, new_sl)
 
 
 def install_statusline(
@@ -1340,15 +1433,15 @@ def install_statusline(
     local_bin_dir: Path | None = None,
     skip_missing_clients: bool = False,
 ) -> list[dict[str, Any]]:
-    """Wire versionless statusLine trampoline in CC/Sema settings.json with per-client transaction journal."""
+    """Wire versionless statusLine trampoline in CC/Sema settings.json with per-target transaction journal."""
     cdir = cache_dir or model.default_cache_dir()
     tramp = str(trampoline_path(cdir))
     legacy_line_script = str(_hud_line_script())
     extra_managed = (legacy_line_script,)
     report: list[dict[str, Any]] = []
 
-    # Pre-check target settings paths BEFORE mutating cache/trampolines/backups so symlink or JSONC
-    # errors fail cleanly with ZERO side effects (no .bak, no .lock, no partial trampoline changes).
+    # Pre-check ALL target settings paths (including serialized output size) BEFORE mutating cache/trampolines/backups
+    # so symlink, JSONC, or size-limit errors fail cleanly with ZERO side effects.
     targets: list[tuple[str, Path, bool]] = []
     for cl in clients:
         explicit_override = bool(settings_override and cl in settings_override)
@@ -1357,7 +1450,18 @@ def install_statusline(
             if not sp.exists() and not sp.is_symlink() and not sp.parent.exists():
                 targets.append((cl, sp, True))
                 continue
-        _validate_and_read_settings(sp)
+        exists_pre, data_pre, _ = _validate_and_read_settings(sp)
+        meta_pre = _load_install_meta(cdir, cl, sp) if exists_pre else None
+        _, _, _, _, new_sl_pre = _build_proposed_statusline(data_pre, tramp=tramp, meta_doc=meta_pre, extra_managed=extra_managed)
+        proposed_pre = dict(data_pre)
+        proposed_pre["statusLine"] = new_sl_pre
+        serialized_pre = (json.dumps(proposed_pre, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if len(serialized_pre) > _MAX_SETTINGS_BYTES:
+            raise SettingsWriteError(
+                "file_too_large",
+                sp,
+                f"安装后的配置文件 {sp} 将超过 2 MiB 安全上限（{len(serialized_pre)} bytes），已拒绝修改且未生成备份或日志。",
+            )
         targets.append((cl, sp, False))
 
     if apply:
@@ -1394,16 +1498,10 @@ def install_statusline(
 
         def _process_one() -> dict[str, Any]:
             exists, data, orig_mode = _validate_and_read_settings(sp)
-            prev_sl = data.get("statusLine")
-            prev_cmd = prev_sl.get("command") if isinstance(prev_sl, dict) else None
-            meta_doc = _load_install_meta(cdir, cl, sp) if exists else None
-            already_managed = _is_plugin_managed_command(prev_cmd, tramp, meta_doc, extra_managed_paths=extra_managed)
-            new_cmd = _compose_statusline_command(prev_cmd, tramp, meta_doc, extra_managed_paths=extra_managed)
-            new_sl: dict[str, Any] = dict(prev_sl) if isinstance(prev_sl, dict) else {}
-            new_sl["type"] = "command"
-            new_sl["command"] = new_cmd
-            new_sl.setdefault("refreshInterval", 2)
-            new_sl.setdefault("padding", 1)
+            meta_doc, matched_meta_p = _load_install_meta_with_path(cdir, cl, sp) if exists else (None, None)
+            prev_sl, prev_cmd, already_managed, new_cmd, new_sl = _build_proposed_statusline(
+                data, tramp=tramp, meta_doc=meta_doc, extra_managed=extra_managed
+            )
             entry: dict[str, Any] = {
                 "client": cl,
                 "path": str(sp),
@@ -1414,14 +1512,23 @@ def install_statusline(
                 "proposed": new_sl,
             }
             if apply:
-                sp.parent.mkdir(parents=True, exist_ok=True)
+                data["statusLine"] = new_sl
+                new_text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+                if len(new_text.encode("utf-8")) > _MAX_SETTINGS_BYTES:
+                    raise SettingsWriteError(
+                        "file_too_large",
+                        sp,
+                        f"安装后的配置文件 {sp} 将超过 2 MiB 安全上限，已拒绝修改且未生成备份或日志。",
+                    )
+                if not sp.parent.exists():
+                    sp.parent.mkdir(parents=True, exist_ok=True)
                 if exists and not already_managed:
                     bak = sp.with_name(f"{sp.name}.vagaa-hud.bak")
                     shutil.copy2(sp, bak)
                     entry["backup"] = str(bak)
 
-                # M7: Write recoverable pre-commit journal BEFORE writing settings.json!
-                meta_p = _install_meta_path(cdir, cl)
+                # M7: Write recoverable per-target pre-commit journal BEFORE writing settings.json!
+                meta_p = _install_meta_path(cdir, cl, sp)
                 meta_matches = _meta_matches_current_command(meta_doc, prev_cmd)
                 meta_has_orig = bool(
                     meta_matches
@@ -1441,7 +1548,7 @@ def install_statusline(
                 journal: dict[str, Any] = {
                     "schema_version": 4,
                     "client": cl,
-                    "settings_path": str(sp.resolve()),
+                    "settings_path": _canonical_settings_target(sp),
                     "state": "pending",
                     "installed_command": new_cmd,
                     "previous_installed_command": prev_cmd if already_managed else None,
@@ -1450,11 +1557,15 @@ def install_statusline(
                 }
                 model.atomic_write_text(meta_p, json.dumps(journal, ensure_ascii=False) + "\n", mode=0o600)
 
-                data["statusLine"] = new_sl
-                model.atomic_write_text(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=orig_mode)
+                _atomic_write_user_settings(sp, new_text, mode=orig_mode)
 
                 journal["state"] = "committed"
                 model.atomic_write_text(meta_p, json.dumps(journal, ensure_ascii=False) + "\n", mode=0o600)
+                if matched_meta_p is not None and matched_meta_p != meta_p:
+                    try:
+                        os.unlink(matched_meta_p)
+                    except OSError:
+                        pass
                 entry["applied"] = True
             return entry
 
@@ -1478,16 +1589,23 @@ def uninstall_statusline(
     tramp = str(trampoline_path(cdir))
     extra_managed = (str(_hud_line_script()),)
     report: list[dict[str, Any]] = []
+
+    # Pre-validate ALL target settings files BEFORE modifying ANY client or deleting ANY restore journal!
+    target_paths: list[tuple[str, Path]] = []
     for cl in clients:
         sp = (settings_override or {}).get(cl) or _settings_path(cl)
+        if sp.exists() or sp.is_symlink():
+            _validate_and_read_settings(sp)
+        target_paths.append((cl, sp))
 
+    for cl, sp in target_paths:
         def _process_uninstall() -> dict[str, Any]:
             if not sp.exists() and not sp.is_symlink():
                 return {"client": cl, "path": str(sp), "status": "missing", "applied": False}
             _exists, data, orig_mode = _validate_and_read_settings(sp)
             prev_sl = data.get("statusLine")
             prev_cmd = prev_sl.get("command") if isinstance(prev_sl, dict) else ""
-            meta_doc = _load_install_meta(cdir, cl, sp)
+            meta_doc, matched_meta_p = _load_install_meta_with_path(cdir, cl, sp)
             if not _is_plugin_managed_command(prev_cmd, tramp, meta_doc, extra_managed_paths=extra_managed):
                 return {"client": cl, "path": str(sp), "status": "unchanged", "applied": False}
 
@@ -1514,17 +1632,17 @@ def uninstall_statusline(
                     data["statusLine"] = restored
                 else:
                     data.pop("statusLine", None)
-                model.atomic_write_text(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=orig_mode)
-                try:
-                    os.unlink(_install_meta_path(cdir, cl))
-                except OSError:
-                    pass
+                out_text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+                _atomic_write_user_settings(sp, out_text, mode=orig_mode)
+                if matched_meta_p is not None:
+                    try:
+                        os.unlink(matched_meta_p)
+                    except OSError:
+                        pass
                 entry["applied"] = True
             return entry
 
         if apply and (sp.exists() or sp.is_symlink()):
-            # Validate BEFORE acquiring cache lock so symlink/JSONC fails cleanly with 0 side effects.
-            _validate_and_read_settings(sp)
             with _settings_install_lock(sp, cache_dir=cdir):
                 report.append(_process_uninstall())
         else:

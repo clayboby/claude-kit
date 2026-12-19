@@ -221,7 +221,8 @@ def _read_host_env_credentials(*, scrub_env: bool = True) -> tuple[str, str, str
             len(active_creds) == 2
             and "sema" in by_host
             and "claude" in by_host
-            and (sema_host_hint or by_host["sema"] == by_host["claude"])
+            and sema_host_hint
+            and by_host["sema"] == by_host["claude"]
         ):
             host, (raw_url, raw_tok) = "sema", by_host["sema"]
         else:

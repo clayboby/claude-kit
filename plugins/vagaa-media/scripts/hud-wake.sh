@@ -146,7 +146,7 @@ fi
 URL=""; token=""
 _active_count=$((_has_claude + _has_sema + _has_agy))
 if [ "$_has_sema" -eq 1 ] && [ "$_has_claude" -eq 1 ] && [ "$_has_agy" -eq 0 ] \
-   && { [ "$_sema_host_hint" -eq 1 ] || { [ "$_s_url" = "$_c_url" ] && [ "$_s_tok" = "$_c_tok" ]; }; }; then
+   && [ "$_sema_host_hint" -eq 1 ] && [ "$_s_url" = "$_c_url" ] && [ "$_s_tok" = "$_c_tok" ]; then
   URL="$_s_url"; token="$_s_tok"
 elif [ "$_active_count" -eq 1 ]; then
   if [ "$_has_sema" -eq 1 ]; then URL="$_s_url"; token="$_s_tok"

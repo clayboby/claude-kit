@@ -45,7 +45,7 @@ _scrub_list="$(builtin compgen -e)" || exit 0
 case "$_scrub_list" in *"_scrub_sentinel"*) ;; *) exit 0 ;; esac
 while IFS= builtin read -r _scrub_n; do
   case "$_scrub_n" in
-    ""|PATH|HOME|XDG_CACHE_HOME|XDG_CONFIG_HOME|VAGAA_HUD_CACHE_DIR|VAGAA_MEDIA_CONFIG_DIR|VAGAA_HUD_NO_OPEN|SEMA_CONFIG_DIR|CLAUDE_CONFIG_DIR|LANG|LC_ALL|TMPDIR|TERM) ;;
+    ""|PATH|HOME|XDG_CACHE_HOME|XDG_CONFIG_HOME|XDG_RUNTIME_DIR|DISPLAY|WAYLAND_DISPLAY|DBUS_SESSION_BUS_ADDRESS|BROWSER|VAGAA_HUD_CACHE_DIR|VAGAA_MEDIA_CONFIG_DIR|VAGAA_HUD_NO_OPEN|SEMA_CONFIG_DIR|CLAUDE_CONFIG_DIR|LANG|LC_ALL|TMPDIR|TERM) ;;
     *) unset -v "$_scrub_n" 2>/dev/null || export -n "${_scrub_n?}" 2>/dev/null || true ;;
   esac
 done <<EOF
@@ -96,13 +96,14 @@ if exp_type == "slash_command" and cmd_name in ALLOWED_CMDS:
     ca = doc.get("command_args")
     raw_args = ca if isinstance(ca, str) else ""
 elif not exp_type:
-    prompt_text = (doc.get("prompt") or "").strip()
-    if prompt_text:
-        first_line = prompt_text.splitlines()[0].strip()
-        parts = first_line.split(None, 1)
-        if parts and parts[0] in ALLOWED_SLASH_PREFIXES:
-            matched = True
-            raw_args = parts[1] if len(parts) > 1 else ""
+    raw_prompt = doc.get("prompt")
+    if isinstance(raw_prompt, str):
+        prompt_text = raw_prompt.strip()
+        if prompt_text and "\n" not in prompt_text and "\r" not in prompt_text:
+            parts = prompt_text.split(None, 1)
+            if parts and parts[0] in ALLOWED_SLASH_PREFIXES:
+                matched = True
+                raw_args = parts[1] if len(parts) > 1 else ""
 
 if not matched:
     sys.exit(0)
